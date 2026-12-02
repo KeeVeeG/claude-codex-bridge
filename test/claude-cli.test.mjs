@@ -7,6 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
 import { canonicalClaudeSocket, discoverClaudeSessions, resolveClaudeCaller, resolveClaudeSession, sendToClaude } from '../lib/claude-sessions.mjs';
+import { createClaudeModInbox } from '../lib/claude-mod-inbox.mjs';
 import { mockPipe, nativeFixture } from './native-helpers.mjs';
 
 const nativeIdentityOnly = { skip: !['win32', 'darwin'].includes(process.platform) && 'Verified native Claude process identity supports Windows and macOS.' };
@@ -59,7 +60,7 @@ test('Claude discovery includes CLI and SDK CLI alongside Desktop and exposes on
   fs.writeFileSync(path.join(setup.registryDir, `${desktop.pid}.json`), JSON.stringify(desktop));
   fs.writeFileSync(path.join(setup.registryDir,
     `${desktop.pid}.${createHash('sha256').update(canonicalClaudeSocket(setup.socketPath)).digest('hex')}.key`), JSON.stringify(setup.key));
-  for (const entrypoint of ['cli', 'sdk-cli', 'claude-vscode']) {
+  for (const entrypoint of ['cli', 'sdk-cli', 'claude-vscode', 'claude-desktop-3p']) {
     setup.rewrite({ entrypoint });
     const sessions = discoverClaudeSessions({ registryDir: setup.registryDir });
     assert.equal(sessions.length, 2);
@@ -80,8 +81,8 @@ test('Claude discovery rejects unknown entrypoints even with a live parent and v
   }
 });
 
-test('Claude CLI and SDK CLI callers require their exact direct parent and matching exported inbox', nativeIdentityOnly, async t => {
-  for (const entrypoint of ['cli', 'sdk-cli']) {
+test('Claude callers require their exact direct parent and matching exported inbox', nativeIdentityOnly, async t => {
+  for (const entrypoint of ['cli', 'sdk-cli', 'claude-desktop-3p']) {
     await t.test(entrypoint, async sub => {
       const setup = await fixture(sub, { entrypoint });
       const caller = await setup.caller({ socketPath: setup.socketPath });
@@ -108,6 +109,28 @@ test('CLI clear and resume follow the current exact session ID without retaining
   setup.rewrite({ sessionId: originalId });
   await assert.rejects(async () => setup.resolve(nextId), /unavailable/);
   assert.equal((await setup.caller()).sessionId, originalId);
+});
+
+test('a verified mod starts the turn once and the native inbox resumes after the mod closes', nativeIdentityOnly, async t => {
+  const pipe = await mockPipe(t);
+  const setup = await fixture(t, { socketPath: pipe.pipePath });
+  const endpoint = await setup.resolve();
+  const inbox = createClaudeModInbox(setup.stateDir, await setup.caller());
+  const message = 'Delivery to this verified window';
+  const send = () => sendToClaude({ ...endpoint, stateDir: setup.stateDir, probe: setup.probe, message });
+  try {
+    await inbox.ready();
+    const received = inbox.take().then(item => {
+      assert.equal(item?.text, message);
+      assert.ok(inbox.settle(item.id, true));
+    });
+    const [receipt] = await Promise.all([send(), received]);
+    assert.equal(receipt.acknowledged, true);
+    assert.equal(receipt.method, 'claude_mod');
+    assert.equal(pipe.messages.length, 0);
+  } finally { await inbox.close(); }
+  assert.equal((await send()).acknowledged, false);
+  assert.deepEqual(pipe.messages.map(row => row.message.type), ['auth', 'user']);
 });
 
 test('a conversation open in two windows takes messages in the one used last, and each window can call the bridge', nativeIdentityOnly, async t => {
@@ -223,7 +246,7 @@ test('caller rejects an entrypoint replacement between matching the parent and r
 });
 
 test('resolved Desktop and CLI endpoints preserve issue #1 and send only while the selected identity is current', nativeIdentityOnly, async t => {
-  for (const entrypoint of ['claude-desktop', 'cli', 'sdk-cli']) {
+  for (const entrypoint of ['claude-desktop', 'claude-desktop-3p', 'cli', 'sdk-cli']) {
     await t.test(entrypoint, async sub => {
       const pipe = await mockPipe(sub);
       const setup = await fixture(sub, { entrypoint, socketPath: pipe.pipePath });

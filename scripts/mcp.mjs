@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import { isMainModule } from '../lib/entry-point.mjs';
 import os from 'node:os';
 import { defaultStateDir } from '../lib/store.mjs';
-import { CLAUDE_ENTRYPOINTS, callerSessionId } from '../lib/claude-sessions.mjs';
+import { CLAUDE_ENTRYPOINTS, callerSessionId, resolveClaudeCaller } from '../lib/claude-sessions.mjs';
+import { createClaudeModInbox } from '../lib/claude-mod-inbox.mjs';
+import { claudeModReceiver } from '../lib/claude-mod-receiver.mjs';
 import { stopProcessProbe } from '../lib/claude-process.mjs';
 import { CALL_DEADLINE_MS, WRITE_RESERVE_MS, startCall, throwIfStopped } from '../lib/call-time.mjs';
 import { OUTCOME_SCHEMA, REASONS, errorOutcome, outcome, sendErrorText, tagged } from '../lib/outcome.mjs';
@@ -79,6 +81,20 @@ const uiMessage = schema({ id: outputText, direction: { type: 'string', enum: ['
 const registryOf = env => env.CLAUDE_CODEX_BRIDGE_REGISTRY_DIR ||
   path.join(env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'sessions');
 const appToolMeta = { ui: { visibility: ['app'] }, 'openai/widgetAccessible': true };
+// $.mcp.call requires a listed tool; Claude supplies a separate plugin-origin marker on actual calls.
+const modInboxTool = {
+  name: 'claude_mod_inbox',
+  title: 'Bridge mod receiver',
+  description: 'Reserved for the installed Claude bridge mod. Model calls are refused.',
+  inputSchema: schema({
+    action: { type: 'string', enum: ['take', 'settle', 'close'] },
+    session_id: textProperty('Current Claude session.', 200),
+    instance: { type: 'string', pattern: '^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$' },
+    id: textProperty('Claim returned by take.', 100), accepted: { type: 'boolean' },
+  }, ['action', 'session_id', 'instance']),
+  outputSchema: schema({ id: outputText, text: outputText }),
+  annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: false },
+};
 
 export const TOOLS = [
   {
@@ -254,10 +270,12 @@ function errorResult(error, name) {
     _meta: { [OUTCOME_META]: result } };
 }
 
+const desktopReloadAdvice = 'Fully quit and reopen Claude Desktop, including its background instance.';
 const reloadAdvice = {
   cli: 'Run /reload-plugins in this Claude Code CLI conversation. Use /reload-plugins --force only if the reload is held.',
   'sdk-cli': 'Start a new Claude Code print-mode session.',
-  'claude-desktop': 'Fully quit and reopen Claude Desktop, including its background instance.',
+  'claude-desktop': desktopReloadAdvice,
+  'claude-desktop-3p': desktopReloadAdvice,
   'claude-vscode': 'Reload the VS Code window hosting this Claude Code session.',
   'codex-terminal': 'Restart this Codex CLI session.',
   'codex-desktop': 'Fully quit and reopen Codex Desktop; closing only its window does not load the update.',
@@ -333,6 +351,11 @@ function publishHostOnInitialize(env) {
 /** Standard MCP stdio only: no channel capability, HTTP listener, or shell tool. */
 export async function runMcpServer({ input = process.stdin, output = process.stdout, executor = executeDefault, env = process.env, deadlineMs } = {}) {
   let protocolVersion;
+  let claudeClient = false;
+  const receiver = claudeModReceiver({
+    resolve: signal => resolveClaudeCaller({ registryDir: registryOf(env), socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET, signal }),
+    open: endpoint => createClaudeModInbox(defaultStateDir({ env }), endpoint),
+  });
   let initialized = false;
   let stopped = false;
   let outstanding = 0;
@@ -376,7 +399,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
     stopProcessProbe();
-    resolveDone();
+    Promise.resolve(receiver.close()).catch(() => {}).then(resolveDone);
   }
 
   function flush() {
@@ -416,6 +439,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
       if (protocolVersion) return invalidRequest(id, 'This connection is already initialized.');
       if (typeof params?.protocolVersion !== 'string') return rpcError(id, -32602, 'initialize requires a protocolVersion string.');
       const publishing = publishHostOnInitialize(env);
+      claudeClient = params.clientInfo?.name === 'claude-code';
       protocolVersion = versions.includes(params.protocolVersion) ? params.protocolVersion : versions[0];
       const reply = respond({
         protocolVersion,
@@ -445,7 +469,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     }
     if (method === 'tools/list') {
       return params?.cursor !== undefined ? rpcError(id, -32602, 'This tool catalog does not use pagination.')
-        : respond({ tools: TOOLS });
+        : respond({ tools: claudeClient ? [...TOOLS, modInboxTool] : TOOLS });
     }
     if (method === 'tools/call') return callTool(message, request);
     return rpcError(id, -32601, 'Method not found.');
@@ -455,14 +479,17 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     if (typeof params?.name !== 'string' || (params._meta !== undefined && !object(params._meta))) {
       return rpcError(id, -32602, 'tools/call requires a tool name and object metadata.', 'invalid_argument');
     }
-    const tool = TOOLS.find(item => item.name === params.name);
+    const tool = claudeClient && params.name === modInboxTool.name ? modInboxTool : TOOLS.find(item => item.name === params.name);
     if (!tool) return rpcError(id, -32602, 'Unknown bridge tool.', 'invalid_argument');
     const args = Object.hasOwn(params, 'arguments') ? params.arguments : {};
     try {
       throwIfStopped(request.call.signal);
       try { validateArguments(args, tool); } catch (error) { throw tagged(error, 'invalid_argument'); }
-      const value = await executor(tool.name, args, { metadata: params._meta ?? {}, env,
-        signal: request.call.signal, callerSessionId: request.callerSessionId });
+      const context = { metadata: params._meta ?? {}, env, signal: request.call.signal, callerSessionId: request.callerSessionId };
+      if (tool === modInboxTool && hasCodexCallerMetadata(context.metadata)) {
+        throw tagged(new Error('Codex callers cannot claim a Claude receiver.'), 'access_denied');
+      }
+      const value = tool === modInboxTool ? await receiver.call(args, context) : await executor(tool.name, args, context);
       return rpcResult(id, toolResult(value, tool.name));
     } catch (error) {
       // Tool errors are data; do not write arguments, credentials, or stacks to stderr.

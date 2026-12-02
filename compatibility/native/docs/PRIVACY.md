@@ -18,6 +18,7 @@ By default, state is stored under `~/.local/share/claude-codex-bridge` in the us
 - Manual sends also save their text with the owning task's notice status. Older manual records may have only a fingerprint, from which the text cannot be recovered.
 - Conversation names, registry paths, and local routing addresses.
 - A Codex host-discovery record with recent local endpoint addresses, context task IDs, and process metadata.
+- For an active Claude mod receiver, a per-window file in `claude-mod-inbox/` with the process and session identity, receiver registration and local port. Message text travels in memory over the authenticated loopback connection. The delivery ledger and Claude conversation keep their ordinary copies. After a crash, the registration file can outlive its receiver.
 
 The local installer also saves a configured SSH alias in the staged MCP configuration. The alias identifies an operator-selected host; it is not an SSH credential. It is also a route identifier the models see: it appears after `ssh:` as `host_id` in discovery and send results and in saved deliveries returned by `list_deliveries`. Choose an alias that names no private person, company or machine.
 

@@ -446,7 +446,8 @@
     finally { state.catalogLoading = false; renderChats(); }
   }
   function clientLabel(chat) {
-    return chat.entrypoint === 'cli' ? 'Claude CLI' : chat.entrypoint === 'sdk-cli' ? 'Claude CLI (print)' : chat.entrypoint === 'claude-desktop' ? 'Claude Desktop' : chat.entrypoint === 'claude-vscode' ? 'Claude VS Code' : 'Claude Code';
+    if (['claude-desktop', 'claude-desktop-3p'].includes(chat.entrypoint)) return 'Claude Desktop';
+    return chat.entrypoint === 'cli' ? 'Claude CLI' : chat.entrypoint === 'sdk-cli' ? 'Claude CLI (print)' : chat.entrypoint === 'claude-vscode' ? 'Claude VS Code' : 'Claude Code';
   }
   // V10: whether the session runs now, not a state the user chose.
   const availability = chat => chat.live ? 'Open' : 'Not open';
@@ -1065,7 +1066,7 @@
     await refresh(); initialLoad = true;
   } else {
     try {
-      const result = await rpc('ui/initialize', { appInfo: { name: 'desktop-bridge-panel', version: '1.1.0' }, appCapabilities: {}, protocolVersion: '2026-01-26' });
+      const result = await rpc('ui/initialize', { appInfo: { name: 'desktop-bridge-panel', version: '1.2.0' }, appCapabilities: {}, protocolVersion: '2026-01-26' });
       theme(result.hostContext); hostComposer(result.hostContext); notify('ui/notifications/initialized', {});
       await refresh(false, await waitForInitialPanel());
       initialLoad = true;

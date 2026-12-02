@@ -1,0 +1,102 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { PassThrough } from 'node:stream';
+import { once } from 'node:events';
+import { claudeModReceiver } from '../lib/claude-mod-receiver.mjs';
+import { runMcpServer } from '../scripts/mcp.mjs';
+
+const endpoint = { sessionId: randomUUID(), pid: 123, procStart: '100', pidDomain: 'machine', entrypoint: 'cli', socketPath: '/private/inbox', token: 'test' };
+const args = { action: 'take', instance: randomUUID(), session_id: endpoint.sessionId };
+const context = { callerSessionId: endpoint.sessionId, signal: new AbortController().signal,
+  metadata: { 'claudecode/toolUseId': 'toolu_plugin_test' } };
+const reason = expected => error => error.reason === expected;
+
+test('only an interactive main Claude plugin call can bind its own session', async () => {
+  let parent = endpoint;
+  const receiver = claudeModReceiver({ resolve: async () => parent, open: () => assert.fail('Unexpected receiver') });
+  for (const metadata of [{}, { 'claudecode/toolUseId': 'toolu_model' }, { ...context.metadata, 'claudecode/agentId': 'child' }]) {
+    await assert.rejects(receiver.call(args, { ...context, metadata }), reason('access_denied'));
+  }
+  await assert.rejects(receiver.call({ ...args, id: 'foreign' }, context), reason('invalid_argument'));
+  await assert.rejects(receiver.call(args, { ...context, callerSessionId: null }), reason('caller_changed'));
+  await assert.rejects(receiver.call({ ...args, session_id: 'other' }, context), reason('caller_changed'));
+  parent = { ...endpoint, entrypoint: 'sdk-cli' };
+  await assert.rejects(receiver.call(args, context), reason('caller_changed'));
+});
+
+test('one mod owns the pending claim and settles it only after another caller proof', async () => {
+  const settled = [];
+  let proofs = 0, closed = 0;
+  const inbox = { take: async () => ({ id: '1', text: 'peer text' }), settle(id, accepted) { settled.push([id, accepted]); return true; }, close() { closed++; } };
+  const receiver = claudeModReceiver({ resolve: async () => { proofs++; return endpoint; }, open: () => inbox });
+  assert.deepEqual(await receiver.call(args, context), { id: '1', text: 'peer text' });
+  assert.equal(proofs, 2);
+  const ack = { ...args, action: 'settle', id: '1', accepted: true };
+  await assert.rejects(receiver.call(args, context), reason('target_busy'));
+  await assert.rejects(receiver.call({ ...ack, instance: randomUUID() }, context), reason('access_denied'));
+  await assert.rejects(receiver.call({ ...ack, id: 'other' }, context), reason('invalid_argument'));
+  assert.deepEqual(await receiver.call(ack, context), {});
+  await assert.rejects(receiver.call(ack, context), reason('invalid_argument'));
+  assert.deepEqual(settled, [['1', true]]);
+  assert.deepEqual(await receiver.call({ ...args, action: 'close' }, context), {});
+  await receiver.close();
+  assert.equal(closed, 1);
+  await assert.rejects(receiver.call(args, context), reason('caller_changed'));
+});
+
+test('a session or credential switch during the long poll discards the old generation', async () => {
+  let current = endpoint, closed = 0;
+  const receiver = claudeModReceiver({ resolve: async () => current, open: () => ({
+    async take() { current = { ...endpoint, token: 'replaced' }; return { id: '1', text: 'peer text' }; },
+    settle: () => assert.fail('Uncertain receipt cannot be settled'), close() { closed++; },
+  }) });
+  await assert.rejects(receiver.call(args, context), reason('caller_changed'));
+  assert.equal(closed, 1);
+  await receiver.close();
+});
+
+test('a take already proving its caller cannot republish a closed receiver', async () => {
+  let resumeFirst;
+  const first = new Promise(resolve => { resumeFirst = resolve; });
+  let proofs = 0;
+  const receiver = claudeModReceiver({ resolve: () => proofs++ ? endpoint : first, open: () => assert.fail('receiver reopened') });
+  const late = receiver.call(args, context);
+  await receiver.call({ ...args, action: 'close' }, context);
+  resumeFirst(endpoint);
+  await assert.rejects(late, reason('caller_changed'));
+});
+
+test('only the Claude host sees the mod tool in MCP discovery; model calls and Codex metadata are rejected', async () => {
+  for (const name of ['claude-code', 'codex']) {
+    const input = new PassThrough(), output = new PassThrough();
+    const replies = new Map();
+    let text = '';
+    output.on('data', chunk => {
+      text += chunk.toString();
+      while (text.includes('\n')) {
+        const index = text.indexOf('\n');
+        const reply = JSON.parse(text.slice(0, index));
+        text = text.slice(index + 1);
+        replies.set(reply.id, reply);
+        output.emit('reply');
+      }
+    });
+    const done = runMcpServer({ input, output, env: {} });
+    const send = (method, params, id) => input.write(JSON.stringify({ jsonrpc: '2.0', method, params, id }) + '\n');
+    try {
+      send('initialize', { protocolVersion: '2025-11-25', clientInfo: { name, version: 'test' } }, 1);
+      send('notifications/initialized', {});
+      send('tools/list', {}, 2);
+      send('tools/call', { name: 'claude_mod_inbox', arguments: args }, 3);
+      send('tools/call', { name: 'claude_mod_inbox', arguments: args, _meta: { ...context.metadata, 'openai/threadId': 'other' } }, 4);
+      while (![2, 3, 4].every(id => replies.has(id))) await once(output, 'reply', { signal: AbortSignal.timeout(3000) });
+      assert.equal(replies.get(2).result.tools.some(t => t.name === 'claude_mod_inbox'), name === 'claude-code');
+      for (const id of [3, 4]) {
+        const reply = replies.get(id);
+        if (name === 'claude-code') assert.equal(reply.result._meta['bridge-claude-codex/outcome'].outcome.reason, 'access_denied');
+        else assert.equal(reply.error.code, -32602);
+      }
+    } finally { input.end(); await done; }
+  }
+});

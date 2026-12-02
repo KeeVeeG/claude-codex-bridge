@@ -296,6 +296,7 @@ test('list_claude_sessions output schema accepts terminal Claude Code sessions a
   assertSchema({ sessions: [session('cli')] }, tool.outputSchema, 'terminal session');
   assertSchema({ sessions: [session('sdk-cli')] }, tool.outputSchema, 'noninteractive terminal session');
   assertSchema({ sessions: [session('claude-desktop')] }, tool.outputSchema, 'desktop session');
+  assertSchema({ sessions: [session('claude-desktop-3p')] }, tool.outputSchema, 'desktop session with a third-party provider');
   assert.throws(() => assertSchema({ sessions: [session('unknown-cli')] }, tool.outputSchema, 'unknown entrypoint'));
 });
 

@@ -173,6 +173,11 @@ test('release ZIPs contain exactly the native or portable allowlist and reproduc
   assert.deepEqual([...native.keys()].sort(), [...NATIVE_RUNTIME_FILES].sort());
   assert.equal(native.has('plugin.json'), false);
   assert.equal(native.has('mcp.json'), false);
+  const { modules } = JSON.parse(native.get('hooks/hooks.json'));
+  assert.deepEqual(modules, ['./receive.js']);
+  assert.ok(native.has(path.posix.join('hooks', modules[0])));
+  assert.deepEqual(JSON.parse(native.get('.codex-plugin/plugin.json')).hooks, { hooks: {} });
+  assert.equal(JSON.parse(native.get('.claude-plugin/plugin.json')).userConfig.receiveCodexMessages.default, false);
   assert.equal(JSON.parse(native.get('config/plugin-source.json').toString()).version, first.version);
   assert.equal(JSON.parse(native.get('config/plugin-source.json').toString()).name, 'bridge-claude-codex');
   const nativePackage = JSON.parse(native.get('package.json'));
@@ -188,6 +193,7 @@ test('release ZIPs contain exactly the native or portable allowlist and reproduc
   const portable = unzipStored(fs.readFileSync(first.archives[2]));
   assert.deepEqual([...portable.keys()].sort(), [...PORTABLE_RUNTIME_FILES].sort());
   assert.equal(JSON.parse(portable.get('plugin.json').toString()).version, first.version);
+  assert.deepEqual(JSON.parse(portable.get('plugin.json')).extensions['com.openai'].hooks, { hooks: {} });
   assert.equal(JSON.parse(portable.get('mcp.json').toString()).mcpServers[PLUGIN_NAME].type, 'stdio');
   assert.equal(JSON.parse(portable.get('package.json')).scripts, undefined);
   assert.equal(JSON.parse(fs.readFileSync(path.join(source, 'package.json'))).scripts.package, 'node scripts/package.mjs');
@@ -240,6 +246,7 @@ test('publication metadata permits only bundled asset references and reviewed pu
   for (const mutate of [
     value => { value.extensions[marker] = { path: `/${marker}/source` }; },
     value => { value.extensions['com.openai'].path = `/${marker}/source`; },
+    value => { value.extensions['com.openai'].hooks = './hooks/hooks.json'; },
     value => { value.homepage = `/${marker}/index.html`; },
     value => { value.repository = `https://${marker}.example.invalid/repo`; },
     value => { value.author.url = `file:///${marker}/author`; },

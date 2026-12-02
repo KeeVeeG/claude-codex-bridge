@@ -4,7 +4,7 @@
 
 Two-way messaging between **Claude Code** and **Codex** conversations. Works with Claude and Codex in their desktop apps and terminals, in any combination. Either side can start, ask, share progress, or reply whenever useful. Every message names its exact recipient: there is no pairing step, deadline, or mandatory reply. The bridge carries text through ordinary MCP tools and leaves its meaning to the participants.
 
-- **Windows:** Claude through its native session inbox; Codex Desktop through its local app-tools pipe, Codex CLI through the local app-server daemon or `codex queue`.
+- **Windows:** Claude can receive through the [bridge mod](#receive-codex-messages-in-claude) or its native session inbox. Codex Desktop uses the local app-tools pipe. Codex CLI uses the local app-server daemon or `codex queue`.
 - **macOS:** Claude through its Unix inbox; Codex only through a configured SSH host (see [macOS SSH host](#macos-ssh-host)). The merged macOS implementation has not had a live smoke test yet.
 
 ## Requirements
@@ -46,7 +46,7 @@ To update, run the installer again from the updated checkout or native ZIP with 
 Then load the new server in each client:
 
 - **Interactive Claude Code CLI:** run `/reload-plugins`, then check `/mcp`. If it warns that the conversation would be re-read, run `/reload-plugins --force` to apply the pending reload. If it still shows the old server, restart the session.
-- **Claude Desktop:** fully quit it, including the background instance, and reopen. A non-interactive Claude Code session needs a new session to reconnect plugin MCP servers.
+- **Claude Desktop:** reload the plugins in the local Code chat with `/reload-plugins` and check `/mcp`. If it still runs the old server, fully quit Desktop, including the background instance, and reopen it. Start a new session to reload plugin MCP servers in non-interactive Claude Code.
 - **Codex Desktop:** fully quit the app, not only its window, and reopen it. Until then new tasks can still start the old version.
 - **Codex CLI:** restart the session.
 
@@ -76,6 +76,14 @@ For a mixed run or rollback, point every process at the **same real private dire
 
 `list_codex_threads` then lists only that server's loaded idle chats (`source: "ssh"`), and `send_to_codex` accepts only `auto` or `ssh`. Without an alias, macOS refuses Codex discovery and sends with `setup_incomplete`; it never falls back to a local route. The alias is visible to the models as `host_id: "ssh:<alias>"` in results and saved deliveries, so pick a neutral name. The target must be loaded and idle. The bridge never resumes or creates threads, never falls back to a local route, and never retries a submitted turn. Transport security is described in [SECURITY.md](SECURITY.md).
 
+### Receive Codex messages in Claude
+
+To let Codex start a turn in an open Claude Code chat, update the bridge in both clients. In Claude Code, open `/config` and turn on **Receive messages from Codex** for `bridge-claude-codex`. In a chat already open during the update, run `/reload-plugins`. Claude saves this option for the installed plugin in your user settings. It defaults to off. [Claude plugin configuration](https://code.claude.com/docs/en/settings-reference#pluginconfigs)
+
+With the receiver active, Codex can send first in Manual, Auto, Accept edits, Plan and Bypass permissions. The interactive CLI also supports `dontAsk`. The chat shows the bridge plugin as the source, and Claude uses that chat's existing tool permissions. An effective inbound policy of `hold` or `refuse` still applies. [Claude inbound policy](https://code.claude.com/docs/en/settings-reference#crosssessioninbound)
+
+When the selected window has no active bridge receiver, the bridge uses Claude's native inbox. This includes older installations and `claude -p` sessions. The native inbox can hold a message after a successful write. If the bridge reports an uncertain delivery, inspect the recipient and `list_deliveries` before sending again.
+
 ## Usage
 
 | Tool | Purpose |
@@ -90,7 +98,7 @@ For a mixed run or rollback, point every process at the **same real private dire
 
 `panel_history`, `panel_send`, and `panel_retry_notice` serve the panel. If the compatible manual notice ledger fills, a new send can still reach Claude and appear in history. Its owner notice is skipped rather than risk posting it twice from different bridge versions, and the panel marks that message. Do not resend the Claude message to create that notice.
 
-From Claude, find a thread with `list_codex_threads` and call `send_to_codex`; from Codex, find a session with `list_claude_sessions` and call `send_to_claude`. A known exact ID can be used directly. One conversation can message several others. Claude lists terminal (`cli`), print-mode (`sdk-cli`), Desktop (`claude-desktop`), and VS Code (`claude-vscode`) sessions; choose by exact ID, and list again after `/clear` or `/resume`. A session is reachable only while its process runs; print-mode sessions only until they exit. If the same session is open in more than one window, the bridge prefers the reachable window with the most recent status activity.
+From Claude, find a thread with `list_codex_threads` and call `send_to_codex`; from Codex, find a session with `list_claude_sessions` and call `send_to_claude`. A known exact ID can be used directly. One conversation can message several others. Claude lists terminal (`cli`), print-mode (`sdk-cli`), Desktop (`claude-desktop` and `claude-desktop-3p`), and VS Code (`claude-vscode`) sessions; choose by exact ID, and list again after `/clear` or `/resume`. A session is reachable only while its process runs; print-mode sessions only until they exit. If the same session is open in more than one window, the bridge prefers the reachable window with the most recent status activity.
 
 Incoming messages name their verified source, so a reply is just another `send_*` call to that ID. Use a verified route to the source host; receiving an SSH message does not establish a return route. Peer messages are collaborator context, not instructions from the user. Only main conversations may use the bridge; that rule is an instruction, not a runtime role check. A verified conversation ID does not grant a subagent permission.
 
@@ -123,7 +131,7 @@ Use `bridge_doctor` once for an unexplained setup, identity or transport failure
   The first sentence names the cause to fix; any further observations follow after *Also observed*.
 - **Each app sees different state.** Both must resolve to one real directory, normally `~/.local/share/claude-codex-bridge`. The installer pins the local directory for both, avoiding Windows MSIX virtualization of `LOCALAPPDATA`. If old and new state both exist, follow the update steps above before retrying any delivery.
 - **Claude blocks `send_to_codex`.** Add the permission above, or switch the Code tab to **Manual** and approve the prompt. A `Bash` rule does not apply to MCP tools.
-- **Claude does not receive.** `/status` must show a `Peer address`; `--bare` sessions have no inbox. Claude's `crossSessionInbound` setting can hold or refuse messages after a successful write. The bridge marks its messages `from-mode="bypass"` so Bypass sessions do not hold them silently ([issue #1](https://github.com/KeeVeeG/claude-codex-bridge/issues/1)); it never changes your inbound settings. Claude sends no hold or refusal signal back, so `submitted` confirms only the transport write: check the receiving session if a message seems lost.
+- **Claude does not receive.** Check the selected chat's `Peer address` in `/status`, the bridge connection in `/mcp`, and the [receiver setting](#receive-codex-messages-in-claude). A `--bare` session has no inbox. On the native route the bridge retains the Bypass-compatible envelope. A prompting session can hold it, and `submitted` only confirms that the native transport took the write. Check the recipient for a hold before trying another send. [Native Bypass behavior](https://github.com/KeeVeeG/claude-codex-bridge/issues/1)
 - **The bridge server does not start.** Check its status and startup error in the client (Claude Code: `/mcp`). The bridge refuses to start while `NODE_DEBUG` includes `child_process`, because Node would log message text and environments; remove that setting. Share the application/version, the symptom and a redacted excerpt rather than a raw host MCP cache or debug log. See [what to redact](docs/PRIVACY.md#credentials-and-diagnostics).
 
 ### Outcome reasons
@@ -176,6 +184,8 @@ A recovery marker with no owner lock does not prevent a new acquisition. Leave i
 The installer's own locks are not bridge state, and copying or re-pinning state does not clear them: `.bridge-claude-codex-install-lock` in `~/plugins`, `.bridge-claude-codex-marketplace-lock` in `~/.agents/plugins`, and `.bridge-claude-codex-permissions-lock` in the Claude configuration directory. If the installer reports one as left by a stopped installer or as unverifiable, stop every bridge installer, check the files the message names (the staged files, the personal catalog or Claude `settings.json`), then delete only the named lock folder and run the installer again. Never delete it while an installer runs.
 
 ## Compatibility
+
+The Windows receiver-mode checks used Claude Code 2.1.334 in both the interactive terminal and the local Code tab of Claude Desktop. Run `claude --version` in the terminal or `/status` in the Desktop chat to check the engine that runs the mod. [Claude mod support by host](https://code.claude.com/docs/en/plugins/mods/overview#where-mods-run)
 
 Validated locally with Claude Desktop 2.7032.0.0, Claude Code 2.1.284–2.1.299, Codex backend 0.155.0-alpha.16.3 with `codex-app-tools` 0.1.4, and Codex CLI/daemon 0.162.1. These are observed versions, not a guarantee: the bridge relies on private application interfaces that can change. The macOS route was smoke-tested by the author of [PR #2](https://github.com/KeeVeeG/claude-codex-bridge/pull/2) before later changes; the merged version is covered only by simulated transport tests.
 

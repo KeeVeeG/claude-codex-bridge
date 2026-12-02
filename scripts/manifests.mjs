@@ -17,6 +17,7 @@ export const COMMON_RUNTIME_FILES = [
   'lib/bridge-service.mjs', 'lib/codex-host.mjs', 'scripts/mcp.mjs',
   'lib/claude-history.mjs', 'lib/bridge-history.mjs', 'lib/history-ledger-reader.mjs', 'lib/manual-service.mjs', 'lib/manual-ledger.mjs', 'lib/codex-settings.mjs', 'lib/ws-jsonrpc.mjs', 'lib/codex-binary.mjs', 'lib/codex-daemon.mjs', 'lib/codex-peer.mjs', 'ui/bridge.html',
   'scripts/manifests.mjs', 'scripts/install.mjs', 'skills/bridge/SKILL.md',
+  'hooks/hooks.json', 'hooks/receive.js', 'lib/claude-mod-inbox.mjs', 'lib/claude-mod-receiver.mjs',
   'package.json', 'README.md', 'LICENSE', 'SECURITY.md', 'docs/PRIVACY.md', 'docs/PUBLISHING.md', 'docs/TERMS.md',
   'assets/bridge.svg', 'assets/bridge-dark.svg',
 ];
@@ -101,8 +102,12 @@ function validatePublicationMetadata(manifest) {
   const codex = extensions?.['com.openai'];
   const face = codex?.interface;
   if (!object(extensions) || Object.keys(extensions).some(key => key !== 'com.openai') ||
-      !object(codex) || Object.keys(codex).some(key => key !== 'interface') || !object(face)) {
-    throw new Error('This bridge requires only interface metadata in extensions.com.openai.');
+      !object(codex) || Object.keys(codex).some(key => !['interface', 'hooks'].includes(key)) || !object(face)) {
+    throw new Error('Unsupported metadata in extensions.com.openai.');
+  }
+  // Both clients discover hooks/hooks.json. Declare empty Codex hooks so only Claude loads its mod.
+  if (!isDeepStrictEqual(codex.hooks, { hooks: {} })) {
+    throw new Error('extensions.com.openai.hooks must declare empty Codex hooks.');
   }
   if (Object.keys(face).some(key => !INTERFACE_FIELDS.has(key))) throw new Error('Unsupported plugin.json interface field.');
   for (const field of INTERFACE_ASSET_FIELDS) {
@@ -156,7 +161,15 @@ export function compatibilityFiles(manifest, mcp) {
   return {
     '.codex-plugin/plugin.json': { ...metadata, skills: './skills/', mcpServers: { [PLUGIN_NAME]: codexServer },
       ...structuredClone(manifest.extensions['com.openai']) },
-    '.claude-plugin/plugin.json': { ...metadata, skills: './skills/', mcpServers: { [PLUGIN_NAME]: claudeServer } },
+    '.claude-plugin/plugin.json': {
+      ...metadata, skills: './skills/', mcpServers: { [PLUGIN_NAME]: claudeServer },
+      userConfig: {
+        receiveCodexMessages: {
+          type: 'boolean', title: 'Receive messages from Codex', default: false,
+          description: 'Allow this bridge to start a turn in this Claude chat when a verified local Codex conversation sends a message. Explicit inbound hold and refuse policies still apply.',
+        },
+      },
+    },
   };
 }
 

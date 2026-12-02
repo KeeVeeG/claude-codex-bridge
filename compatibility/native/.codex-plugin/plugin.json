@@ -1,6 +1,6 @@
 {
   "name": "bridge-claude-codex",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Asynchronous two-way messaging between Claude Code and Codex conversations.",
   "author": {
     "name": "KeeVeeG",
@@ -40,6 +40,9 @@
         "CLAUDE_CODEX_BRIDGE_SSH_HOST"
       ]
     }
+  },
+  "hooks": {
+    "hooks": {}
   },
   "interface": {
     "displayName": "Claude–Codex Bridge",

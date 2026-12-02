@@ -93,10 +93,15 @@ try {
   const inPlace = typeof own[0].readFromFolder === 'string', claudeRoot = inPlace ? own[0].readFromFolder : own[0].installPath;
   assert.equal(inPlace ? own[0].folderVersion : own[0].version, after, 'Claude loads the upgraded version');
   assert.ok(own[0].mcpServers?.[PLUGIN], 'Claude lists the server it resolved');
+  run('claude.exe', ['plugin', 'validate', claudeRoot], 'Claude validation of the upgraded plugin');
+  for (const name of ['hooks/hooks.json', 'hooks/receive.js']) {
+    assert.deepEqual(fs.readFileSync(path.join(claudeRoot, name)), fs.readFileSync(path.join(packaged, name)), `Claude loads the packaged ${name}`);
+  }
   const market = readJson(path.join(home, '.agents', 'plugins', 'marketplace.json')).name;
   assert.equal(parseToml(fs.readFileSync(path.join(env.CODEX_HOME, 'config.toml'), 'utf8')).plugins?.[`${PLUGIN}@${market}`]?.enabled, true, 'Codex has the bridge turned on');
   const codexCache = path.join(env.CODEX_HOME, 'plugins', 'cache', market, PLUGIN), codexRoot = path.join(codexCache, after);
   assert.deepEqual(fs.readdirSync(codexCache), [after], 'Codex keeps one copy of the upgraded version');
+  assert.deepEqual(readJson(path.join(codexRoot, '.codex-plugin', 'plugin.json')).hooks, { hooks: {} }, 'Codex leaves the receiver to Claude');
 
   const panel = fs.readFileSync(path.join(packaged, 'ui', 'bridge.html'), 'utf8');
   // The server fills its call deadline into the shipped panel; everything else must be the packaged bytes.
