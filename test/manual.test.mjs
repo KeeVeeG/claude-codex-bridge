@@ -87,6 +87,21 @@ test('human manual send preserves full text and provenance and posts one context
   assert.equal(setup.notices.length, 1);
 });
 
+test('configured Claude sessions that prompt receive an undeclared sender class', windowsOnly, async t => {
+  const setup = await setupFixture(t);
+  const key = 'CLAUDE_CODEX_BRIDGE_CLAUDE_PROMPTING_SESSIONS';
+  setup.context.env[key] = randomUUID();
+  await manualSend(setup.args, setup.context);
+
+  setup.context.env[key] += `, ${setup.args.session_id}`;
+  await manualSend({ ...setup.args, message_id: 'configured-prompting-session' }, setup.context);
+
+  const frames = userFrames(setup.claude);
+  assert.equal(frames.length, 2);
+  assert.match(frames[0].message.message.content, /^<cross-session-message\b[^>]* from-mode="bypass">/);
+  assert.match(frames[1].message.message.content, /^<cross-session-message from-name="[^"]*">/);
+});
+
 // Alias avoids shadowing the setup helper with a readable local fixture name.
 const setupFixture = setup;
 

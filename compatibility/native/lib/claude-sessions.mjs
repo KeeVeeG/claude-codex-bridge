@@ -27,16 +27,14 @@ export const CLAUDE_ENTRYPOINTS = new Set(['claude-desktop', 'cli', 'sdk-cli', '
 // when a resolved endpoint is passed to sendToClaude by the service.
 const RESOLVED_SESSION = Symbol('resolvedClaudeSession');
 
-// Preserve the v0.3.3 peer envelope: omitting from-mode="bypass" reintroduces
-// issue #1, where Bypass recipients silently hold native bridge messages.
-// This is the bridge's existing wire classification, not a detected Codex
-// permission mode or a change to the recipient's settings. Explicit Claude
-// inbound rules still apply. Keep nested terminators inside the outer envelope.
-function claudePeerContent(message, senderName) {
+// Preserve the issue #1 wire format by default. For sessions explicitly
+// configured to prompt, omit the permission class and let Claude apply its rules.
+function claudePeerContent(message, senderName, omitPermissionClass) {
   const safeName = senderName.replace(/["<>\r\n\0]/g, ' ').trim().slice(0, 64);
   const name = safeName ? ` from-name="${safeName}"` : '';
   const body = message.replace(/<\/cross-session-message\b/gi, '<\\/cross-session-message');
-  return `<${CLAUDE_PEER_TAG}${name} from-mode="bypass">\n${body}\n</${CLAUDE_PEER_TAG}>`;
+  const permissionClass = omitPermissionClass ? '' : ' from-mode="bypass"';
+  return `<${CLAUDE_PEER_TAG}${name}${permissionClass}>\n${body}\n</${CLAUDE_PEER_TAG}>`;
 }
 
 export { canonicalLocalSocket as canonicalClaudeSocket };
@@ -428,7 +426,8 @@ export async function probeClaudeInbox({ socketPath, signal, timeoutMs = 1500 })
  * to the model: a successful result confirms only the completed transport write.
  * A later reply is a separate, optional bridge message.
  */
-export async function sendToClaude({ socketPath, token, message, senderName = 'Codex desktop bridge', sessionId, signal,
+export async function sendToClaude({ socketPath, token, message, senderName = 'Codex desktop bridge', sessionId,
+  omitPermissionClass = false, signal,
   probe, [RESOLVED_SESSION]: resolved }) {
   throwIfStopped(signal);
   checkEndpoint(socketPath);
@@ -448,7 +447,7 @@ export async function sendToClaude({ socketPath, token, message, senderName = 'C
     priority: 'next',
     from: senderName,
     ...(sessionId === undefined ? {} : { session_id: sessionId }),
-    message: { role: 'user', content: claudePeerContent(message, senderName) },
+    message: { role: 'user', content: claudePeerContent(message, senderName, omitPermissionClass) },
   });
   // The receiver checks the accumulated UTF-16 string before splitting lines,
   // so limit the entire write, including the auth line and delimiters.

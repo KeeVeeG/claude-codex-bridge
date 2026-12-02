@@ -345,6 +345,15 @@ test('installer pins an explicit shared state override without changing portable
   assert.equal(fs.readFileSync(sourceFile, 'utf8'), sourceBefore);
 });
 
+test('installer pins the explicitly configured list of Claude sessions that prompt', t => {
+  const { homeDir } = fixture(t);
+  const key = 'CLAUDE_CODEX_BRIDGE_CLAUDE_PROMPTING_SESSIONS';
+  const configured = '7c794d9e-250a-4f82-ac30-e3847fdca9f0';
+  const prepared = prepareInstallation({ sourceRoot: root, homeDir, codex: true, claude: false,
+    env: { [key]: configured } });
+  assert.equal(stagedServer(prepared.destination, '.codex-plugin').env[key], configured);
+});
+
 test('staged Claude and Codex configurations start the complete MCP catalog from Unicode paths and an unrelated working directory', async t => {
   const { homeDir } = fixture(t);
   const sourceCodexPath = path.join(root, '.codex-plugin', 'plugin.json');

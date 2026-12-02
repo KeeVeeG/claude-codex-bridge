@@ -706,6 +706,8 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
     if (env[key]) portableServer.env[key] = path.resolve(env[key]);
   }
   if (env.CLAUDE_CODEX_BRIDGE_DAEMON === 'off') portableServer.env.CLAUDE_CODEX_BRIDGE_DAEMON = 'off';
+  const promptingSessions = env.CLAUDE_CODEX_BRIDGE_CLAUDE_PROMPTING_SESSIONS;
+  if (promptingSessions !== undefined) portableServer.env.CLAUDE_CODEX_BRIDGE_CLAUDE_PROMPTING_SESSIONS = promptingSessions;
   const generated = new Set(['package.json', ...Object.keys(bundle.files)]);
   const sources = COMMON_RUNTIME_FILES.filter(relative => !generated.has(relative)).map(relative => ({ relative, filename: checkedSource(root, relative) }));
   refuseLink(pluginsDir);

@@ -123,8 +123,14 @@ Use `bridge_doctor` once for an unexplained setup, identity or transport failure
   The first sentence names the cause to fix; any further observations follow after *Also observed*.
 - **Each app sees different state.** Both must resolve to one real directory, normally `~/.local/share/claude-codex-bridge`. The installer pins the local directory for both, avoiding Windows MSIX virtualization of `LOCALAPPDATA`. If old and new state both exist, follow the update steps above before retrying any delivery.
 - **Claude blocks `send_to_codex`.** Add the permission above, or switch the Code tab to **Manual** and approve the prompt. A `Bash` rule does not apply to MCP tools.
-- **Claude does not receive.** `/status` must show a `Peer address`; `--bare` sessions have no inbox. Claude's `crossSessionInbound` setting can hold or refuse messages after a successful write. The bridge marks its messages `from-mode="bypass"` so Bypass sessions do not hold them silently ([issue #1](https://github.com/KeeVeeG/claude-codex-bridge/issues/1)); it never changes your inbound settings. Claude sends no hold or refusal signal back, so `submitted` confirms only the transport write: check the receiving session if a message seems lost.
+- **Claude does not receive.** `/status` must show a `Peer address`. Sessions started with `--bare` have no inbox. The bridge uses the Bypass-compatible envelope by default ([issue #1](https://github.com/KeeVeeG/claude-codex-bridge/issues/1)). Claude Desktop can hold that envelope when the receiving session prompts for permissions. Configure those exact sessions as described below. `submitted` confirms the transport write. Check the receiving conversation to verify delivery.
 - **The bridge server does not start.** Check its status and startup error in the client (Claude Code: `/mcp`). The bridge refuses to start while `NODE_DEBUG` includes `child_process`, because Node would log message text and environments; remove that setting. Share the application/version, the symptom and a redacted excerpt rather than a raw host MCP cache or debug log. See [what to redact](docs/PRIVACY.md#credentials-and-diagnostics).
+
+### Claude Desktop sessions that prompt for permissions
+
+The bridge cannot determine a Claude session's live permission mode. For sessions that prompt for permissions, set `CLAUDE_CODEX_BRIDGE_CLAUDE_PROMPTING_SESSIONS` to their exact session IDs from `list_claude_sessions`, separated by commas. The bridge omits the sender permission class for those destinations. Other destinations continue to use the Bypass-compatible envelope.
+
+For a local Windows installation, set the variable before running `node scripts/install.mjs --codex` and restart Codex Desktop. With a marketplace installation, provide the variable in the Codex bridge server environment. Update the list when a selected session ID or permission mode changes. Claude's explicit `crossSessionInbound` rules and tool permissions still apply.
 
 ### Outcome reasons
 

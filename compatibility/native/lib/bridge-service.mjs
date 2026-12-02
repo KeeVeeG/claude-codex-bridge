@@ -848,7 +848,10 @@ async function deliver(name, args, context, config, who, held) {
         : who.transport === 'terminal' && config.platform === 'win32' ? '; reply transport unverified' : '';
       const notice = collaboratorNotice(`[${source} ${quoted(route.from.id)}; bridge message ${quoted(messageId)}${hint}]`, args.message,
         context.manual === true ? 'human' : 'peer');
-      receipt = await sendToClaude({ ...endpoint, message: notice, senderName: senderLabel(route.from.id), signal, probe: context.processProbe });
+      const promptingSessions = config.env.CLAUDE_CODEX_BRIDGE_CLAUDE_PROMPTING_SESSIONS ?? '';
+      const omitPermissionClass = promptingSessions.split(',').some(id => id.trim() === route.to.id);
+      receipt = await sendToClaude({ ...endpoint, message: notice, senderName: senderLabel(route.from.id),
+        omitPermissionClass, signal, probe: context.processProbe });
     } else if (terminalTarget) {
       let sent;
       try {
