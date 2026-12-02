@@ -72,7 +72,7 @@ test('human manual send preserves full text and provenance and posts one context
   assert.match(received, /User sent from Codex Desktop task/);
   assert.ok(received.includes(setup.args.message));
   assert.match(received, /^<cross-session-message[\s\S]*<\/cross-session-message>$/);
-  assert.match(received, /^<cross-session-message\b[^>]* from-mode="bypass">/, 'manual sends must retain the issue #1 fix');
+  assert.match(received, /^<cross-session-message(?: from-name="[^"]*")?>/);
   assert.equal(setup.notices.length, 1);
   assert.equal(setup.notices[0].threadId, setup.owner);
   assert.equal(setup.notices[0].arguments.threadId, setup.owner);

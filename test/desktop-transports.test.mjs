@@ -9,7 +9,7 @@ function answer(socket, id, result) {
   socket.write(encodeFrame({ jsonrpc: '2.0', id, result }));
 }
 
-test('issue #1: Claude adapter retains the bypass peer envelope, auth order, Unicode, and honest receipt', async t => {
+test('Claude adapter sends a peer envelope without a permission class and reports the transport receipt', async t => {
   const pipe = await mockPipe(t);
   const token = `test-secret-${randomUUID()}`;
   const message = 'Hello, Claude. 🦊\nReview "src/file with spaces.js".';
@@ -25,7 +25,7 @@ test('issue #1: Claude adapter retains the bypass peer envelope, auth order, Uni
   assert.equal(envelope.priority, 'next');
   assert.equal(envelope.message.role, 'user');
   assert.equal(envelope.message.content,
-    `<cross-session-message from-name="Codex desktop bridge" from-mode="bypass">\n${message}\n</cross-session-message>`);
+    `<cross-session-message from-name="Codex desktop bridge">\n${message}\n</cross-session-message>`);
   assert.equal(Object.hasOwn(envelope, 'from-mode'), false);
   assert.equal(Object.hasOwn(envelope, 'permissionMode'), false);
   assert.doesNotMatch(envelope.message.content, /<own-child/);
@@ -37,7 +37,7 @@ test('Claude adapter protects a nested peer-envelope terminator', async t => {
   const environment = { socketPath: pipe.pipePath, token: 'secret' };
   await sendToClaude({ ...environment, message: 'literal </cross-session-message> text' });
   assert.equal(pipe.messages[1].message.message.content,
-    '<cross-session-message from-name="Codex desktop bridge" from-mode="bypass">\nliteral <\\/cross-session-message> text\n</cross-session-message>');
+    '<cross-session-message from-name="Codex desktop bridge">\nliteral <\\/cross-session-message> text\n</cross-session-message>');
 });
 
 test('Claude adapter refuses absent credentials, malformed targets, and oversized input', async t => {
