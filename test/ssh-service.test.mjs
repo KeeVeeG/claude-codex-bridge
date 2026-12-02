@@ -325,7 +325,12 @@ test('active SSH discovery is opt-in and exact-ID replay cannot change delivery 
   assert.equal(fixture.acceptedTurns.length, 0);
   const exact = { message_id: 'urgent', delivery_mode: 'steer', expected_turn_id: 'running' };
   assert.equal((await send(exact)).delivery.delivery_method, 'turn/steer');
-  assert.equal((await send(exact)).outcome.reason, 'already_submitted');
+  const replay = await send(exact);
+  assert.equal(replay.outcome.reason, 'already_submitted');
+  assert.equal(replay.delivery.delivery_method, 'turn/steer');
+  const history = await executeBridgeTool('list_deliveries', { message_id: 'urgent' }, context);
+  assert.equal(history.deliveries[0].delivery_method, 'turn/steer');
+  await assert.rejects(send({ ...exact, expected_turn_id: ' running ' }), e => e.reason === 'invalid_argument');
   await assert.rejects(send({ ...exact, expected_turn_id: 'other' }), e => e.reason === 'id_conflict');
   assert.equal(fixture.acceptedTurns.length, 1);
 });
@@ -351,4 +356,16 @@ test('explicit macOS options refuse local Windows routes', mac, async t => {
   await assert.rejects(executeBridgeTool('send_to_codex', {
     thread_id: targetId, message: 'review ready', delivery_mode: 'deliver_now',
   }, context), e => e.reason === 'invalid_argument');
+});
+
+test('a superseded exact turn returns terminal retry advice, including on replay', mac, async t => {
+  const setup = await actor(t);
+  const fixture = sshFixture({ status: 'active', steerError: { code: -32600, message: 'expected active turn id `old` but found `new`' } });
+  const args = { thread_id: 'target-thread', message: 'handoff', message_id: 'old-turn', delivery_mode: 'steer', expected_turn_id: 'old' };
+  const context = { ...setup.context, sshSpawn: fixture.spawnImpl };
+  for (const retry_failed of [false, true]) {
+    await assert.rejects(executeBridgeTool('send_to_codex', { ...args, retry_failed }, context),
+      error => error.outcome.reason === 'turn_unavailable' && error.outcome.retry === 'no' && error.outcome.delivered === false);
+  }
+  assert.equal(fixture.requests.filter(request => request.method === 'turn/steer').length, 1);
 });

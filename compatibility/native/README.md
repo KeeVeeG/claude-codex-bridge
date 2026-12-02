@@ -149,6 +149,7 @@ A repeated ID reports its record without sending. Only a recorded, proven no-wri
 | `target_unavailable` | The target cannot receive on the selected route. | Check the intended recipient; if a reserved auto route requires an explicit transport, confirm the client and use a fresh ID. |
 | `target_unverified` | The recipient's identity or inbox could not be verified. | Repeat the check, without changing destinations. |
 | `target_changed` | A checked destination no longer matches its registered identity. | Select the current conversation again. |
+| `turn_unavailable` | The specified turn has ended, changed or cannot accept steering. | Stop retrying this turn. |
 | `target_busy` | The recipient cannot accept input now. | Wait for it to become available. |
 | `identity_check_unavailable` | This installation cannot perform the local process check. | Restore the supported process-check facility. |
 | `route_unavailable` | The selected connection is unavailable. | Check that route's connectivity. |
@@ -177,7 +178,9 @@ The installer's own locks are not bridge state, and copying or re-pinning state 
 
 ## Compatibility
 
-Validated locally with Claude Desktop 2.7032.0.0, Claude Code 2.1.284–2.1.299, Codex backend 0.155.0-alpha.16.3 with `codex-app-tools` 0.1.4, and Codex CLI/daemon 0.162.1. These are observed versions, not a guarantee: the bridge relies on private application interfaces that can change. The macOS route was smoke-tested by the author of [PR #2](https://github.com/KeeVeeG/claude-codex-bridge/pull/2) before later changes; a subsequent live test used Claude Desktop Code and an SSH-hosted Codex app-server worker visible in Codex Desktop. Both senders loaded the candidate bridge. Codex recorded one message in the running turn and another at the start of exactly one new turn. The original Claude conversation received the worker’s direct reply.
+Validated locally with Claude Desktop 2.7032.0.0, Claude Code 2.1.284–2.1.299, Codex backend 0.155.0-alpha.16.3 with `codex-app-tools` 0.1.4, and Codex CLI/daemon 0.162.1. These are observed versions, not a guarantee: the bridge relies on private application interfaces that can change. The macOS route was smoke-tested by the author of [PR #2](https://github.com/KeeVeeG/claude-codex-bridge/pull/2) before later changes.
+
+A subsequent macOS loopback SSH test exercised `deliver_now` between Claude Desktop Code and an app-server worker visible in Codex Desktop. Both senders loaded the candidate bridge. Codex recorded the busy message in the running turn. The first idle attempt failed before delivery. After a Codex restart, a retry with the same message ID started exactly one new turn. The original Claude conversation received the worker’s direct reply. Exact-turn steering and active-chat discovery were covered by automated fixtures. Client versions were not recorded for this exchange.
 
 ## Security and privacy
 

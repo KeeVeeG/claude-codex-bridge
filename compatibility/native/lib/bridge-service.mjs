@@ -715,6 +715,9 @@ const explicitRouteAdvice = 'Confirm with the user whether the session is open i
 function replay(record) {
   if (record.status === 'submitted') return { delivery: publicDelivery(record), outcome: outcome('already_submitted', { record }) };
   if (record.status === 'failed' && REASONS[record.reason]?.delivered === false) {
+    if (record.reason === 'turn_unavailable') {
+      throw failure('The specified turn cannot receive this message. No new send was made.', record.reason, { outcome: outcome(record.reason, { record }) });
+    }
     const repair = record.retry === 'new_id' ? explicitRouteAdvice : record.reason === 'queued_message_too_long' ? 'Shorten the message and use a new ID.' : 'To retry after fixing the cause, use retry_failed: true with the original ID, route and text.';
     throw failure(`No new send was made. This ID has a recorded no-write failure. ${repair}`, record.reason, { outcome: outcome(record.reason, { record }) });
   }
@@ -795,7 +798,7 @@ async function deliver(name, args, context, config, who, held) {
   if (deliveryMode !== undefined && (!ssh || !['deliver_now', 'steer', 'if_idle'].includes(deliveryMode))) {
     throw failure('Explicit delivery modes require macOS SSH.', 'invalid_argument');
   }
-  if (deliveryMode === 'steer' ? typeof expectedTurnId !== 'string' || !expectedTurnId.trim() : expectedTurnId !== undefined) {
+  if (deliveryMode === 'steer' ? typeof expectedTurnId !== 'string' || !expectedTurnId || expectedTurnId.trim() !== expectedTurnId : expectedTurnId !== undefined) {
     throw failure('Supply expected_turn_id only with steer, which requires it.', 'invalid_argument');
   }
   const transport = args.transport ?? 'auto';

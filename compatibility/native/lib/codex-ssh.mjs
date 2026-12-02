@@ -262,7 +262,13 @@ export async function sendSshCodex(options = {}) {
     if (status === 'active' && options.deliveryMode) {
       let expectedTurnId = options.expectedTurnId;
       if (options.deliveryMode === 'deliver_now') {
-        const page = await rpc.request('thread/turns/list', { threadId, limit: 1 });
+        let page;
+        try {
+          page = await rpc.request('thread/turns/list', { threadId, limit: 1, itemsView: 'notLoaded' });
+        } catch (error) {
+          if (!/exceeds the transport limit/.test(error.message)) throw error;
+          throw failure('The running turn metadata exceeds the SSH response limit. Retry when the thread is idle.', 'target_busy');
+        }
         if (!Array.isArray(page?.data) || page.data.length > 1) throw failure('Invalid SSH turn list.', 'protocol_incompatible');
         expectedTurnId = activeTurnId(page.data);
       }
@@ -272,6 +278,9 @@ export async function sendSshCodex(options = {}) {
           if (result?.turnId !== expectedTurnId) throw unconfirmedReply('Codex SSH', 'unsupported turn/steer receipt');
           return { transport: 'ssh-app-server', method: 'turn/steer', turnId: expectedTurnId, threadId };
         } catch (error) {
+          if (options.deliveryMode === 'steer' && error.reason === 'target_busy') {
+            throw failure('The specified turn has ended, changed, or cannot accept steering.', 'turn_unavailable');
+          }
           if (options.deliveryMode !== 'deliver_now' || !staleSteer(error)) throw error;
         }
       }
@@ -281,7 +290,7 @@ export async function sendSshCodex(options = {}) {
     if (status === 'active') throw failure('The selected SSH chat is active. Repeat the same call when it is idle.', 'target_busy');
     if (status === 'systemError') throw failure('The selected SSH chat reports a system error. Resolve the error in that chat before sending.', 'target_unavailable');
     if (status !== 'idle') throw failure('The selected SSH chat is not loaded. Open it on the configured host before sending.', 'target_unavailable');
-    if (options.deliveryMode === 'steer') throw failure('The specified turn is no longer active.', 'target_unavailable');
+    if (options.deliveryMode === 'steer') throw failure('The specified turn is no longer active.', 'turn_unavailable');
     // Input to an already-loaded thread needs no subscription. Resuming here
     // could load a conversation closed after the read and hydrate its history.
     const turnId = startedTurnId(await rpc.request('turn/start', { threadId, input }, true));

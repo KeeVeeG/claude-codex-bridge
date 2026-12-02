@@ -36,6 +36,7 @@ export const REASONS = Object.freeze({
   target_unavailable: entry(false, 'after_fix'),
   target_unverified: entry(false, 'same_id'),
   target_changed: entry(false, 'after_fix'),
+  turn_unavailable: entry(false, 'no'),
   target_busy: entry(false, 'same_id'),
   identity_check_unavailable: entry(false, 'after_fix'),
   route_unavailable: entry(false, 'after_fix'),

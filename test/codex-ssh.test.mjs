@@ -207,7 +207,7 @@ test('immediate SSH send finds one running turn and validates its receipt', asyn
   const result = await sendToCodex({ ...options(fixture), deliveryMode: 'deliver_now' });
   assert.equal(result.method, 'turn/steer');
   assert.equal(result.turnId, 'running');
-  assert.deepEqual(fixture.requests.find(r => r.method === 'thread/turns/list').params, { threadId: 'target-thread', limit: 1 });
+  assert.deepEqual(fixture.requests.find(r => r.method === 'thread/turns/list').params, { threadId: 'target-thread', limit: 1, itemsView: 'notLoaded' });
   assert.deepEqual(fixture.acceptedTurns.map(r => r.params.expectedTurnId), ['running']);
 });
 
@@ -217,7 +217,7 @@ test('only immediate delivery may start after a definitive stale refusal and fre
     const fixture = sshFixture({ statuses, steerError: { code: -32600, message: 'no active turn to steer' },
       onTurn() { statuses['target-thread'] = 'idle'; } });
     const send = sendToCodex({ ...options(fixture), deliveryMode, expectedTurnId: 'running' });
-    if (deliveryMode === 'steer') await assert.rejects(send, e => e.reason === 'target_busy' && !e.deliveryUnknown);
+    if (deliveryMode === 'steer') await assert.rejects(send, e => e.reason === 'turn_unavailable' && !e.deliveryUnknown);
     else assert.equal((await send).method, 'turn/start');
     assert.equal(fixture.acceptedTurns.length, deliveryMode === 'steer' ? 0 : 1);
   }
@@ -246,4 +246,11 @@ test('cancellation after SSH steer transmission remains uncertain', async () => 
   await assert.rejects(sendToCodex({ ...options(fixture), signal: controller.signal, deliveryMode: 'deliver_now' }),
     e => e.deliveryUnknown === true);
   assert.equal(fixture.requests.filter(r => r.method.startsWith('turn/')).length, 1);
+});
+
+test('a steer addressed to an idle thread never writes', async () => {
+  const fixture = sshFixture();
+  await assert.rejects(sendToCodex({ ...options(fixture), deliveryMode: 'steer', expectedTurnId: 'ended' }),
+    error => error.reason === 'turn_unavailable');
+  assert.equal(fixture.requests.some(request => request.method.startsWith('turn/')), false);
 });
