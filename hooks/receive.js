@@ -79,8 +79,8 @@ async function activate($, state) {
   schedule($, run, 1);
 }
 
-export function register(on, options) {
-  if (options.receiveCodexMessages !== true) return;
+export function register(on, { receiveCodexMessages = true } = {}) {
+  if (receiveCodexMessages !== true) return;
   const state = { current: null, interactive: false };
   on("session.start", async ($, event, next) => {
     const result = await next(event);

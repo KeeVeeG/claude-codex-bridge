@@ -78,7 +78,7 @@ For a mixed run or rollback, point every process at the **same real private dire
 
 ### Receive Codex messages in Claude
 
-To let Codex start a turn in an open Claude Code chat, update the bridge in both clients. In Claude Code, open `/config` and turn on **Receive messages from Codex** for `bridge-claude-codex`. In a chat already open during the update, run `/reload-plugins`. Claude saves this option for the installed plugin in your user settings. It defaults to off. [Claude plugin configuration](https://code.claude.com/docs/en/settings-reference#pluginconfigs)
+Install or update the bridge in both clients. The Claude receiver is enabled by default when the plugin loads. Run `/reload-plugins` in a Claude chat already open during the update. To use Claude's native inbox exclusively, open `/config` and turn off **Use bridge receiver for Codex messages** for `bridge-claude-codex`. Claude saves this preference in your user settings. [Claude plugin configuration](https://code.claude.com/docs/en/settings-reference#pluginconfigs)
 
 With the receiver active, Codex can send first in Manual, Auto, Accept edits, Plan and Bypass permissions. The interactive CLI also supports `dontAsk`. The chat shows the bridge plugin as the source, and Claude uses that chat's existing tool permissions. An effective inbound policy of `hold` or `refuse` still applies. [Claude inbound policy](https://code.claude.com/docs/en/settings-reference#crosssessioninbound)
 

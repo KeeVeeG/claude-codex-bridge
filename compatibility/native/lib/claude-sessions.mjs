@@ -425,7 +425,7 @@ export async function probeClaudeInbox({ socketPath, signal, timeoutMs = 1500 })
   });
 }
 
-/** Send to the selected window. An opted-in mod acknowledges turn start.
+/** Send to the selected window. An active mod acknowledges turn start.
  * The native inbox acknowledges only the transport write. */
 export async function sendToClaude({ socketPath, token, message, senderName = 'Codex desktop bridge', sessionId, signal,
   stateDir, probe, [RESOLVED_SESSION]: resolved }) {

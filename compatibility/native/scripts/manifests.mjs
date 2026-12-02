@@ -165,8 +165,8 @@ export function compatibilityFiles(manifest, mcp) {
       ...metadata, skills: './skills/', mcpServers: { [PLUGIN_NAME]: claudeServer },
       userConfig: {
         receiveCodexMessages: {
-          type: 'boolean', title: 'Receive messages from Codex', default: false,
-          description: 'Allow this bridge to start a turn in this Claude chat when a verified local Codex conversation sends a message. Explicit inbound hold and refuse policies still apply.',
+          type: 'boolean', title: 'Use bridge receiver for Codex messages', default: true,
+          description: 'Start a turn for messages from verified local Codex conversations. Turn this off to use Claude’s native inbox. Claude’s inbound hold and refuse policies still apply.',
         },
       },
     },

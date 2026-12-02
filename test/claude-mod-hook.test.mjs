@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { register } from '../hooks/receive.js';
 
-function runtime({ enabled = true, entrypoint = 'cli', settings = {} } = {}) {
+function runtime({ enabled, entrypoint = 'cli', settings = {} } = {}) {
   const hooks = new Map(), timers = [], calls = [], prompts = [];
   const host = { id: 'first', item: {}, settings, hooks, calls, timers, prompts };
   const $ = {
@@ -35,7 +35,7 @@ function runtime({ enabled = true, entrypoint = 'cli', settings = {} } = {}) {
       return host.submit ? host.submit(args) : { text: args.text };
     } }
   };
-  register((name, fn) => hooks.set(name, fn), { receiveCodexMessages: enabled });
+  register((name, fn) => hooks.set(name, fn), enabled === undefined ? {} : { receiveCodexMessages: enabled });
   host.emit = (name, event, next = async () => ({})) => hooks.get(name)?.($, event, next);
   host.start = () => host.emit('session.start', { isInteractive: entrypoint === 'cli', surface: null });
   host.tick = async () => {
@@ -47,7 +47,7 @@ function runtime({ enabled = true, entrypoint = 'cli', settings = {} } = {}) {
   return host;
 }
 
-test('requires a bridge-only opt-in and an interactive recipient', async () => {
+test('starts by default on interactive recipients and respects an explicit opt-out', async () => {
   assert.equal(runtime({ enabled: false }).hooks.size, 0);
   const sdk = runtime({ entrypoint: 'sdk-cli' });
   await sdk.start();
