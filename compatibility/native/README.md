@@ -5,7 +5,7 @@
 Two-way messaging between **Claude Code** and **Codex** conversations. Works with Claude and Codex in their desktop apps and terminals, in any combination. Either side can start, ask, share progress, or reply whenever useful. Every message names its exact recipient: there is no pairing step, deadline, or mandatory reply. The bridge carries text through ordinary MCP tools and leaves its meaning to the participants.
 
 - **Windows:** Claude through its native session inbox; Codex Desktop through its local app-tools pipe, Codex CLI through the local app-server daemon or `codex queue`.
-- **macOS:** Claude through its Unix inbox; Codex only through a configured SSH host (see [macOS SSH host](#macos-ssh-host)). The merged macOS implementation has not had a live smoke test yet.
+- **macOS:** Claude through its Unix inbox; Codex only through a configured SSH host (see [macOS SSH host](#macos-ssh-host)).
 
 ## Requirements
 
@@ -74,7 +74,7 @@ For a mixed run or rollback, point every process at the **same real private dire
 2. In Codex Desktop, connect through **Settings > Connections > SSH** and open the target chat on that connection. A chat under **This computer** belongs to a different server.
 3. Install with the alias, and use the same alias on later updates: `CLAUDE_CODEX_BRIDGE_SSH_HOST=my-codex-host node scripts/install.mjs`. Marketplace installs must configure this variable themselves.
 
-`list_codex_threads` then lists only that server's loaded idle chats (`source: "ssh"`), and `send_to_codex` accepts only `auto` or `ssh`. Without an alias, macOS refuses Codex discovery and sends with `setup_incomplete`; it never falls back to a local route. The alias is visible to the models as `host_id: "ssh:<alias>"` in results and saved deliveries, so pick a neutral name. Use `include_active: true` to discover busy chats. On this route, `delivery_mode: "deliver_now"` steers the current turn or starts an idle turn. For one specific turn use `delivery_mode: "steer"` with `expected_turn_id`. Omit the mode or use `if_idle` for idle-only delivery. Immediate and turn-specific receipts expose `delivery_method`. Keep the same mode and turn ID when retrying. The bridge never resumes or creates threads, never falls back to a local route, and never retries a submitted turn. Transport security is described in [SECURITY.md](SECURITY.md).
+`list_codex_threads` then lists only that server's loaded idle chats (`source: "ssh"`), and `send_to_codex` accepts only `auto` or `ssh`. Without an alias, macOS refuses Codex discovery and sends with `setup_incomplete`; it never falls back to a local route. The alias is visible to the models as `host_id: "ssh:<alias>"` in results and saved deliveries, so pick a neutral name. Use `include_active: true` to discover busy chats. On this route, `delivery_mode: "deliver_now"` steers the current turn or starts an idle turn. For one specific turn use `delivery_mode: "steer"` with `expected_turn_id`. Omit the mode or use `if_idle` for idle-only delivery. Immediate and turn-specific receipts expose `delivery_method`. If the active turn changes during immediate delivery and another turn is already running at the recheck, the call can return `target_busy`. Keep the same mode and turn ID when retrying. The bridge never resumes or creates threads, never falls back to a local route, and never retries a submitted turn. Transport security is described in [SECURITY.md](SECURITY.md).
 
 ## Usage
 
@@ -177,7 +177,7 @@ The installer's own locks are not bridge state, and copying or re-pinning state 
 
 ## Compatibility
 
-Validated locally with Claude Desktop 2.7032.0.0, Claude Code 2.1.284–2.1.299, Codex backend 0.155.0-alpha.16.3 with `codex-app-tools` 0.1.4, and Codex CLI/daemon 0.162.1. These are observed versions, not a guarantee: the bridge relies on private application interfaces that can change. The macOS route was smoke-tested by the author of [PR #2](https://github.com/KeeVeeG/claude-codex-bridge/pull/2) before later changes; the merged version is covered only by simulated transport tests.
+Validated locally with Claude Desktop 2.7032.0.0, Claude Code 2.1.284–2.1.299, Codex backend 0.155.0-alpha.16.3 with `codex-app-tools` 0.1.4, and Codex CLI/daemon 0.162.1. These are observed versions, not a guarantee: the bridge relies on private application interfaces that can change. The macOS route was smoke-tested by the author of [PR #2](https://github.com/KeeVeeG/claude-codex-bridge/pull/2) before later changes; a subsequent live test used Claude Desktop Code and an SSH-hosted Codex app-server worker visible in Codex Desktop. Both senders loaded the candidate bridge. Codex recorded one message in the running turn and another at the start of exactly one new turn. The original Claude conversation received the worker’s direct reply.
 
 ## Security and privacy
 
