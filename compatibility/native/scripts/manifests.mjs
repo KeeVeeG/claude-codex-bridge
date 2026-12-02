@@ -166,7 +166,7 @@ export function compatibilityFiles(manifest, mcp) {
       userConfig: {
         receiveCodexMessages: {
           type: 'boolean', title: 'Use bridge receiver for Codex messages', default: true,
-          description: 'Start a turn for messages from verified local Codex conversations. Turn this off to use Claude’s native inbox. Claude’s inbound hold and refuse policies still apply.',
+          description: 'Trust the bridge to submit Codex messages automatically. Explicit inbound restrictions still apply. Turn off to use Claude’s native inbox and its permission-mode checks.',
         },
       },
     },

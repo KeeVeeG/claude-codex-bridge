@@ -55,6 +55,23 @@ test('only an absent/inactive exact window can select native transport', async t
   assert.equal(await f.send(), null);
 });
 
+test('publication can retry on the same inbox; damaged neighbors count against capacity but stay isolated', async t => {
+  const f = fixture(t), inbox = f.open(), dir = path.dirname(f.registration);
+  fs.mkdirSync(dir, { mode: 0o700 });
+  const first = f.endpoint.pid + 1;
+  for (let pid = first; pid < first + 256; pid++) fs.writeFileSync(path.join(dir, `${pid}.json`), '{');
+  await assert.rejects(inbox.take(), { reason: 'server_busy' });
+  assert.equal(fs.existsSync(f.registration), false);
+  fs.unlinkSync(path.join(dir, `${first}.json`));
+  await inbox.ready();
+  await assert.rejects(f.send({ endpoint: { ...f.endpoint, pid: first + 1 } }), { reason: 'state_unavailable' });
+  assert.equal(fs.readFileSync(path.join(dir, `${first + 1}.json`), 'utf8'), '{');
+  const sent = f.send();
+  const item = await inbox.take();
+  assert.equal(inbox.settle(item.id, true), true);
+  assert.equal((await sent).acknowledged, true);
+});
+
 test('check the live target again before sending any text', async t => {
   const f = fixture(t), inbox = f.open();
   await inbox.ready();

@@ -56,6 +56,48 @@ test('a session or credential switch during the long poll discards the old gener
   await receiver.close();
 });
 
+test('a thrown or cancelled final proof retires the claim without any receipt and frees the next poll', async () => {
+  for (const cancel of [false, true]) {
+    const controller = new AbortController();
+    let proofs = 0, closed = 0, opened = 0;
+    const receiver = claudeModReceiver({ resolve() {
+      if (++proofs === 2) {
+        if (cancel) controller.abort();
+        else throw new Error('proof unavailable');
+      }
+      return endpoint;
+    }, open() {
+      const item = opened++ ? null : { id: 'old', text: 'only once' };
+      return { take: () => item, close: () => { closed++; }, settle: () => assert.fail('unconfirmed') };
+    } });
+    await assert.rejects(receiver.call(args, { ...context, signal: controller.signal }),
+      cancel ? { code: 'ABORT_ERR' } : /proof unavailable/);
+    assert.equal(closed, 1);
+    assert.deepEqual(await receiver.call(args, context), {});
+    assert.equal(opened, 2);
+    await receiver.close();
+  }
+});
+
+test('a stale identity read cannot retire a replacement that bound while it was waiting', async () => {
+  const replacement = { ...endpoint, sessionId: randomUUID() };
+  let release, closed = 0;
+  const first = new Promise(resolve => { release = resolve; });
+  let proving = 0;
+  const receiver = claudeModReceiver({ resolve: () => proving++ ? replacement : first, open: () => ({
+    take: () => null, close: () => { closed++; },
+  }) });
+  const stale = receiver.call(args, context);
+  const current = { ...args, session_id: replacement.sessionId, instance: randomUUID() };
+  const caller = { ...context, callerSessionId: replacement.sessionId };
+  assert.deepEqual(await receiver.call(current, caller), {});
+  release(endpoint);
+  await assert.rejects(stale, reason('caller_changed'));
+  assert.equal(closed, 0);
+  assert.deepEqual(await receiver.call(current, caller), {});
+  await receiver.close();
+});
+
 test('a take already proving its caller cannot republish a closed receiver', async () => {
   let resumeFirst;
   const first = new Promise(resolve => { resumeFirst = resolve; });

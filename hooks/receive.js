@@ -3,14 +3,14 @@
 const RETRY_MS = 15_000;
 
 async function permitsInbox($) {
-  const values = await Promise.all(["policy", "flag", "user", "project", "local"].map(
-    source => $.settings.read({ key: "crossSessionInbound", source })
-  ));
-  // Malformed values hold messages even under a higher-precedence accept.
-  if (values.some(v => v !== undefined && !["accept", "hold", "refuse"].includes(v))) return false;
-  const trusted = values.slice(0, 3).find(v => v !== undefined);
-  return (trusted === undefined || trusted === "accept") &&
-    values.slice(3).every(v => v === undefined || v === "accept");
+  const key = "crossSessionInbound";
+  const [merged, ...layers] = await Promise.all([$.settings.read({ key }),
+    ...["policy", "flag", "user", "project", "local"].map(source => $.settings.read({ key, source }))]);
+  // A merged restriction can come from the host or a plugin. An accepting merge
+  // must not mask a stricter project/local layer or any malformed file value.
+  const allows = v => v === undefined || v === "accept";
+  if (layers.some(v => !allows(v) && v !== "hold" && v !== "refuse")) return false;
+  return allows(merged) && allows(layers.slice(0, 3).find(v => v !== undefined)) && layers.slice(3).every(allows);
 }
 
 async function callInbox($, run, args) {
@@ -24,64 +24,81 @@ async function callInbox($, run, args) {
 
 async function closeInbox($, run) {
   if (!run?.server) return;
-  try { await callInbox($, run, { action: "close" }); }
-  catch { /* The owning MCP server also expires inactive receivers. */ }
+  const closing = callInbox($, run, { action: "close" });
   run.server = null;
+  try { await closing; } catch { /* The owning MCP server also expires inactive receivers. */ }
 }
 
-async function receive($, run) {
-  if (!await permitsInbox($)) {
+async function receive($, run, state) {
+  if (state.submitting || run.stopped) return 500;
+  if (!await permitsInbox($) || run.stopped) {
     await closeInbox($, run);
     return RETRY_MS;
   }
   if (!run.server) {
     const connection = await $.mcp.connect("bridge-claude-codex");
-    if (!connection.isConnected) return RETRY_MS;
+    if (!connection.isConnected || run.stopped) return RETRY_MS;
     run.server = connection.server;
   }
-  if (run.stopped || await $.session.id() !== run.sessionId) return RETRY_MS;
+  if (await $.session.id() !== run.sessionId || run.stopped) return RETRY_MS;
   const item = await callInbox($, run, { action: "take" });
   if (!item.id) return 500;
   if (typeof item.text !== "string" || !item.text) throw new Error("Invalid bridge inbox item");
   if (!await permitsInbox($) || await $.session.id() !== run.sessionId || run.stopped) {
-    await callInbox($, run, { action: "settle", id: item.id, accepted: false });
+    if (run.server) await callInbox($, run, { action: "settle", id: item.id, accepted: false });
     await closeInbox($, run);
     return RETRY_MS;
   }
   // Omitting asUser preserves plugin attribution. Only the engine's explicit
   // drop proves non-delivery. A rejected promise leaves the claim uncertain.
-  const result = await $.prompt.submit({ text: item.text });
-  if (typeof result?.drop === "string" || typeof result?.text === "string") {
-    await callInbox($, run, { action: "settle", id: item.id, accepted: typeof result.drop !== "string" });
-  }
+  state.submitting = run;
+  let result;
+  try { result = await $.prompt.submit({ text: item.text }); }
+  finally { state.submitting = null; }
+  const entered = typeof result?.text === "string" && result.drop === undefined;
+  const dropped = typeof result?.drop === "string" && result.text === undefined;
+  if (!entered && !dropped) throw new Error("Unconfirmed bridge submission");
+  if (run.server) await callInbox($, run, { action: "settle", id: item.id, accepted: entered });
   return 100;
 }
 
-function schedule($, run, delay) {
+function schedule($, run, state, delay) {
   if (run.stopped) return;
   run.timer = $.clock.after(delay, async () => {
     let wait = RETRY_MS;
-    try { wait = await receive($, run); }
-    catch { run.server = null; }
-    schedule($, run, wait);
+    try { wait = await receive($, run, state); }
+    catch { await closeInbox($, run); } // Disconnect unknown claims without a negative receipt or replay.
+    schedule($, run, state, wait);
   });
 }
 
+function stop($, run) {
+  run.stopped = true;
+  run.timer?.cancel();
+  void closeInbox($, run); // Best effort: never delay a chat change on an MCP call.
+}
+
 async function activate($, state) {
+  const generation = ++state.generation;
   const sessionId = await $.session.id();
-  if (state.current?.sessionId === sessionId) return;
-  if (state.current) {
-    state.current.stopped = true;
-    state.current.timer?.cancel();
-  }
+  if (state.generation !== generation || state.current?.sessionId === sessionId) return;
+  if (state.current) stop($, state.current);
   const run = { sessionId, instance: crypto.randomUUID(), server: null, stopped: false, timer: null };
   state.current = run;
-  schedule($, run, 1);
+  schedule($, run, state, 1);
 }
 
 export function register(on, { receiveCodexMessages = true } = {}) {
   if (receiveCodexMessages !== true) return;
-  const state = { current: null, interactive: false };
+  const state = { current: null, submitting: null, generation: 0, interactive: false };
+  // Claude stamps the origin; do not interpose on a human's or another plugin's prompt.
+  on("prompt.submit", { origin: { kind: "plugin", name: "bridge-claude-codex" } }, async ($, event, next) => {
+    const run = state.submitting;
+    if (!run || !await permitsInbox($) || await $.session.id() !== run.sessionId || run.stopped || state.submitting !== run) {
+      return { drop: "Bridge receiver is inactive or inbound messages are restricted." };
+    }
+    return next(event);
+  }).catch(($, event, next) => next.called ? next(event) : { drop: "Bridge receiver could not verify inbound policy." });
   on("session.start", async ($, event, next) => {
     const result = await next(event);
     state.interactive = event.isInteractive || ["desktop", "vscode"].includes(event.surface) ||
@@ -105,11 +122,10 @@ export function register(on, { receiveCodexMessages = true } = {}) {
   });
   on("session.end", async ($, event, next) => {
     const run = state.current;
-    if (run?.sessionId === event.sessionId) {
+    if (!run || run.sessionId === event.sessionId) {
+      state.generation++;
       state.current = null;
-      run.stopped = true;
-      run.timer?.cancel();
-      await closeInbox($, run);
+      if (run) stop($, run);
     }
     return next(event);
   });

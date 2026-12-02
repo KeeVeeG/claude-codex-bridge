@@ -16,18 +16,20 @@ function sameWindow(a, b) {
 export function claudeModReceiver({ resolve, open }) {
   let binding;
   let stopped = false;
-  let closeCount = 0;
+  let revision = 0;
 
-  function retire(current) {
+  async function retire(current) {
     if (!current || current !== binding) return;
     binding = undefined;
+    revision++;
     clearTimeout(current.expiry);
-    return current.inbox.close();
+    // Closing disconnects the sender without a receipt. Registration cleanup is best effort.
+    try { await current.inbox.close(); } catch { /* A later publication can replace the record. */ }
   }
 
   function expire(current, ms) {
     clearTimeout(current.expiry);
-    current.expiry = setTimeout(() => { Promise.resolve(retire(current)).catch(() => {}); }, ms);
+    current.expiry = setTimeout(() => { void retire(current); }, ms);
     current.expiry.unref();
   }
 
@@ -36,23 +38,24 @@ export function claudeModReceiver({ resolve, open }) {
     // The marker is evidence only on this connection, after the OS identity check below.
     if (typeof metadata['claudecode/toolUseId'] !== 'string' || !metadata['claudecode/toolUseId'].startsWith('toolu_plugin_') ||
         Object.hasOwn(metadata, 'claudecode/agentId') || Object.hasOwn(metadata, 'claudecode/parentToolUseId')) {
-      throw failure('Only the bridge mod in the main Claude session can receive these messages.', 'access_denied');
+      throw failure('Receiving requires a plugin call from the main Claude session.', 'access_denied');
     }
     if (args.action === 'settle' ? !args.id || typeof args.accepted !== 'boolean' : 'id' in args || 'accepted' in args) {
       throw failure('Only settlement takes a claim ID and a confirmed disposition.', 'invalid_argument');
     }
-    const observedClose = closeCount;
+    const observedRevision = revision, observedBinding = binding;
     const endpoint = await resolve(signal);
     throwIfStopped(signal);
-    if (binding && !sameWindow(binding.endpoint, endpoint)) await retire(binding);
-    if (stopped || (args.action === 'take' && closeCount !== observedClose) ||
-        !interactive.has(endpoint.entrypoint) || !callerSessionId || callerSessionId !== endpoint.sessionId ||
-        args.session_id !== endpoint.sessionId) throw changed();
-    if (binding && !sameWindow(binding.endpoint, endpoint)) throw changed();
+    if (stopped || revision !== observedRevision || !interactive.has(endpoint.entrypoint) ||
+        !callerSessionId || callerSessionId !== endpoint.sessionId || args.session_id !== endpoint.sessionId) throw changed();
+    if (binding && !sameWindow(binding.endpoint, endpoint)) {
+      if (binding !== observedBinding || args.action !== 'take') throw changed();
+      void retire(binding); // Detaches now; generation-checked disk cleanup need not delay the new chat.
+    }
     if (binding && binding.instance !== args.instance) throw failure('Another mod instance owns this receiver.', 'access_denied');
     if (args.action === 'close') {
       // An earlier take can still be proving its caller while the mod is being unloaded.
-      closeCount++;
+      if (!binding) revision++;
       await retire(binding);
       return {};
     }
@@ -79,11 +82,11 @@ export function claudeModReceiver({ resolve, open }) {
       current.claim = item.id;
       const latest = await resolve(signal);
       throwIfStopped(signal);
-      if (binding !== current || !sameWindow(endpoint, latest)) {
-        await retire(current);
-        throw changed();
-      }
+      if (binding !== current || !sameWindow(endpoint, latest)) throw changed();
       return { id: item.id, text: item.text };
+    } catch (error) {
+      if (current.claim) void retire(current); // Final proof failed. Never transfer or replay the claim.
+      throw error;
     } finally {
       current.taking = false;
       if (binding === current) expire(current, current.claim ? claimedMs : idleMs);

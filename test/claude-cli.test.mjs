@@ -117,7 +117,7 @@ test('a verified mod starts the turn once and the native inbox resumes after the
   const endpoint = await setup.resolve();
   const inbox = createClaudeModInbox(setup.stateDir, await setup.caller());
   const message = 'Delivery to this verified window';
-  const send = () => sendToClaude({ ...endpoint, stateDir: setup.stateDir, probe: setup.probe, message });
+  const send = (body = message) => sendToClaude({ ...endpoint, stateDir: setup.stateDir, probe: setup.probe, message: body });
   try {
     await inbox.ready();
     const received = inbox.take().then(item => {
@@ -127,9 +127,13 @@ test('a verified mod starts the turn once and the native inbox resumes after the
     const [receipt] = await Promise.all([send(), received]);
     assert.equal(receipt.acknowledged, true);
     assert.equal(receipt.method, 'claude_mod');
-    assert.equal(pipe.messages.length, 0);
+    const uncertain = assert.rejects(send('Indeterminate submission'), { reason: 'delivery_unconfirmed', deliveryUnknown: true });
+    assert.equal((await inbox.take()).text, 'Indeterminate submission');
+    await inbox.close();
+    await uncertain;
+    assert.equal(pipe.connections.length, 0, 'retiring a claim never retries it through the native inbox');
   } finally { await inbox.close(); }
-  assert.equal((await send()).acknowledged, false);
+  assert.equal((await send('Separate native message')).acknowledged, false);
   assert.deepEqual(pipe.messages.map(row => row.message.type), ['auth', 'user']);
 });
 

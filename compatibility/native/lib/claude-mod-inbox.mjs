@@ -61,16 +61,22 @@ function secret(endpoint) {
 }
 
 function publish(dir, record) {
-  let live = 0;
+  let retained = 0;
   for (const file of fs.readdirSync(dir)) {
     if (!/^[1-9]\d{0,9}\.json$/.test(file)) continue;
     const pid = Number.parseInt(file, 10);
     if (pid === record.pid) continue;
-    const old = registration(dir, pid);
-    if (old && (!processAlive(old.owner) || !processAlive(pid))) fs.unlinkSync(path.join(dir, file));
-    else live++;
+    try {
+      const old = registration(dir, pid);
+      if (!old) continue;
+      if (!processAlive(old.owner) || !processAlive(pid)) {
+        fs.unlinkSync(path.join(dir, file));
+        continue;
+      }
+    } catch { /* Leave unverifiable or unremovable entries alone; they still count. */ }
+    retained++;
   }
-  if (live >= 256) throw failure('Too many Claude mod inboxes are registered.', 'server_busy');
+  if (retained >= 256) throw failure('Too many Claude mod inboxes are registered.', 'server_busy');
   replaceTextSync(path.join(dir, `${record.pid}.json`), JSON.stringify(record));
 }
 
@@ -140,16 +146,20 @@ export function createClaudeModInbox(stateDir, endpoint) {
       server.unref();
       await withStateLockAsync(dir, () => {
         if (!closed) {
-          lease = performance.now() + LEASE_MS;
           publish(dir, { pid: endpoint.pid, owner: process.pid, window, generation, port: server.address().port });
+          lease = performance.now() + LEASE_MS;
         }
       });
-    } catch (error) { server.close(); throw error.reason ? error : badState(); }
+    } catch (error) {
+      server.close();
+      for (const socket of sockets) socket.destroy();
+      throw error.reason ? error : badState();
+    }
   }
 
   function ready() {
     if (closed) throw failure('The Claude mod receiver has closed.', 'target_changed');
-    return startup ??= start();
+    return startup ??= start().catch(error => { startup = undefined; throw error; });
   }
   return {
     ready,
