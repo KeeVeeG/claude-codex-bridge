@@ -232,8 +232,8 @@ test('resolved Desktop and CLI endpoints preserve issue #1 and send only while t
       assert.equal(receipt.status, 'written');
       assert.equal(receipt.acknowledged, false);
       assert.equal(pipe.messages[1].message.session_id, setup.record.sessionId);
-      assert.match(pipe.messages[1].message.message.content, /^<cross-session-message\b[^>]* from-mode="bypass">/);
-      assert.equal(Object.hasOwn(pipe.messages[1].message, 'from-mode'), false, 'the classification belongs in the peer envelope, not the JSON frame');
+      assert.match(pipe.messages[1].message.message.content, /^<cross-session-message(?: from-name="[^"]*")?>/);
+      assert.equal(Object.hasOwn(pipe.messages[1].message, 'from-mode'), false);
       setup.rewrite({ sessionId: randomUUID() });
       await assert.rejects(sendToClaude({ ...endpoint, probe: setup.probe, message: 'Do not send to the replacement' }), error => {
         assert.equal(error.deliveryUnknown, false);
