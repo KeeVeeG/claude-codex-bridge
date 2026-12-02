@@ -312,3 +312,43 @@ test('installer rejects malformed SSH aliases before writing plugin state', asyn
   assert.throws(() => prepareInstallation({ homeDir: setup.root, env: { CLAUDE_CODEX_BRIDGE_SSH_HOST: 'host;whoami' } }), /SSH host alias/);
   assert.equal(fs.existsSync(path.join(setup.root, 'plugins')), false);
 });
+
+test('active SSH discovery is opt-in and exact-ID replay cannot change delivery intent', mac, async t => {
+  const setup = await actor(t), fixture = sshFixture({ status: 'active' });
+  const context = { ...setup.context, sshSpawn: fixture.spawnImpl };
+  const list = args => executeBridgeTool('list_codex_threads', args, context);
+  assert.deepEqual((await list({})).threads, []);
+  assert.deepEqual((await list({ include_active: true })).threads.map(row => row.status), ['active']);
+  const send = extra => executeBridgeTool('send_to_codex', { thread_id: 'target-thread', message_id: 'once', message: 'ready', ...extra }, context);
+  await assert.rejects(send({}), e => e.reason === 'target_busy');
+  await assert.rejects(send({ retry_failed: true, delivery_mode: 'deliver_now' }), e => e.reason === 'id_conflict');
+  assert.equal(fixture.acceptedTurns.length, 0);
+  const exact = { message_id: 'urgent', delivery_mode: 'steer', expected_turn_id: 'running' };
+  assert.equal((await send(exact)).delivery.delivery_method, 'turn/steer');
+  assert.equal((await send(exact)).outcome.reason, 'already_submitted');
+  await assert.rejects(send({ ...exact, expected_turn_id: 'other' }), e => e.reason === 'id_conflict');
+  assert.equal(fixture.acceptedTurns.length, 1);
+});
+
+test('SSH immediate send retries only an identical proven failure and replays an uncertain steer without writing', mac, async t => {
+  const setup = await actor(t), statuses = { 'target-thread': 'notLoaded' };
+  const fixture = sshFixture({ statuses, dropTurn: true });
+  const context = { ...setup.context, sshSpawn: fixture.spawnImpl };
+  const args = { thread_id: 'target-thread', message: 'review ready', message_id: 'retry-steer', delivery_mode: 'deliver_now' };
+  const send = extra => executeBridgeTool('send_to_codex', { ...args, ...extra }, context);
+  await assert.rejects(send({}), e => e.reason === 'target_unavailable');
+  statuses['target-thread'] = 'active';
+  await assert.rejects(send({ retry_failed: true }), e => e.deliveryUnknown === true);
+  await assert.rejects(send({ retry_failed: true }), e => e.reason === 'prior_uncertain');
+  assert.equal(fixture.acceptedTurns.length, 1);
+  const result = await executeBridgeTool('list_deliveries', { message_id: args.message_id }, context);
+  assert.equal(result.deliveries[0].status, 'uncertain');
+});
+
+test('explicit macOS options refuse local Windows routes', mac, async t => {
+  const { context } = await actor(t, { platform: 'win32', alias: '' });
+  await assert.rejects(executeBridgeTool('list_codex_threads', { include_active: true }, context), e => e.reason === 'invalid_argument');
+  await assert.rejects(executeBridgeTool('send_to_codex', {
+    thread_id: targetId, message: 'review ready', delivery_mode: 'deliver_now',
+  }, context), e => e.reason === 'invalid_argument');
+});

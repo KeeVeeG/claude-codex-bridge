@@ -572,6 +572,7 @@ test('MCP advertises direct, addressed messages without pair-management tools or
   assert.match(panelIconSvg, /#FFF9F1/);
   const listSchema = listed.result.tools.find(tool => tool.name === 'list_codex_threads').inputSchema;
   assert.equal(listSchema.properties.limit.maximum, 50);
+  assert.equal(listSchema.properties.include_active.type, 'boolean');
   assert.equal(listed.result.tools.find(tool => tool.name === 'list_deliveries').inputSchema.properties.limit.maximum, 100);
   const oversizedList = await callTool(client, 'list_codex_threads', { limit: 51 });
   assert.ok(isToolFailure(oversizedList));
@@ -580,7 +581,7 @@ test('MCP advertises direct, addressed messages without pair-management tools or
     const schema = listed.result.tools.find(tool => tool.name === toolName).inputSchema;
     const targetField = toolName === 'send_to_claude' ? 'session_id' : 'thread_id';
     assert.deepEqual(Object.keys(schema.properties).sort(), ['include_message', 'message', 'message_id', 'retry_failed', targetField,
-      ...(toolName === 'send_to_codex' ? ['transport'] : [])].sort());
+      ...(toolName === 'send_to_codex' ? ['delivery_mode', 'expected_turn_id', 'transport'] : [])].sort());
     assert.deepEqual(schema.required.sort(), ['message', targetField].sort());
     assert.ok(isToolFailure(await callTool(client, toolName, { message: 'Missing destination.' })));
     for (const field of ['files', 'connection', 'connection_token', 'request_id', 'timeout_seconds']) {

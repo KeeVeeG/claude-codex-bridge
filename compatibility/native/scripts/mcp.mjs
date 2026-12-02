@@ -36,6 +36,7 @@ const endpoint = schema({ app: { type: 'string', enum: ['claude', 'codex'] }, id
   host_id: { type: 'string', pattern: '^ssh:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$', description: 'Pinned SSH host for a remote Codex endpoint. Absent for local routes.' } }, ['app', 'id']);
 const delivery = schema({
   message_id: outputText, from: endpoint, to: endpoint, message: outputText, manual: { type: 'boolean' },
+  delivery_method: { type: 'string', enum: ['turn/start', 'turn/steer'] },
   created_at: { type: 'integer' }, updated_at: { type: 'integer' },
   status: { type: 'string', enum: ['sending', 'submitted', 'failed', 'uncertain'] }, error: outputText,
 }, ['message_id', 'from', 'to', 'message', 'created_at', 'status']);
@@ -92,7 +93,7 @@ export const TOOLS = [
     name: 'list_codex_threads',
     title: 'List Codex threads',
     description: 'From Claude Code, find Codex threads by title. A stored thread can be closed; source is discovery, not its current client.',
-    inputSchema: schema({ limit: { type: 'integer', minimum: 1, maximum: MAX_CODEX_CHAT_LIMIT, description: 'Recent threads per source (default 30); Desktop also lists pinned tasks.' } }),
+    inputSchema: schema({ include_active: { type: 'boolean', description: 'Include active loaded chats on the pinned macOS SSH host.' }, limit: { type: 'integer', minimum: 1, maximum: MAX_CODEX_CHAT_LIMIT, description: 'Recent threads per source (default 30); Desktop also lists pinned tasks.' } }),
     outputSchema: schema({ threads: { type: 'array', items: codexChat }, warnings: { type: 'array', items: outputText },
       issues: issues('source', { type: 'string', enum: ['desktop', 'terminal'] }) }, ['threads', 'warnings']),
   },
@@ -113,7 +114,9 @@ export const TOOLS = [
     description: 'Send from Claude Code to one Codex thread on the selected route.',
     inputSchema: schema({
       thread_id: textProperty('Exact Codex thread ID from discovery or the verified sender header.'),
-      transport: { type: 'string', enum: ['auto', 'desktop', 'terminal', 'ssh'], description: 'macOS: auto/ssh only to a loaded idle thread on the pinned host. Windows auto: loaded daemon thread, Desktop if absent; for notLoaded choose the known client. Local daemon input can steer active work. Explicit terminal can queue a UUID: no NUL, 16,000 UTF-16 units including wrapper.' },
+      delivery_mode: { type: 'string', enum: ['if_idle', 'deliver_now', 'steer'], description: 'macOS SSH only. Default if_idle. deliver_now steers active work or starts an idle turn. steer targets only expected_turn_id.' },
+      expected_turn_id: textProperty('Exact active turn ID, required only with steer.'),
+      transport: { type: 'string', enum: ['auto', 'desktop', 'terminal', 'ssh'], description: 'macOS: auto/ssh only to a loaded thread on the pinned host. Windows auto: loaded daemon thread, Desktop if absent; for notLoaded choose the known client. Local daemon input can steer active work. Explicit terminal can queue a UUID: no NUL, 16,000 UTF-16 units including wrapper.' },
       message: messageText,
       message_id: messageId, include_message: includeMessage, retry_failed: retryFailed,
     }, ['thread_id', 'message']),

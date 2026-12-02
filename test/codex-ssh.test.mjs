@@ -201,3 +201,49 @@ test('LF04: close in the read response preserves a pre-write SSH route failure',
   await assert.rejects(sendToCodex(options(f)), e => e.reason === 'route_unavailable' && !e.deliveryUnknown);
   assert.equal(f.requests.some(request => request.method === 'turn/start'), false);
 });
+
+test('immediate SSH send finds one running turn and validates its receipt', async () => {
+  const fixture = sshFixture({ status: 'active' });
+  const result = await sendToCodex({ ...options(fixture), deliveryMode: 'deliver_now' });
+  assert.equal(result.method, 'turn/steer');
+  assert.equal(result.turnId, 'running');
+  assert.deepEqual(fixture.requests.find(r => r.method === 'thread/turns/list').params, { threadId: 'target-thread', limit: 1 });
+  assert.deepEqual(fixture.acceptedTurns.map(r => r.params.expectedTurnId), ['running']);
+});
+
+test('only immediate delivery may start after a definitive stale refusal and fresh idle read', async () => {
+  for (const deliveryMode of ['steer', 'deliver_now']) {
+    const statuses = { 'target-thread': 'active' };
+    const fixture = sshFixture({ statuses, steerError: { code: -32600, message: 'no active turn to steer' },
+      onTurn() { statuses['target-thread'] = 'idle'; } });
+    const send = sendToCodex({ ...options(fixture), deliveryMode, expectedTurnId: 'running' });
+    if (deliveryMode === 'steer') await assert.rejects(send, e => e.reason === 'target_busy' && !e.deliveryUnknown);
+    else assert.equal((await send).method, 'turn/start');
+    assert.equal(fixture.acceptedTurns.length, deliveryMode === 'steer' ? 0 : 1);
+  }
+});
+
+test('SSH steer never switches turns or starts after a rejected, lost or mismatched receipt', async () => {
+  const cases = [
+    [{ steerError: { code: -32600, message: 'no active turn to steer' } }, 'target_busy'],
+    [{ steerError: { code: -32600, message: 'review turn', data: { codexErrorInfo: { activeTurnNotSteerable: { turnKind: 'review' } } } } }, 'target_busy'],
+    [{ steerResult: { turnId: 'other' } }, 'unknown'],
+    [{ dropTurn: true }, 'unknown'],
+    [{ turnPage: {} }, 'protocol_incompatible'],
+    [{ status: 'notLoaded' }, 'target_unavailable'],
+  ];
+  for (const [settings, reason] of cases) {
+    const fixture = sshFixture({ status: 'active', ...settings });
+    await assert.rejects(sendToCodex({ ...options(fixture), deliveryMode: 'deliver_now' }),
+      e => reason === 'unknown' ? e.deliveryUnknown === true : e.reason === reason && !e.deliveryUnknown);
+    assert.ok(!fixture.requests.some(r => r.method === 'turn/start'));
+  }
+});
+
+test('cancellation after SSH steer transmission remains uncertain', async () => {
+  const controller = new AbortController();
+  const fixture = sshFixture({ status: 'active', onTurn() { controller.abort(); } });
+  await assert.rejects(sendToCodex({ ...options(fixture), signal: controller.signal, deliveryMode: 'deliver_now' }),
+    e => e.deliveryUnknown === true);
+  assert.equal(fixture.requests.filter(r => r.method.startsWith('turn/')).length, 1);
+});

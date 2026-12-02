@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { encodeClientFrame, MAX_MESSAGE_BYTES as MAX_MESSAGE, readFrameLength, upgradeRequest } from './ws-jsonrpc.mjs';
 import { appServerError, appServerWriteError, markDeliveryUnknown, normalizeCodexThreadId, rpcReplyKind,
-  startedTurnId, unconfirmedReply } from './codex-daemon.mjs';
+  activeTurnId, staleSteer, startedTurnId, unconfirmedReply } from './codex-daemon.mjs';
 import { beforeWrite, cancelledError, throwIfAborted } from './call-time.mjs';
 import { failure } from './outcome.mjs';
 
@@ -152,7 +152,7 @@ class SshRpc {
         const written = call.mutating && call.written;
         if (kind === 'error') {
           const error = appServerError('Codex SSH', value.error);
-          call.reject(written ? appServerWriteError('Codex SSH', error) : error);
+          call.reject(written ? appServerWriteError('Codex SSH', error, call.method) : error);
         } else if (kind === 'result') call.resolve(value.result);
         else call.reject(written ? unconfirmedReply('Codex SSH', 'malformed response')
           : failure('Invalid Codex SSH JSON-RPC response.', 'protocol_incompatible'));
@@ -166,7 +166,7 @@ class SshRpc {
     const id = ++this.id;
     const bytes = clientFrame(Buffer.from(JSON.stringify({ id, method, params })));
     return new Promise((resolve, reject) => {
-      const call = { resolve, reject, mutating, written: false };
+      const call = { resolve, reject, method, mutating, written: false };
       this.calls.set(id, call);
       try { throwIfAborted(this.signal); if (mutating) beforeWrite(this.signal); call.written = true; this.child.stdin.write(bytes); }
       catch (error) { this.fail(error); }
@@ -242,7 +242,7 @@ export async function listSshCodexChats(options = {}) {
     for (const id of ids.slice(0, 200)) {
       if (chats.length >= limit) break;
       const thread = target(await rpc.request('thread/read', { threadId: id, includeTurns: false }), id);
-      if (thread.status.type !== 'idle') continue;
+      if (thread.status.type !== 'idle' && !(options.includeActive && thread.status.type === 'active')) continue;
       chats.push(summary(thread, id, options.sshHostAlias));
     }
     return chats;
@@ -256,15 +256,36 @@ export async function sendSshCodex(options = {}) {
   const message = text(options.message, 'Message', MAX_MESSAGE);
   const rpc = await connected(options);
   try {
-    const read = await rpc.request('thread/read', { threadId, includeTurns: false });
-    const status = target(read, threadId).status.type;
+    const readStatus = async () => target(await rpc.request('thread/read', { threadId, includeTurns: false }), threadId).status.type;
+    const input = [{ type: 'text', text: message }];
+    let status = await readStatus();
+    if (status === 'active' && options.deliveryMode) {
+      let expectedTurnId = options.expectedTurnId;
+      if (options.deliveryMode === 'deliver_now') {
+        const page = await rpc.request('thread/turns/list', { threadId, limit: 1 });
+        if (!Array.isArray(page?.data) || page.data.length > 1) throw failure('Invalid SSH turn list.', 'protocol_incompatible');
+        expectedTurnId = activeTurnId(page.data);
+      }
+      if (expectedTurnId) {
+        try {
+          const result = await rpc.request('turn/steer', { threadId, expectedTurnId, input }, true);
+          if (result?.turnId !== expectedTurnId) throw unconfirmedReply('Codex SSH', 'unsupported turn/steer receipt');
+          return { transport: 'ssh-app-server', method: 'turn/steer', turnId: expectedTurnId, threadId };
+        } catch (error) {
+          if (options.deliveryMode !== 'deliver_now' || !staleSteer(error)) throw error;
+        }
+      }
+      // A completed turn or a definitive stale rejection permits a fresh idle check.
+      status = await readStatus();
+    }
     if (status === 'active') throw failure('The selected SSH chat is active. Repeat the same call when it is idle.', 'target_busy');
     if (status === 'systemError') throw failure('The selected SSH chat reports a system error. Resolve the error in that chat before sending.', 'target_unavailable');
     if (status !== 'idle') throw failure('The selected SSH chat is not loaded. Open it on the configured host before sending.', 'target_unavailable');
+    if (options.deliveryMode === 'steer') throw failure('The specified turn is no longer active.', 'target_unavailable');
     // Input to an already-loaded thread needs no subscription. Resuming here
     // could load a conversation closed after the read and hydrate its history.
-    const turnId = startedTurnId(await rpc.request('turn/start', { threadId, input: [{ type: 'text', text: message }] }, true));
+    const turnId = startedTurnId(await rpc.request('turn/start', { threadId, input }, true));
     if (!turnId) throw unconfirmedReply('Codex SSH', 'unsupported turn/start receipt');
-    return { transport: 'ssh-app-server', turnId, threadId };
+    return { transport: 'ssh-app-server', ...(options.deliveryMode ? { method: 'turn/start' } : {}), turnId, threadId };
   } finally { rpc.close(); }
 }

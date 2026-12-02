@@ -18,6 +18,7 @@ function frame(data, opcode = 1, fin = true) {
 export function sshFixture({ status = 'idle', handshake = 'valid', dropTurn = false,
   rpcError = false, fragmented = false, malformedTurn = false, silent = false,
   loaded = ['target-thread'], onTurn, thread = {}, collidingRequests = false,
+  steerError, steerResult = { turnId: 'running' }, turnPage = { data: [{ id: 'running', status: 'inProgress' }] },
   historyBytes = 0, unloadAfterRead = false, statuses = {}, turnSuffix, closeAfterRead = false } = {}) {
   const requests = [], launches = [], children = [], acceptedTurns = [], pongs = [];
   function spawnImpl(command, args, options) {
@@ -78,13 +79,21 @@ export function sshFixture({ status = 'idle', handshake = 'valid', dropTurn = fa
           if (request.method === 'thread/resume') unloaded = false;
           else if (unloadAfterRead) unloaded = true;
         }
+        else if (request.method === 'thread/turns/list') result = turnPage;
+        else if (request.method === 'turn/steer') {
+          onTurn?.(request, child);
+          if (!steerError) acceptedTurns.push(request);
+          if (dropTurn) { queueMicrotask(() => child.stdout.end()); return; }
+          result = steerResult;
+        }
         else if (request.method === 'turn/start') {
           onTurn?.(request, child);
           if (!rpcError && !unloaded) acceptedTurns.push(request);
           if (dropTurn) { queueMicrotask(() => child.stdout.end()); return; }
           result = malformedTurn ? {} : { turn: { id: 'accepted-turn', status: 'inProgress', items: [], error: null } };
         } else assert.fail(`Unexpected RPC ${request.method}`);
-        const value = request.method === 'turn/start' && unloaded ? { id: request.id, error: { code: -32600, message: 'thread not found' } }
+        const value = request.method === 'turn/steer' && steerError ? { id: request.id, error: steerError }
+          : request.method === 'turn/start' && unloaded ? { id: request.id, error: { code: -32600, message: 'thread not found' } }
           : request.method === 'turn/start' && rpcError ? { id: request.id, error: { code: -32000, message: 'Request failed' } }
           : { id: request.id, result };
         if (collidingRequests) child.stdout.write(frame(JSON.stringify({ id: request.id,

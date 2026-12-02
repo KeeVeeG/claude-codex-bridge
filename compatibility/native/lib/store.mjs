@@ -214,7 +214,7 @@ export function routedRecord(owner, route, id, { load = readSession } = {}) {
   if (!validRecord(key, record)) throw damagedReservation();
   return record;
 }
-function matchExisting(existing, { key, pairId, savedRoute, direction, message, manual }) {
+function matchExisting(existing, { key, pairId, savedRoute, direction, message, manual, deliveryMode, expectedTurnId }) {
   if (!validRecord(key, existing)) throw damagedReservation();
   const conflict = text => failure(text, 'id_conflict', { record: { id: existing.id, status: interruptedSend(existing) ? 'uncertain' : existing.status } });
   if (existing.pairId !== pairId) throw new Error('Message does not belong to this pair');
@@ -224,12 +224,15 @@ function matchExisting(existing, { key, pairId, savedRoute, direction, message, 
   if (existing.direction !== direction || existing.message !== message) {
     throw conflict('Message ID already belongs to different content or direction. A message_id names one message, not a task or thread; check it with list_deliveries, and send this text without message_id or under a new one.');
   }
+  if (existing.deliveryMode !== deliveryMode || existing.expectedTurnId !== expectedTurnId) {
+    throw conflict('This message ID belongs to a different delivery mode or turn. Inspect its existing delivery.');
+  }
   if (Boolean(existing.manual) !== manual) {
     throw conflict(`Message ID already belongs to a different sending origin (${existing.manual ? 'the conversation panel' : 'an automatic send'}). Check that delivery with list_deliveries before sending again.`);
   }
 }
 
-function messageInput({ id, pairId, direction, message, route, manual }) {
+function messageInput({ id, pairId, direction, message, route, manual, deliveryMode, expectedTurnId }) {
   if (typeof manual !== 'boolean') throw new Error('manual must be a boolean');
   const savedRoute = validateRoute(route);
   const key = messageKey(id, pairId, savedRoute);
@@ -237,7 +240,7 @@ function messageInput({ id, pairId, direction, message, route, manual }) {
   if (savedRoute && savedRoute.to.kind !== direction.slice(3)) throw new Error('direction does not match message route');
   text(message, 'message');
   if (!message.isWellFormed()) throw failure('Message text contains invalid Unicode. Correct the text before sending.', 'invalid_argument');
-  return { id, pairId, direction, message, manual, savedRoute, key };
+  return { id, pairId, direction, message, manual, savedRoute, key, deliveryMode, expectedTurnId };
 }
 
 /** A ledger's location without reading it; reads through it throw ENOENT while the ledger does not exist. */
@@ -249,13 +252,13 @@ export function ledgerAt({ stateDir, threadId }) {
 /** One read for a send: the sender's ledger (null before its first message) and the exact earlier
  * attempt with `id` on this route (null when the ID is unused). An interrupted send reads as uncertain.
  * Throws id_conflict when the ID belongs to other content. Writes nothing (D04). */
-export function lookupMessage({ stateDir, threadId }, { id, pairId, direction, message, route, manual = false } = {}, { load = readSession } = {}) {
+export function lookupMessage({ stateDir, threadId }, { id, pairId, direction, message, route, manual = false, deliveryMode, expectedTurnId } = {}, { load = readSession } = {}) {
   const at = ledgerAt({ stateDir, threadId });
   let state;
   try { state = load(at); } catch (error) { if (error.code === 'ENOENT') return { session: null, prior: null }; throw error; }
   const session = { ...at, threadId: state.threadId, cwd: state.cwd };
   if (id === undefined) return { session, prior: null };
-  const input = messageInput({ id, pairId, direction, message, route, manual });
+  const input = messageInput({ id, pairId, direction, message, route, manual, deliveryMode, expectedTurnId });
   if (!Object.hasOwn(state.messages, input.key)) return { session, prior: null };
   const existing = state.messages[input.key];
   matchExisting(existing, input);
@@ -266,9 +269,9 @@ export function lookupMessage({ stateDir, threadId }, { id, pairId, direction, m
 
 /** Reserve `id` for a send, or return its existing record. `peek: false` skips the unlocked read when the
  * caller has just looked the ID up and found nothing to replay. */
-export function recordMessage(session, { id = crypto.randomUUID(), pairId, direction, message, route, manual = false, retryFailed = false, reconcileOnly = false, expectedAttempt, requestedTransport } = {},
+export function recordMessage(session, { id = crypto.randomUUID(), pairId, direction, message, route, manual = false, retryFailed = false, reconcileOnly = false, expectedAttempt, requestedTransport, deliveryMode, expectedTurnId } = {},
   { peek: early = true, lock = withLock, save = atomicJson, load = readSession, order } = {}) {
-  const input = messageInput({ id, pairId, direction, message, route, manual });
+  const input = messageInput({ id, pairId, direction, message, route, manual, deliveryMode, expectedTurnId });
   const { key, savedRoute } = input;
   const fingerprint = hash(JSON.stringify({ direction, message, ...(savedRoute === undefined ? {} : { route: savedRoute }) }));
   const stamp = priorOrder => {
@@ -298,7 +301,7 @@ export function recordMessage(session, { id = crypto.randomUUID(), pairId, direc
     }
     if (reconcileOnly || retryFailed) throw failure('The prior reservation is no longer present. Inspect the recipient and sender history.', 'prior_uncertain');
     const record = { id, ...(pairId === undefined ? {} : { pairId }), ...(savedRoute === undefined ? {} : { route: savedRoute }),
-      direction, message, ...(requestedTransport ? { requestedTransport } : {}), ...(manual ? { manual: true } : {}), ...stamp(), fingerprint };
+      direction, message, ...(deliveryMode ? { deliveryMode, expectedTurnId } : {}), ...(requestedTransport ? { requestedTransport } : {}), ...(manual ? { manual: true } : {}), ...stamp(), fingerprint };
     state.messages[key] = record;
     return { result: { message: record, created: true }, changed: true };
   };
