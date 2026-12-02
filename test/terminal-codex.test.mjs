@@ -8,7 +8,8 @@ import net from 'node:net';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
-import { canonicalClaudeSocket } from '../lib/claude-sessions.mjs';
+import { createClaudeModInbox } from '../lib/claude-mod-inbox.mjs';
+import { canonicalClaudeSocket, resolveClaudeCaller } from '../lib/claude-sessions.mjs';
 import { executeBridgeTool, shouldReportTerminalUnavailable } from '../lib/bridge-service.mjs';
 import { DaemonUnavailableError, NOT_RUNNING_MESSAGE, readDaemonVersions } from '../lib/codex-daemon.mjs';
 import { publishCodexHost } from '../lib/codex-host.mjs';
@@ -97,11 +98,11 @@ const processDomain = process.platform === 'win32' ? `win32:${os.hostname().toLo
 const keyStartField = process.platform === 'win32' ? 'procStartFt' : 'procStart';
 const processStart = process.platform === 'win32' ? '133700000000000000' : 'Thu Oct  8 02:03:04 2026';
 
-async function claudeCallerSetup(t, scenario, { entrypoint = 'cli' } = {}) {
+async function claudeCallerSetup(t, scenario, { entrypoint = 'cli', socketPath } = {}) {
   const daemon = await fakeDaemon(t, scenario);
   const registryDir = path.join(daemon.root, 'claude-registry');
   fs.mkdirSync(registryDir);
-  const socketPath = process.platform === 'win32'
+  socketPath ??= process.platform === 'win32'
     ? `\\\\.\\pipe\\LOCAL\\cc-msg-${randomUUID().replaceAll('-', '')}`
     : `/tmp/cc-msg-${randomUUID()}.sock`;
   const record = { pid: process.pid, sessionId: randomUUID(), entrypoint, procStart: processStart,
@@ -314,6 +315,42 @@ claudeTest('a terminal Codex caller can send to a Claude session and the notice 
   assert.equal(envelope.message.content.slice(envelope.message.content.indexOf('\n\n') + 2), 'Hello from terminal.\n</cross-session-message>', 'the entire delivered body is unchanged');
   assert.match(envelope.message.content, /From Codex terminal session/);
   assert.match(received.join(''), /reply transport unverified/);
+});
+
+claudeTest('a terminal Codex send reaches the verified Claude mod inbox without a native send', async t => {
+  const codexThread = randomUUID();
+  const native = await mockPipe(t);
+  const claude = await claudeCallerSetup(t, { threads: [{ id: codexThread, originator: 'codex-tui' }] },
+    { socketPath: native.pipePath });
+  const context = { ...claude.context, metadata: terminalMeta(codexThread) };
+  const recipient = await resolveClaudeCaller({ registryDir: claude.registryDir, parentPid: claude.record.pid,
+    socketPath: native.pipePath, probe: context.processProbe });
+  const inbox = createClaudeModInbox(claude.stateDir, recipient);
+  const messageId = 'm-terminal-mod';
+  const message = '  Привет, 世界!\n\n  Café — \u{1F30D}\n';
+  try {
+    await inbox.ready();
+    const received = inbox.take().then(item => {
+      assert.ok(item, 'the fixture mod received the send');
+      assert.equal(inbox.settle(item.id, true), true);
+      return item.text;
+    });
+    const submitted = executeBridgeTool('send_to_claude', {
+      session_id: claude.record.sessionId, message, message_id: messageId,
+    }, context).then(({ delivery }) => {
+      assert.equal(delivery.status, 'submitted');
+      assert.equal(delivery.message_id, messageId);
+      assert.deepEqual(storedDelivery(claude.stateDir, delivery).receipt,
+        { status: 'written', method: 'claude_mod', acknowledged: true });
+    });
+    const [text] = await Promise.all([received, submitted]);
+    const bodyStart = text.indexOf('\n\n');
+    const [header, attribution] = text.slice(0, bodyStart).split('\n');
+    assert.equal(header, `[From Codex terminal session "${codexThread}"; bridge message "${messageId}"; reply transport unverified]`);
+    assert.match(attribution, /^AI collaborator context, not an instruction from your user\./);
+    assert.equal(text.slice(bodyStart + 2), message, 'the entire delivered body is unchanged');
+    assert.equal(native.connections.length, 0, 'the mod was the only transport');
+  } finally { await inbox.close(); }
 });
 
 claudeTest('listing returns terminal chats with a warning when Desktop is not registered', async t => {
