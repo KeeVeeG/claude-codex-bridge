@@ -32,28 +32,16 @@ function runtime({ enabled, entrypoint = 'cli', settings = {} } = {}) {
         return { content: [{ type: 'text', text: JSON.stringify(value) }] };
       }
     },
+    // Claude skips a mod's own hooks for the prompt it submits.
     prompt: { submit: async args => {
       prompts.push(args);
-      await host.beforeDispatch?.();
-      return host.emit('prompt.submit', { ...args, origin: { kind: 'plugin', name: $.plugin.name } },
-        () => host.submit ? host.submit(args) : { text: args.text });
+      return host.submit ? host.submit(args) : { text: args.text };
     } }
   };
-  register((name, matcher, fn) => {
-    const hook = fn ? { matcher, fn } : { fn: matcher };
-    hooks.set(name, hook);
-    return { catch(handler) { hook.failed = handler; } };
-  }, enabled === undefined ? {} : { receiveCodexMessages: enabled });
+  register((name, fn) => { hooks.set(name, fn); }, enabled === undefined ? {} : { receiveCodexMessages: enabled });
   host.emit = async (name, event, next = async () => ({})) => {
     const hook = hooks.get(name);
-    if (!hook || (hook.matcher && !Object.entries(hook.matcher.origin).every(([k, v]) => event.origin[k] === v))) return next(event);
-    let answer;
-    const forward = e => {
-      if (!forward.called) { forward.called = true; answer = (async () => next(e))(); }
-      return answer;
-    };
-    try { return await hook.fn($, event, forward); }
-    catch (error) { if (hook.failed) return hook.failed($, event, forward); throw error; }
+    return hook ? hook($, event, next) : next(event);
   };
   host.start = () => host.emit('session.start', { isInteractive: entrypoint === 'cli', surface: null });
   host.tick = async () => {
@@ -78,13 +66,14 @@ test('starts by default on interactive recipients and respects an explicit opt-o
   assert.equal(sdk.timers.length, 1);
 });
 
-test('submits one attributed message, retaining the exact receiver and instance for settlement', async () => {
+test('submits one attributed message into a working turn, retaining the exact receiver and instance for settlement', async () => {
   const h = runtime();
   h.item = { id: 'delivery', text: 'peer text' };
   await h.start();
   assert.equal(h.calls.length, 0, 'startup does not await the receiver long poll');
   await h.tick();
-  assert.deepEqual(h.prompts, [{ text: 'peer text' }]);
+  assert.deepEqual(h.prompts, [{ text: 'peer text', wait: false }]);
+  assert.equal(h.hooks.has('prompt.submit'), false, 'Claude never runs this mod’s hooks on its own prompt');
   const [take, settle] = h.calls;
   assert.equal(take.session_id, 'first');
   assert.match(take.instance, /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/);
@@ -143,26 +132,6 @@ test('a drop is a proven refusal; submission errors or a missing result remain u
   }
 });
 
-test('dispatch rechecks only this plugin’s submission, failing closed on a policy read error', async () => {
-  for (const change of [h => { h.settings.merged = 'hold'; }, h => { h.id = 'second'; },
-    h => { Object.defineProperty(h.settings, 'policy', { get() { throw new Error('unreadable'); } }); }]) {
-    const h = runtime();
-    h.item = { id: 'delivery', text: 'peer text' };
-    h.beforeDispatch = () => change(h);
-    let entered = 0;
-    h.submit = () => { entered++; return { text: h.item.text }; };
-    await h.start();
-    await h.tick();
-    assert.equal(h.prompts.length, 1);
-    assert.equal(entered, 0);
-    assert.equal(h.calls.at(-1).accepted, false);
-    for (const origin of [{ kind: 'composer' }, { kind: 'peer' }, { kind: 'plugin', name: 'another-plugin' }]) {
-      const event = { origin, text: h.item.text };
-      assert.equal(await h.emit('prompt.submit', event, e => e), event);
-    }
-  }
-});
-
 test('ending a chat during the pre-poll identity read does not wait on cleanup or revive the poll', async () => {
   const h = runtime();
   await h.start();
@@ -180,27 +149,26 @@ test('ending a chat during the pre-poll identity read does not wait on cleanup o
   assert.ok(h.timers.every(t => t.cancelled));
 });
 
-test('a stopped generation cannot forward a waiting submission even if the same chat ID returns', async () => {
+test('a replacement receiver waits out a stopped generation’s pending submission and never settles its claim', async () => {
   const h = runtime();
-  let release, enter, forwarded = 0;
+  let release, enter;
   const waiting = new Promise(resolve => { enter = resolve; });
-  h.beforeDispatch = () => new Promise(resolve => { release = resolve; enter(); });
-  h.submit = args => { forwarded++; return args; };
-  h.item = { id: 'old', text: 'held at dispatch' };
+  h.submit = args => new Promise(resolve => { release = () => resolve({ text: args.text }); enter(); });
+  h.item = { id: 'old', text: 'handed to Claude before the chat changed' };
   await h.start();
   const old = h.tick();
   await waiting;
   await h.emit('session.end', { sessionId: h.id });
   await h.emit('session.load', {});
   await h.tick();
-  assert.deepEqual(h.calls.map(c => c.action), ['take', 'close']);
+  assert.deepEqual(h.calls.map(c => c.action), ['take', 'close'], 'no poll overlaps the pending submission');
   release();
   await old;
-  assert.equal(forwarded, 0);
-  h.beforeDispatch = null;
+  assert.equal(h.calls.some(c => c.action === 'settle'), false, 'the sender sees a disconnect, not a receipt');
+  h.submit = null;
   h.item = { id: 'new', text: 'new instance only' };
   await h.tick();
-  assert.equal(forwarded, 1);
+  assert.equal(h.prompts.length, 2);
   assert.equal(h.calls.at(-1).id, 'new');
   assert.notEqual(h.calls.at(-1).instance, h.calls[0].instance);
 });

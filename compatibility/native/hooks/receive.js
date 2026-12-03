@@ -49,11 +49,14 @@ async function receive($, run, state) {
     await closeInbox($, run);
     return RETRY_MS;
   }
-  // Omitting asUser preserves plugin attribution. Only the engine's explicit
-  // drop proves non-delivery. A rejected promise leaves the claim uncertain.
+  // Omitting asUser preserves plugin attribution. With wait: false (Claude Code 2.1.333+)
+  // a working chat takes the message at its next step, within the sender's deadline,
+  // instead of after the whole turn. Claude skips this mod's own hooks for its prompt, so
+  // the check above is the last one. Only the engine's explicit drop proves non-delivery.
+  // A rejected promise leaves the claim uncertain.
   state.submitting = run;
   let result;
-  try { result = await $.prompt.submit({ text: item.text }); }
+  try { result = await $.prompt.submit({ text: item.text, wait: false }); }
   finally { state.submitting = null; }
   const entered = typeof result?.text === "string" && result.drop === undefined;
   const dropped = typeof result?.drop === "string" && result.text === undefined;
@@ -91,14 +94,6 @@ async function activate($, state) {
 export function register(on, { receiveCodexMessages = true } = {}) {
   if (receiveCodexMessages !== true) return;
   const state = { current: null, submitting: null, generation: 0, interactive: false };
-  // Claude stamps the origin; do not interpose on a human's or another plugin's prompt.
-  on("prompt.submit", { origin: { kind: "plugin", name: "bridge-claude-codex" } }, async ($, event, next) => {
-    const run = state.submitting;
-    if (!run || !await permitsInbox($) || await $.session.id() !== run.sessionId || run.stopped || state.submitting !== run) {
-      return { drop: "Bridge receiver is inactive or inbound messages are restricted." };
-    }
-    return next(event);
-  }).catch(($, event, next) => next.called ? next(event) : { drop: "Bridge receiver could not verify inbound policy." });
   on("session.start", async ($, event, next) => {
     const result = await next(event);
     state.interactive = event.isInteractive || ["desktop", "vscode"].includes(event.surface) ||

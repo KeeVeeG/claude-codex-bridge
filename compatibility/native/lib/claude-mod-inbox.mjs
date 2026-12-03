@@ -18,7 +18,7 @@ const POLL_MS = 8_000;
 const LEASE_MS = 24_000;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const badState = () => failure('The Claude mod inbox registration could not be verified.', 'state_unavailable');
-const uncertain = () => failure('The Claude mod did not confirm whether its turn started. Inspect the receiving chat before sending again.',
+const uncertain = () => failure('The Claude mod did not confirm whether a turn took the message. Inspect the receiving chat before sending again.',
   'delivery_unconfirmed', { deliveryUnknown: true });
 
 function directory(stateDir, create) {
@@ -242,7 +242,7 @@ export async function sendToClaudeMod({ stateDir, endpoint, message, signal, ver
     req.on('response', res => {
       res.resume();
       if (writing && res.statusCode === 200) return finish(null, { status: 'written', method: 'claude_mod', acknowledged: true });
-      if (res.statusCode === 403) return finish(failure('The Claude mod declined the message before starting a turn.', 'request_rejected'));
+      if (res.statusCode === 403) return finish(failure('The Claude mod declined the message; no turn took it.', 'request_rejected'));
       if (writing) return finish(uncertain());
       if (res.statusCode === 404) return finish(null, null);
       if (res.statusCode === 429) return finish(failure('The Claude mod is handling another bridge delivery.', 'target_busy'));
