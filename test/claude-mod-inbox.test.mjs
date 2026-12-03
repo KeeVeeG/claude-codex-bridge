@@ -27,7 +27,7 @@ function fixture(t) {
     send: (options = {}) => sendToClaudeMod({ stateDir, endpoint, message: 'A new message\nwith Unicode Ж', verify: async () => {}, ...options }) };
 }
 
-test('authenticated queue receipts precede polling and busy work can outlast the sender deadline', async t => {
+test('authenticated queue receipts precede polling and a renewing busy mod can outlast the sender deadline', async t => {
   const f = fixture(t), inbox = f.open();
   let now = performance.now();
   t.mock.method(performance, 'now', () => now);
@@ -40,9 +40,11 @@ test('authenticated queue receipts precede polling and busy work can outlast the
   assert.equal(verified, 1);
   assert.equal(item.text, 'A new message\nwith Unicode Ж');
   now += 90_000;
+  inbox.renew(); // The mod renews while Claude holds the claimed prompt.
   assert.deepEqual(await f.send({ message: 'A second sender', verify: async () => { verified++; } }), first);
   assert.deepEqual(await f.send({ message: 'Third' }), first);
   now += 90_000;
+  assert.equal(await f.send({ message: 'Unread' }), null, 'without renewal pending work does not keep intake open');
   assert.equal(verified, 2);
   assert.equal(inbox.settle(randomUUID(), true), false);
   assert.equal(inbox.settle(item.id, true), true);

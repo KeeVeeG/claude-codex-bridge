@@ -88,7 +88,7 @@ const modInboxTool = {
   title: 'Bridge mod receiver',
   description: 'Reserved for the installed Claude bridge mod. Model calls are refused.',
   inputSchema: schema({
-    action: { type: 'string', enum: ['take', 'settle', 'abandon', 'close'] },
+    action: { type: 'string', enum: ['take', 'settle', 'abandon', 'renew', 'close'] },
     session_id: textProperty('Current Claude session.', 200),
     instance: { type: 'string', pattern: '^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$' },
     id: textProperty('Claim returned by take.', 100), accepted: { type: 'boolean' },

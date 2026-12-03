@@ -145,7 +145,8 @@ export function createClaudeModInbox(stateDir, endpoint) {
     server.on('request', (_req, res) => reply(res, 400));
     server.on('checkContinue', (req, res) => {
       if (closed || req.method !== 'POST' || req.url !== '/' || req.headers['x-bridge-window'] !== window) return reply(res, 409);
-      if (performance.now() > lease && !hasPending()) return reply(res, 404);
+      // Only a mod that polls or renews keeps the lease; an unloaded one sends later messages to the native inbox.
+      if (performance.now() > lease) return reply(res, 404);
       const length = Number(req.headers['content-length']);
       if (!Number.isSafeInteger(length) || length < 1 || length > MAX_BYTES || req.headers['transfer-encoding']) return reply(res, 400);
       if (queue.size >= MAX_QUEUE_ITEMS || queueBytes + length > MAX_QUEUE_BYTES) return reply(res, 429);
@@ -205,6 +206,7 @@ export function createClaudeModInbox(stateDir, endpoint) {
   return {
     ready,
     hasPending,
+    renew() { if (!closed) lease = performance.now() + LEASE_MS; },
     async take({ signal } = {}) {
       throwIfStopped(signal);
       if (closed) return null;

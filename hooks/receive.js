@@ -1,6 +1,7 @@
 // Claude supplies the validated userConfig values at activation and reloads the
 // module when they change. Project settings cannot enable this option.
 const RETRY_MS = 15_000;
+const RENEW_MS = 8_000;
 
 async function permitsInbox($) {
   const key = "crossSessionInbound";
@@ -46,6 +47,26 @@ async function finishClaim($, run) {
   run.legacyClaim = false;
 }
 
+// A working chat can hold a submission until its next step, for minutes. Renewing shows
+// the receiver that this mod is alive, so it keeps the queue and keeps accepting senders.
+function renewWhileSubmitting($, run) {
+  let timer, renewing = Promise.resolve();
+  const arm = () => {
+    timer = $.clock.after(RENEW_MS, () => {
+      renewing = (run.server && !run.stopped ? callInbox($, run, { action: "renew" }) : Promise.resolve())
+        .catch(() => { /* The next renewal or poll tries again. */ })
+        .then(() => { if (timer) arm(); });
+      return renewing;
+    });
+  };
+  arm();
+  return async () => {
+    timer.cancel();
+    timer = null;
+    await renewing; // Keep this run's MCP calls in order.
+  };
+}
+
 async function receive($, run, state) {
   if (state.submitting || run.stopped) return 500;
   if (run.closePending || !await permitsInbox($) || run.stopped) {
@@ -77,10 +98,14 @@ async function receive($, run, state) {
   // a working chat can take the message at its next step. Claude skips this mod's own
   // hooks for its prompt, so the check above is the last one.
   state.submitting = run;
+  const stopRenewing = renewWhileSubmitting($, run);
   let result;
   try { result = await $.prompt.submit({ text: item.text, wait: false }); }
   catch { /* A rejected promise can mean the prompt already entered the chat. */ }
-  finally { state.submitting = null; }
+  finally {
+    await stopRenewing();
+    state.submitting = null;
+  }
   const entered = typeof result?.text === "string" && result.drop === undefined;
   const dropped = typeof result?.drop === "string" && result.text === undefined;
   if (run.stopped || !run.server) return RETRY_MS;

@@ -47,33 +47,41 @@ test('one mod owns the pending claim and settles it only after another caller pr
   await assert.rejects(receiver.call(args, context), reason('caller_changed'));
 });
 
-test('accepted work survives long gaps between polls and during submission on the same window', async t => {
+test('a renewing mod keeps its queue through a long submission; a silent one releases the window', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const queue = [], abandoned = [], accepted = [];
-  let closed = 0;
+  let closed = 0, renewed = 0;
   const receiver = claudeModReceiver({ resolve: async () => endpoint, open: () => ({
-    take: () => queue.shift(), hasPending: () => queue.length > 0,
+    take: () => queue.shift(), renew() { renewed++; },
     abandon(id) { abandoned.push(id); return true; },
     settle(id, ok) { assert.equal(ok, true); accepted.push(id); return true; },
-    close() { closed++; },
+    close() { closed++; queue.length = 0; },
   }) });
   assert.deepEqual(await receiver.call(args, context), {});
   queue.push({ id: 'first', text: 'in progress' }, { id: 'second', text: 'waiting' });
-  t.mock.timers.tick(180_000);
-  assert.equal(closed, 0, 'work arrived after the empty poll');
+  t.mock.timers.tick(20_000);
   assert.equal((await receiver.call(args, context)).id, 'first');
-  t.mock.timers.tick(180_000);
-  assert.equal(closed, 0, 'a working client still owns the claim');
+  for (let i = 0; i < 20; i++) { // Claude holds the prompt for 160 s; the mod renews every 8 s.
+    t.mock.timers.tick(8_000);
+    assert.deepEqual(await receiver.call({ ...args, action: 'renew' }, context), {});
+  }
+  assert.equal(closed, 0, 'a renewing client still owns the claim');
+  assert.equal(renewed, 20);
   await assert.rejects(receiver.call({ ...args, action: 'abandon', id: 'second' }, context), reason('invalid_argument'));
   await assert.rejects(receiver.call({ ...args, instance: randomUUID() }, context), reason('access_denied'));
   await receiver.call({ ...args, action: 'abandon', id: 'first' }, context);
   assert.equal((await receiver.call(args, context)).id, 'second');
-  t.mock.timers.tick(180_000);
+  t.mock.timers.tick(29_000);
   await receiver.call({ ...args, action: 'settle', id: 'second', accepted: true }, context);
   assert.deepEqual(abandoned, ['first']);
   assert.deepEqual(accepted, ['second']);
-  t.mock.timers.tick(30_000);
-  assert.equal(closed, 1, 'an empty inactive receiver still expires');
+  // The hooks worker restarts: the old mod copy stops calling while a message waits.
+  queue.push({ id: 'third', text: 'unread' });
+  t.mock.timers.tick(29_999);
+  await assert.rejects(receiver.call({ ...args, instance: randomUUID() }, context), reason('access_denied'));
+  t.mock.timers.tick(1);
+  assert.equal(closed, 1, 'a silent instance releases the window even with queued work');
+  assert.deepEqual(await receiver.call({ ...args, instance: randomUUID() }, context), {}, 'the fresh copy binds');
   await receiver.close();
 });
 

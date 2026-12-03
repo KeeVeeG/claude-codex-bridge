@@ -25,12 +25,12 @@ export function claudeModReceiver({ resolve, open }) {
     try { await current.inbox.close(); } catch { /* A later publication can replace the record. */ }
   }
 
-  function expireIdle(current) {
+  // The owning mod polls between prompts and renews while Claude holds one. Silence means
+  // its module was unloaded or replaced, so release the window instead of keeping a queue nobody reads.
+  function watch(current) {
     clearTimeout(current.expiry);
-    // A message may arrive between polls. Keep accepted work until the mod consumes it or the owner closes.
     current.expiry = setTimeout(() => {
-      if (current.inbox.hasPending()) expireIdle(current);
-      else void retire(current);
+      if (current.taking) watch(current); else void retire(current);
     }, idleMs);
     current.expiry.unref();
   }
@@ -64,23 +64,26 @@ export function claudeModReceiver({ resolve, open }) {
     }
     if (!binding) {
       // The receiver may have expired after a successful settlement whose reply was lost.
-      if (finishClaim) return {};
+      if (finishClaim || args.action === 'renew') return {};
       if (args.action !== 'take') throw changed();
       binding = { endpoint, instance: args.instance, inbox: open(endpoint) };
     }
     const current = binding;
+    watch(current);
+    if (args.action === 'renew') {
+      current.inbox.renew();
+      return {};
+    }
     if (finishClaim) {
       if (current.last?.id === args.id && current.last.action === args.action && current.last.accepted === args.accepted) return {};
       if (current.claim?.id !== args.id) throw failure('This message is not claimed by this mod instance.', 'invalid_argument');
       const settled = args.action === 'settle' ? current.inbox.settle(args.id, args.accepted) : current.inbox.abandon(args.id);
       current.claim = undefined;
-      expireIdle(current);
       if (settled === false) throw failure('The inbox no longer owns this claim.', 'delivery_unconfirmed');
       current.last = { id: args.id, action: args.action, accepted: args.accepted };
       return {};
     }
     if (current.taking) throw failure('This receiver already has a poll in progress.', 'target_busy');
-    clearTimeout(current.expiry);
     current.taking = true;
     try {
       // A take or its final identity proof can lose its response. Until the same instance
@@ -98,7 +101,6 @@ export function claudeModReceiver({ resolve, open }) {
       throw error;
     } finally {
       current.taking = false;
-      if (binding === current && !current.claim) expireIdle(current);
     }
   }
 

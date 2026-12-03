@@ -83,6 +83,26 @@ test('submits one attributed message into a working turn, retaining the exact re
   assert.deepEqual(settle, { ...take, action: 'settle', id: 'delivery', accepted: true });
 });
 
+test('a held submission renews its receiver until Claude takes the prompt, then settles after the last renewal', async () => {
+  const h = runtime();
+  let release, enter, renewals = 0;
+  const entered = new Promise(resolve => { enter = resolve; });
+  h.submit = args => new Promise(resolve => { release = () => resolve({ text: args.text }); enter(); });
+  h.dispatch = args => {
+    if (args.action === 'renew' && ++renewals === 2) throw new Error('lost renewal');
+    return args.action === 'take' ? { id: 'held', text: 'waits for the next step', recoverable: true } : {};
+  };
+  await h.start();
+  const submitting = h.tick();
+  await entered;
+  for (let i = 0; i < 3; i++) await h.tick(); // Each renewal timer, including one whose reply is lost.
+  release();
+  await submitting;
+  assert.deepEqual(h.calls.map(c => c.action), ['take', 'renew', 'renew', 'renew', 'settle']);
+  assert.ok(h.calls.every(c => c.instance === h.calls[0].instance && c.session_id === 'first'));
+  assert.equal(h.timers.filter(t => !t.cancelled).length, 1, 'only the next poll remains scheduled');
+});
+
 test('honors native inbound precedence and treats malformed settings as a hold', async () => {
   for (const [settings, expected] of [
     [{}, true], [{ project: 'accept' }, true], [{ policy: 'accept', user: 'hold' }, true],
