@@ -188,3 +188,43 @@ test('an interrupted chat keeps its queue; an inbound hold then hands it to the 
     await receiver.close();
   }
 });
+
+test('a settings read failure after take preserves the unseen message when the next poll sees hold', { timeout: 90_000 }, async t => {
+  const window = await claudeWindow(t);
+  const { native, receiver, fromCodex, sessionId } = window;
+  const sends = ['A', 'B', 'C'].map(message => ({ threadId: randomUUID(),
+    args: { session_id: sessionId, message_id: randomUUID(), message } }));
+  let taken = false, failedCheck = false, submissions = 0, finishSending;
+  const allQueued = new Promise(resolve => { finishSending = resolve; });
+  const mod = modHost(window, {
+    onReply(args, reply) { if (args.action === 'take' && reply.id) taken = true; },
+    async settings({ source }) {
+      if (source === undefined && taken && !failedCheck) {
+        await allQueued;
+        failedCheck = true;
+        throw new Error('Temporary settings read failure');
+      }
+      return failedCheck ? 'hold' : 'accept';
+    },
+    async submit({ text }) { submissions++; return { text }; },
+  });
+  const deliveries = () => native.messages.filter(entry => entry.message.type === 'user').map(entry => entry.message);
+  try {
+    await mod.start();
+    await receiverReady(window, mod);
+    for (const { threadId, args } of sends) {
+      assert.equal((await fromCodex(threadId, 'send_to_claude', args)).delivery.accepted_into_queue, true);
+    }
+    finishSending();
+    await until(() => deliveries().some(item => item.message.content.includes(sends[2].args.message_id)),
+      'the last queued message in the native inbox', 30_000);
+    assert.equal(failedCheck, true);
+    assert.equal(submissions, 0);
+    assert.deepEqual(deliveries().map(item => item.from), sends.map(send => 'Codex task ' + send.threadId));
+    for (const [index, item] of deliveries().entries()) assert.ok(item.message.content.includes(sends[index].args.message_id));
+  } finally {
+    finishSending();
+    await mod.end();
+    await receiver.close();
+  }
+});

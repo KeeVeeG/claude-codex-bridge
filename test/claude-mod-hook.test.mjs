@@ -12,7 +12,7 @@ function runtime({ enabled, entrypoint = 'cli', settings = {} } = {}) {
     env: { get: async () => entrypoint },
     settings: { read: async ({ key, source }) => {
       assert.equal(key, 'crossSessionInbound');
-      return host.settings[source ?? 'merged'];
+      return host.readSetting ? host.readSetting(source) : host.settings[source ?? 'merged'];
     } },
     clock: { after(ms, callback) {
       const timer = { ms, callback, cancelled: false, cancel() { this.cancelled = true; } };
@@ -29,7 +29,7 @@ function runtime({ enabled, entrypoint = 'cli', settings = {} } = {}) {
         assert.equal(server, 'own-bridge');
         calls.push(args);
         if (host.dispatch) return { structuredContent: await host.dispatch(args) };
-        if (args.action === 'close') await host.close?.();
+        if (args.action === 'close' || args.action === 'discard') await host.close?.();
         if (args.action === 'abandon') await host.abandon?.();
         const value = args.action === 'take' ? await (host.take?.() ?? host.item) : {};
         return { content: [{ type: 'text', text: JSON.stringify(value) }] };
@@ -90,7 +90,7 @@ test('a held submission renews its receiver until Claude takes the prompt, then 
   h.submit = args => new Promise(resolve => { release = () => resolve({ text: args.text }); enter(); });
   h.dispatch = args => {
     if (args.action === 'renew' && ++renewals === 2) throw new Error('lost renewal');
-    return args.action === 'take' ? { id: 'held', text: 'waits for the next step', recoverable: true } : {};
+    return args.action === 'take' ? { id: 'held', text: 'waits for the next step', recoverable: true, nativeHandoff: true } : {};
   };
   await h.start();
   const submitting = h.tick();
@@ -123,7 +123,7 @@ test('a policy tightened during the poll hands the unseen claim and the queue to
   const h = runtime();
   h.take = () => {
     h.settings.local = 'hold';
-    return { id: 'delivery', text: 'waiting message' };
+    return { id: 'delivery', text: 'waiting message', recoverable: true, nativeHandoff: true };
   };
   await h.start();
   await h.tick();
@@ -136,7 +136,7 @@ test('an interrupted chat keeps the message at the head and offers it again ever
   const queue = [{ id: 'first', text: 'peer text' }, { id: 'second', text: 'next' }];
   const refusals = ['the session was stopped and nobody has sent input since', 'the prompt was removed from the queue before it ran'];
   h.dispatch = args => {
-    if (args.action === 'take') return queue.length ? { ...queue[0], recoverable: true } : {};
+    if (args.action === 'take') return queue.length ? { ...queue[0], recoverable: true, nativeHandoff: true } : {};
     if (args.action === 'settle') queue.shift();
     return {};
   };
@@ -186,6 +186,108 @@ test('a legacy MCP server without abandon closes an unclear claim without resubm
   assert.deepEqual(h.prompts.map(p => p.text), ['once']);
 });
 
+test('a policy change on a 1.2.1 receiver can close and resume polling after accept', async () => {
+  for (const claimed of [false, true]) {
+    const h = runtime();
+    let first = true;
+    const unsupported = [];
+    h.dispatch = args => {
+      if (!['take', 'settle', 'close'].includes(args.action)) {
+        unsupported.push(args.action);
+        throw new Error('Unsupported action in released MCP schema');
+      }
+      if (args.action !== 'take') return {};
+      if (!first) return { id: 'later', text: 'after accept' };
+      first = false;
+      h.settings.local = 'hold';
+      return claimed ? { id: 'unseen', text: 'held' } : {};
+    };
+    await h.start();
+    await h.tick();
+    await h.tick();
+    assert.deepEqual(h.prompts, []);
+    assert.equal(h.calls.at(-1).action, 'close');
+    assert.deepEqual(h.calls.filter(c => c.action === 'settle').map(c => [c.id, c.accepted]),
+      claimed ? [['unseen', false]] : []);
+    delete h.settings.local;
+    await h.tick();
+    assert.deepEqual(h.prompts.map(p => p.text), ['after accept']);
+    assert.deepEqual(unsupported, []);
+  }
+});
+
+test('a failed settings read before prompt submission preserves the claim for a later policy hand-off', async () => {
+  const h = runtime();
+  let taken = false;
+  h.take = () => {
+    taken = true;
+    return { id: 'unseen', text: 'first', recoverable: true, nativeHandoff: true };
+  };
+  h.readSetting = source => {
+    if (taken && source === 'local' && h.settings.local === undefined) {
+      h.settings.local = 'hold';
+      throw new Error('Temporary settings read failure');
+    }
+    return h.settings[source ?? 'merged'];
+  };
+  await h.start();
+  await h.tick();
+  await h.tick();
+  assert.deepEqual(h.prompts, []);
+  assert.deepEqual(h.calls.map(c => [c.action, c.id]), [['take', undefined], ['hand_off', 'unseen']]);
+});
+
+test('a policy change after a lost take reply forwards the outstanding claim before its followers', async () => {
+  const h = runtime();
+  const queue = [{ id: 'one', text: 'first', queued: true }, { id: 'two', text: 'second', queued: true }];
+  const forwarded = [];
+  let taken = false;
+  const receiver = claudeModReceiver({
+    resolve: async () => ({ sessionId: h.id, entrypoint: 'cli' }),
+    open: () => ({
+      take() { taken = true; return queue[0]; },
+      release(id) { assert.equal(id, 'one'); taken = false; return true; },
+      async close(pass) { for (const item of queue.slice(taken ? 1 : 0)) await pass.forward(item); },
+    }),
+    forward: async (_target, item) => { forwarded.push(item.text); },
+  });
+  h.dispatch = async args => {
+    const response = await receiver.call(args, { callerSessionId: h.id, metadata: { 'claudecode/toolUseId': 'toolu_plugin_test' } });
+    if (args.action === 'take') {
+      h.settings.local = 'hold';
+      throw new Error('Lost take reply');
+    }
+    return response;
+  };
+  try {
+    await h.start();
+    await h.tick();
+    await h.tick();
+    await receiver.close();
+    assert.deepEqual(h.prompts, []);
+    assert.deepEqual(forwarded, ['first', 'second']);
+  } finally { await receiver.close(); }
+});
+
+test('a policy hand-off includes the stopped prompt if its release request was lost', async () => {
+  const h = runtime();
+  h.submit = () => ({ drop: 'the session was stopped and nobody has sent input since' });
+  h.dispatch = args => {
+    if (args.action === 'take') return { id: 'stopped', text: 'first', recoverable: true, nativeHandoff: true };
+    if (args.action === 'release') {
+      h.settings.local = 'hold';
+      throw new Error('Lost request before release');
+    }
+    return {};
+  };
+  await h.start();
+  await h.tick();
+  await h.tick();
+  assert.deepEqual(h.prompts.map(p => p.text), ['first']);
+  assert.deepEqual(h.calls.map(c => [c.action, c.id]),
+    [['take', undefined], ['release', 'stopped'], ['hand_off', 'stopped']]);
+});
+
 test('lost take and settlement replies recover the same claim without losing or repeating either queued prompt', async () => {
   for (const ambiguousPrompt of [false, true]) {
     const h = runtime();
@@ -227,7 +329,7 @@ test('a policy hand-off that loses its request is retried before a re-enabled ho
   const h = runtime();
   let closed = false, closeCalls = 0;
   h.dispatch = args => {
-    if (args.action === 'take') return closed ? {} : { id: 'one', text: 'first', recoverable: true };
+    if (args.action === 'take') return closed ? {} : { id: 'one', text: 'first', recoverable: true, nativeHandoff: true };
     if (args.action === 'settle') {
       h.settings.local = 'hold';
       throw new Error('lost settlement request');
@@ -260,7 +362,7 @@ test('ending a chat during the pre-poll identity read does not wait on cleanup o
   const ending = h.emit('session.end', { sessionId: h.id }, () => { forwarded = true; });
   try { assert.equal(forwarded, true); }
   finally { finishClose(); resolving(h.id); await Promise.all([ending, polling]); }
-  assert.deepEqual(h.calls.map(c => c.action), ['close']);
+  assert.deepEqual(h.calls.map(c => c.action), ['discard']);
   assert.ok(h.timers.every(t => t.cancelled));
 });
 

@@ -88,12 +88,13 @@ const modInboxTool = {
   title: 'Bridge mod receiver',
   description: 'Reserved for the installed Claude bridge mod. Model calls are refused.',
   inputSchema: schema({
-    action: { type: 'string', enum: ['take', 'settle', 'abandon', 'release', 'renew', 'close', 'hand_off'] },
+    action: { type: 'string', enum: ['take', 'settle', 'abandon', 'release', 'renew', 'close', 'discard', 'hand_off'] },
     session_id: textProperty('Current Claude session.', 200),
     instance: { type: 'string', pattern: '^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$' },
     id: textProperty('Claim returned by take.', 100), accepted: { type: 'boolean' },
+    unsubmitted: { type: 'boolean', description: 'The mod lost its take response before attempting prompt submission.' },
   }, ['action', 'session_id', 'instance']),
-  outputSchema: schema({ id: outputText, text: outputText, recoverable: { type: 'boolean' } }),
+  outputSchema: schema({ id: outputText, text: outputText, recoverable: { type: 'boolean' }, nativeHandoff: { type: 'boolean' } }),
   annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: false },
 };
 

@@ -30,7 +30,7 @@ test('one mod owns the pending claim and settles it only after another caller pr
   let proofs = 0, closed = 0;
   const inbox = { take: async () => ({ id: '1', text: 'peer text' }), settle(id, accepted) { settled.push([id, accepted]); return true; }, close() { closed++; } };
   const receiver = claudeModReceiver({ resolve: async () => { proofs++; return endpoint; }, open: () => inbox });
-  const offered = { id: '1', text: 'peer text', recoverable: true };
+  const offered = { id: '1', text: 'peer text', recoverable: true, nativeHandoff: true };
   assert.deepEqual(await receiver.call(args, context), offered);
   assert.equal(proofs, 2);
   const ack = { ...args, action: 'settle', id: '1', accepted: true };
@@ -58,7 +58,7 @@ test('a renewing mod keeps its queue through a long submission; a silent one han
       settle(id, ok) { assert.equal(ok, true); accepted.push(id); return true; },
       async close(pass) { closed++; for (const item of queue.splice(0)) await pass?.forward(item); },
     }) });
-  assert.deepEqual(await receiver.call(args, context), {});
+  assert.deepEqual(await receiver.call(args, context), { nativeHandoff: true });
   queue.push({ id: 'first', text: 'in progress' }, { id: 'second', text: 'waiting' });
   t.mock.timers.tick(20_000);
   assert.equal((await receiver.call(args, context)).id, 'first');
@@ -83,12 +83,12 @@ test('a renewing mod keeps its queue through a long submission; a silent one han
   t.mock.timers.tick(1);
   assert.equal(closed, 1, 'a silent instance releases the window even with queued work');
   assert.deepEqual(forwarded, [[endpoint, { id: 'third', text: 'unread' }]]);
-  assert.deepEqual(await receiver.call({ ...args, instance: randomUUID() }, context), {}, 'the fresh copy binds');
+  assert.deepEqual(await receiver.call({ ...args, instance: randomUUID() }, context), { nativeHandoff: true }, 'the fresh copy can poll');
   await receiver.close();
 });
 
-test('release keeps a refused claim at the head; a hand-off sends the unseen claim first, a close discards', async () => {
-  for (const action of ['hand_off', 'close']) {
+test('a hand-off includes its unseen claim, a legacy close forwards followers, a session discard sends nothing', async () => {
+  for (const [action, expected] of [['hand_off', ['refused after Esc', 'next']], ['close', ['next']], ['discard', []]]) {
     const queue = [{ id: 'one', text: 'refused after Esc' }, { id: 'two', text: 'next' }];
     const released = [], forwarded = [];
     const receiver = claudeModReceiver({ resolve: async () => endpoint,
@@ -118,8 +118,78 @@ test('release keeps a refused claim at the head; a hand-off sends the unseen cla
     await assert.rejects(receiver.call({ ...args, action: 'close', id: 'one' }, context), reason('invalid_argument'));
     assert.deepEqual(await receiver.call({ ...args, action, ...(action === 'hand_off' ? { id: 'one' } : {}) }, context), {});
     await receiver.close();
-    assert.deepEqual(forwarded, action === 'hand_off' ? ['refused after Esc', 'next'] : []);
+    assert.deepEqual(forwarded, expected);
   }
+});
+
+test('a legacy negative settlement preserves an acknowledged head for close and finishes a refusal on the next take', async () => {
+  for (const next of ['close', 'take']) {
+    const queue = ['first', 'second'];
+    const refused = [], forwarded = [];
+    let active;
+    const receiver = claudeModReceiver({ resolve: async () => endpoint, forward: async (_, item) => forwarded.push(item.text),
+      open: () => ({
+        take() { active = queue[0]; return { id: active, text: active, queued: true }; },
+        release(id) { assert.equal(id, active); active = undefined; return true; },
+        settle(id, accepted) {
+          assert.equal(id, active);
+          if (!accepted) refused.push(id);
+          assert.equal(queue.shift(), id);
+          active = undefined;
+          return true;
+        },
+        async close(pass) { for (const text of queue.splice(0)) if (text !== active && pass) await pass.forward({ text }); },
+      }) });
+    try {
+      assert.equal((await receiver.call(args, context)).id, 'first');
+      const decline = { ...args, action: 'settle', id: 'first', accepted: false };
+      await receiver.call(decline, context);
+      await receiver.call(decline, context); // A lost settlement reply may repeat.
+      assert.deepEqual(refused, []);
+      if (next === 'close') {
+        await receiver.call({ ...args, action: 'close' }, context);
+      } else {
+        assert.equal((await receiver.call(args, context)).id, 'second');
+        await receiver.call({ ...args, action: 'settle', id: 'second', accepted: true }, context);
+      }
+    } finally { await receiver.close(); }
+    assert.deepEqual(refused, next === 'take' ? ['first'] : []);
+    assert.deepEqual(forwarded, next === 'close' ? ['first', 'second'] : []);
+  }
+});
+
+test('a replacement mod in the same window cannot overtake the native hand-off', async () => {
+  let startNative, finishNative;
+  const nativeStarted = new Promise(resolve => { startNative = resolve; });
+  const nativeCanFinish = new Promise(resolve => { finishNative = resolve; });
+  const delivered = [];
+  let opens = 0;
+  const receiver = claudeModReceiver({
+    resolve: async () => endpoint,
+    open() {
+      if (++opens === 1) return {
+        take: () => null,
+        async close(pass) { for (const text of ['A', 'B']) await pass.forward({ text }); },
+      };
+      return { take: () => ({ id: 'later', text: 'C' }), close() {} };
+    },
+    async forward(_target, { text }) {
+      if (text === 'A') { startNative(); await nativeCanFinish; }
+      delivered.push(text);
+    },
+  });
+  await receiver.call(args, context);
+  const closing = receiver.call({ ...args, action: 'hand_off' }, context);
+  await nativeStarted;
+  const replacement = { ...args, instance: randomUUID() };
+  assert.deepEqual(await receiver.call(replacement, context), { nativeHandoff: true });
+  assert.equal(opens, 1, 'the first native write is still in flight');
+  finishNative();
+  await closing;
+  await new Promise(resolve => setImmediate(resolve)); // Let both writes and retire cleanup finish.
+  delivered.push((await receiver.call(replacement, context)).text);
+  await receiver.close();
+  assert.deepEqual(delivered, ['A', 'B', 'C']);
 });
 
 test('a stopping server hands its queue over within ten seconds', async t => {
@@ -178,6 +248,37 @@ test('a transient or cancelled final proof retains both the unexposed claim and 
   }
 });
 
+test('shutdown forwards a claim whose final proof failed only if the hook never received it', async () => {
+  for (const exposed of [false, true]) for (const cancel of [false, true]) {
+    const controller = new AbortController();
+    const forwarded = [];
+    let claimed = false, proofs = 0;
+    const receiver = claudeModReceiver({
+      resolve() {
+        if (++proofs === (exposed ? 4 : 2)) {
+          if (cancel) controller.abort();
+          else throw new Error('proof unavailable');
+        }
+        return endpoint;
+      },
+      open: () => ({
+        take() { claimed = true; return { id: 'first', text: 'A', queued: true }; },
+        release(id) { if (id !== 'first' || !claimed) return false; claimed = false; return true; },
+        async close(pass) {
+          if (!claimed || pass.exposedId === null) await pass.forward({ text: 'A' });
+          await pass.forward({ text: 'B' });
+        },
+      }),
+      forward: async (_target, item) => { forwarded.push(item.text); },
+    });
+    if (exposed) assert.equal((await receiver.call(args, context)).text, 'A');
+    await assert.rejects(receiver.call(args, { ...context, signal: controller.signal }),
+      cancel ? { code: 'ABORT_ERR' } : /proof unavailable/);
+    await receiver.close();
+    assert.deepEqual(forwarded, exposed ? ['B'] : ['A', 'B']);
+  }
+});
+
 test('a disposition surviving an MCP server restart cannot hold up the next poll', async () => {
   const receiver = claudeModReceiver({ resolve: async () => endpoint, open: () => ({
     take: () => ({ id: 'fresh', text: 'from this generation' }), close() {},
@@ -198,11 +299,11 @@ test('a stale identity read cannot retire a replacement that bound while it was 
   const stale = receiver.call(args, context);
   const current = { ...args, session_id: replacement.sessionId, instance: randomUUID() };
   const caller = { ...context, callerSessionId: replacement.sessionId };
-  assert.deepEqual(await receiver.call(current, caller), {});
+  assert.deepEqual(await receiver.call(current, caller), { nativeHandoff: true });
   release(endpoint);
   await assert.rejects(stale, reason('caller_changed'));
   assert.equal(closed, 0);
-  assert.deepEqual(await receiver.call(current, caller), {});
+  assert.deepEqual(await receiver.call(current, caller), { nativeHandoff: true });
   await receiver.close();
 });
 

@@ -20,20 +20,56 @@ async function callInbox($, run, args) {
   const reply = await $.mcp.call(run.server, "claude_mod_inbox", {
     session_id: run.sessionId, instance: run.instance, ...args
   });
-  if (reply.isError) throw new Error("Claude bridge inbox unavailable");
+  if (reply.isError) {
+    let reason = reply._meta?.["bridge-claude-codex/outcome"]?.outcome?.reason;
+    if (!reason && reply.content?.[1]?.type === "text") {
+      try { reason = JSON.parse(reply.content[1].text).outcome?.reason; } catch { /* Older host diagnostics. */ }
+    }
+    throw Object.assign(new Error("Claude bridge inbox unavailable"), { reason });
+  }
   // Some Claude versions expose only MCP text content to mods.
   return reply.structuredContent ?? JSON.parse(reply.content.find(part => part.type === "text").text);
 }
 
-// "hand_off" passes the queue to this chat's native inbox, which applies the inbound policy itself.
-async function closeInbox($, run, args = { action: "close" }) {
+async function closeLegacy($, binding, unseenId) {
+  if (unseenId) {
+    try { await callInbox($, binding, { action: "settle", id: unseenId, accepted: false }); }
+    catch { /* This older receiver may already have expired the claim. */ }
+  }
+  await callInbox($, binding, { action: "close" });
+}
+
+// Keep the same close intent and instance across a lost reply. A later binding gets a new instance.
+async function closeInbox($, run, args) {
   if (!run?.server) return;
-  const closing = callInbox($, run, args);
+  args ??= { action: run.nativeHandoff === false ? "close" : "discard" };
+  const binding = { server: run.server, sessionId: run.sessionId, instance: run.instance };
   run.closePending = args;
   run.server = null;
   run.disposition = null;
   run.legacyClaim = false;
-  try { await closing; run.closePending = null; } catch { /* A live run retries before taking another item. */ }
+  try {
+    if (args.action === "hand_off" && run.nativeHandoff === false) await closeLegacy($, binding, args.id);
+    else {
+      try { await callInbox($, binding, args); }
+      catch (error) {
+        // A restart can replace a capable MCP server with a released one. Only a
+        // definitive protocol refusal permits the older close sequence.
+        if (error.reason !== "invalid_argument" || args.action === "close") throw error;
+        await closeLegacy($, binding, args.id);
+      }
+    }
+    run.closePending = null;
+    run.unsubmittedId = null;
+    run.awaitingTake = false;
+    run.nativeHandoff = undefined;
+    run.instance = crypto.randomUUID();
+  } catch { /* A live run retries before taking another item. */ }
+}
+
+function policyHandOff(run) {
+  if (run.unsubmittedId) return { action: "hand_off", id: run.unsubmittedId };
+  return run.awaitingTake ? { action: "hand_off", unsubmitted: true } : { action: "hand_off" };
 }
 
 async function connectInbox($, run) {
@@ -47,12 +83,14 @@ async function connectInbox($, run) {
 async function finishClaim($, run) {
   await callInbox($, run, run.disposition);
   run.disposition = null;
+  run.unsubmittedId = null;
   run.legacyClaim = false;
 }
 
 // A working chat can hold a submission until its next step, for minutes. Renewing shows
 // the receiver that this mod is alive, so it keeps the queue and keeps accepting senders.
 function renewWhileSubmitting($, run) {
+  if (!run.nativeHandoff) return () => {};
   let timer, renewing = Promise.resolve();
   const arm = () => {
     timer = $.clock.after(RENEW_MS, () => {
@@ -74,7 +112,7 @@ async function receive($, run, state) {
   if (state.submitting || run.stopped) return 500;
   if (run.closePending || !await permitsInbox($) || run.stopped) {
     if (run.closePending && !run.stopped && !await connectInbox($, run)) return RETRY_MS;
-    await closeInbox($, run, run.closePending ?? { action: "hand_off" });
+    await closeInbox($, run, run.closePending ?? policyHandOff(run));
     return RETRY_MS;
   }
   if ((!run.server || run.reconnect) && !await connectInbox($, run)) return RETRY_MS;
@@ -88,8 +126,12 @@ async function receive($, run, state) {
     await finishClaim($, run);
     return 100;
   }
+  run.awaitingTake = true;
   const item = await callInbox($, run, { action: "take" });
+  run.awaitingTake = false;
+  run.nativeHandoff = item.nativeHandoff === true;
   if (!item.id) return 500;
+  run.unsubmittedId = item.id;
   run.legacyClaim = item.recoverable !== true;
   if (typeof item.text !== "string" || !item.text) throw new Error("Invalid bridge inbox item");
   if (await $.session.id() !== run.sessionId || run.stopped) {
@@ -98,7 +140,7 @@ async function receive($, run, state) {
     return RETRY_MS;
   }
   if (!await permitsInbox($) || run.stopped) {
-    await closeInbox($, run, { action: "hand_off", id: item.id });
+    await closeInbox($, run, policyHandOff(run));
     return RETRY_MS;
   }
   // Omitting asUser preserves plugin attribution. With wait: false (Claude Code 2.1.333+)
@@ -106,6 +148,7 @@ async function receive($, run, state) {
   // hooks for its prompt, so the check above is the last one.
   state.submitting = run;
   const stopRenewing = renewWhileSubmitting($, run);
+  run.unsubmittedId = null;
   let result;
   try { result = await $.prompt.submit({ text: item.text, wait: false }); }
   catch { /* A rejected promise can mean the prompt already entered the chat. */ }
@@ -117,7 +160,8 @@ async function receive($, run, state) {
   const dropped = typeof result?.drop === "string" && result.text === undefined;
   if (run.stopped || !run.server) return RETRY_MS;
   // An interrupted chat gets the message again once the user writes; until then it keeps its place.
-  const interrupted = dropped && INTERRUPTED.test(result.drop);
+  const interrupted = run.nativeHandoff && dropped && INTERRUPTED.test(result.drop);
+  if (interrupted) run.unsubmittedId = item.id;
   run.disposition = interrupted ? { action: "release", id: item.id }
     : entered || dropped ? { action: "settle", id: item.id, accepted: entered }
     : { action: "abandon", id: item.id };

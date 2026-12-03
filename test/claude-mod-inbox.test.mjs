@@ -17,8 +17,8 @@ function fixture(t) {
     for (const inbox of listeners.reverse()) await inbox.close();
     fs.rmSync(stateDir, { recursive: true, force: true });
   });
-  const open = () => {
-    const inbox = createClaudeModInbox(stateDir, endpoint);
+  const open = (window = endpoint) => {
+    const inbox = createClaudeModInbox(stateDir, window);
     listeners.push(inbox);
     return inbox;
   };
@@ -37,6 +37,7 @@ test('authenticated queue receipts precede polling and a renewing busy mod can o
   assert.deepEqual(first, { status: 'queued', method: 'claude_mod', acknowledged: true });
   assert.equal(inbox.hasPending(), true);
   const item = await inbox.take();
+  assert.equal(item.queued, true);
   assert.equal(verified, 1);
   assert.equal(item.text, 'A new message\nwith Unicode Ж');
   now += 90_000;
@@ -221,6 +222,7 @@ test('a hand-off drops a claim Claude may have seen; a released claim tells an o
   });
   const old = f.send({ message: 'older sender' });
   const claim = await inbox.take();
+  assert.equal(claim.queued, undefined);
   assert.equal(inbox.release(claim.id), true);
   await assert.rejects(old, { reason: 'request_rejected' });
   legacy = false;
@@ -229,6 +231,17 @@ test('a hand-off drops a claim Claude may have seen; a released claim tells an o
   const forwarded = [];
   await inbox.close({ forward: async item => { forwarded.push(item); } });
   assert.deepEqual(forwarded, []);
+});
+
+test('a queue head taken by the transport can still be forwarded until its ID was exposed to the hook', async t => {
+  for (const exposed of [false, true]) {
+    const f = fixture(t), inbox = f.open(), forwarded = [];
+    await inbox.ready();
+    for (const message of ['A', 'B']) await f.send({ message });
+    const offered = await inbox.take();
+    await inbox.close({ forward: async item => { forwarded.push(item.text); }, exposedId: exposed ? offered.id : null });
+    assert.deepEqual(forwarded, exposed ? ['B'] : ['A', 'B']);
+  }
 });
 
 test('a legacy sender disconnecting after take preserves the claim and queued followers', async t => {
@@ -277,8 +290,9 @@ test('a lost queue acknowledgement is uncertain and leaves the accepted body onl
   assert.ok(claimed);
   assert.equal(first.hasPending(), true);
   const replacement = f.open();
-  await replacement.ready();
+  await assert.rejects(replacement.ready(), { reason: 'target_busy' });
   await first.close();
+  await replacement.ready();
   assert.equal(first.hasPending(), false);
   assert.equal(replacement.settle(claimed.id, true), false);
   const next = f.send({ message: 'After reload.' });
@@ -288,11 +302,52 @@ test('a lost queue acknowledgement is uncertain and leaves the accepted body onl
   assert.equal((await next).acknowledged, true);
 });
 
-test('reloading after TLS authentication, during target verification, cuts off a stale sender', async t => {
+test('switching conversations after TLS authentication cuts off a stale sender during verification', async t => {
   const f = fixture(t), first = f.open();
   await first.ready();
-  const second = f.open();
+  const second = f.open({ ...f.endpoint, sessionId: randomUUID() });
   await assert.rejects(f.send({ verify: () => second.ready() }), { reason: 'target_changed' });
   await first.close();
   assert.ok(fs.existsSync(f.registration));
+});
+
+test('independent listeners preserve the old generation until its native hand-off completes', async t => {
+  const f = fixture(t), first = f.open(), replacement = f.open();
+  await first.ready();
+  for (const message of ['A', 'B']) await f.send({ message });
+  let release, entered;
+  const hold = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  const forwarded = [];
+  const closing = first.close({ forward: async ({ text }) => {
+    if (text === 'A') { entered(); await hold; }
+    forwarded.push(text);
+  } });
+  try {
+    await started;
+    await assert.rejects(replacement.ready(), { reason: 'target_busy' });
+    assert.equal((await f.send({ message: 'C' })).status, 'queued');
+    const request = https.request;
+    t.mock.method(https, 'request', (options, ...args) => {
+      const headers = { ...options.headers };
+      delete headers['X-Bridge-Receipt'];
+      return request({ ...options, headers }, ...args);
+    });
+    await assert.rejects(f.send({ message: 'legacy', verify: () => assert.fail('Unexpected legacy admission') }), { reason: 'target_busy' });
+  } finally { release(); await closing; }
+  await replacement.ready();
+  assert.deepEqual(forwarded, ['A', 'B', 'C']);
+});
+
+test('an idle listener yields and a stale registration with a live owner PID can be replaced', async t => {
+  const f = fixture(t), first = f.open(), second = f.open(), third = f.open();
+  await first.ready();
+  await second.ready();
+  await assert.rejects(first.take(), { reason: 'caller_changed' });
+  const record = fs.readFileSync(f.registration);
+  await second.close();
+  fs.writeFileSync(f.registration, record); // A stopped listener can leave its address behind.
+  await third.ready();
+  assert.equal((await f.send({ message: 'after reload' })).status, 'queued');
+  assert.equal((await third.take()).text, 'after reload');
 });
