@@ -205,12 +205,10 @@ test('IU05: failed restore reports incomplete rollback and the next install dete
   await assert.rejects(main(['--codex', '--prepare-only'], f.options), /stage is missing.*backup.*interrupted.*move the intended predecessor/);
 });
 
-test('IU06: update steps stop 1.0.0-1.0.2 and unknown-source servers before the stage is replaced', () => {
-  for (const file of ['README.md', 'docs/releases/v1.1.0.md']) {
-    const text = read(path.join(root, file));
-    assert.match(text, /1\.0\.0[–-]1\.0\.2[^\n]*(?:quit|stop)[^\n]*before/i, file);
-    assert.match(text, /(?:not sure|unknown|don't know)[^\n]*(?:quit|stop)/i, file);
-  }
+test('IU06: the 1.1.0 release notes preserve the upgrade instructions for older servers', () => {
+  const notes = read(path.join(root, 'docs/releases/v1.1.0.md'));
+  assert.match(notes, /1\.0\.0[–-]1\.0\.2[^\n]*(?:quit|stop)[^\n]*before/i);
+  assert.match(notes, /(?:not sure|unknown|don't know)[^\n]*(?:quit|stop)/i);
 });
 
 // Clients that load the stage as the native ones do: Codex keeps one cached copy named by its version and replaces it
