@@ -231,7 +231,7 @@ test('MCP structured results match advertised schemas and expose identical text 
       title: 'Claude', cwd: 'C:/project', status: 'idle', entrypoint })) },
     list_codex_threads: { threads: ['desktop', 'terminal'].map((source, index) => ({ thread_id: `source-${index}`,
       title: 'Codex', status: 'idle', cwd: 'C:/project', host_id: 'local', source })), warnings: [] },
-    send_to_claude: { delivery: publicDelivery(record) },
+    send_to_claude: { delivery: publicDelivery({ ...record, receipt: { status: 'queued', method: 'claude_mod', acknowledged: true } }) },
     send_to_codex: { delivery: publicDelivery({ ...record, route: { from: route.to, to: route.from }, direction: 'to_codex' }) },
     list_deliveries: { application: 'codex', sender_id: 'source', deliveries: [publicDelivery(record)] },
     bridge_doctor: { application: 'unknown', ready: false, checks: [{ name: 'caller', status: 'fail', detail: 'No verified sender.' }], plugin_version: 'test' },

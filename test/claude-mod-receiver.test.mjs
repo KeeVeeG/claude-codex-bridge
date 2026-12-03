@@ -30,19 +30,51 @@ test('one mod owns the pending claim and settles it only after another caller pr
   let proofs = 0, closed = 0;
   const inbox = { take: async () => ({ id: '1', text: 'peer text' }), settle(id, accepted) { settled.push([id, accepted]); return true; }, close() { closed++; } };
   const receiver = claudeModReceiver({ resolve: async () => { proofs++; return endpoint; }, open: () => inbox });
-  assert.deepEqual(await receiver.call(args, context), { id: '1', text: 'peer text' });
+  const offered = { id: '1', text: 'peer text', recoverable: true };
+  assert.deepEqual(await receiver.call(args, context), offered);
   assert.equal(proofs, 2);
   const ack = { ...args, action: 'settle', id: '1', accepted: true };
-  await assert.rejects(receiver.call(args, context), reason('target_busy'));
+  assert.deepEqual(await receiver.call(args, context), offered);
   await assert.rejects(receiver.call({ ...ack, instance: randomUUID() }, context), reason('access_denied'));
   await assert.rejects(receiver.call({ ...ack, id: 'other' }, context), reason('invalid_argument'));
   assert.deepEqual(await receiver.call(ack, context), {});
-  await assert.rejects(receiver.call(ack, context), reason('invalid_argument'));
+  assert.deepEqual(await receiver.call(ack, context), {});
+  await assert.rejects(receiver.call({ ...ack, accepted: false }, context), reason('invalid_argument'));
   assert.deepEqual(settled, [['1', true]]);
   assert.deepEqual(await receiver.call({ ...args, action: 'close' }, context), {});
   await receiver.close();
   assert.equal(closed, 1);
   await assert.rejects(receiver.call(args, context), reason('caller_changed'));
+});
+
+test('accepted work survives long gaps between polls and during submission on the same window', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const queue = [], abandoned = [], accepted = [];
+  let closed = 0;
+  const receiver = claudeModReceiver({ resolve: async () => endpoint, open: () => ({
+    take: () => queue.shift(), hasPending: () => queue.length > 0,
+    abandon(id) { abandoned.push(id); return true; },
+    settle(id, ok) { assert.equal(ok, true); accepted.push(id); return true; },
+    close() { closed++; },
+  }) });
+  assert.deepEqual(await receiver.call(args, context), {});
+  queue.push({ id: 'first', text: 'in progress' }, { id: 'second', text: 'waiting' });
+  t.mock.timers.tick(180_000);
+  assert.equal(closed, 0, 'work arrived after the empty poll');
+  assert.equal((await receiver.call(args, context)).id, 'first');
+  t.mock.timers.tick(180_000);
+  assert.equal(closed, 0, 'a working client still owns the claim');
+  await assert.rejects(receiver.call({ ...args, action: 'abandon', id: 'second' }, context), reason('invalid_argument'));
+  await assert.rejects(receiver.call({ ...args, instance: randomUUID() }, context), reason('access_denied'));
+  await receiver.call({ ...args, action: 'abandon', id: 'first' }, context);
+  assert.equal((await receiver.call(args, context)).id, 'second');
+  t.mock.timers.tick(180_000);
+  await receiver.call({ ...args, action: 'settle', id: 'second', accepted: true }, context);
+  assert.deepEqual(abandoned, ['first']);
+  assert.deepEqual(accepted, ['second']);
+  t.mock.timers.tick(30_000);
+  assert.equal(closed, 1, 'an empty inactive receiver still expires');
+  await receiver.close();
 });
 
 test('a session or credential switch during the long poll discards the old generation', async () => {
@@ -56,10 +88,11 @@ test('a session or credential switch during the long poll discards the old gener
   await receiver.close();
 });
 
-test('a thrown or cancelled final proof retires the claim without any receipt and frees the next poll', async () => {
+test('a transient or cancelled final proof retains both the unexposed claim and its followers', async () => {
   for (const cancel of [false, true]) {
     const controller = new AbortController();
     let proofs = 0, closed = 0, opened = 0;
+    const queue = [{ id: 'one', text: 'only once' }, { id: 'two', text: 'next accepted' }];
     const receiver = claudeModReceiver({ resolve() {
       if (++proofs === 2) {
         if (cancel) controller.abort();
@@ -67,16 +100,28 @@ test('a thrown or cancelled final proof retires the claim without any receipt an
       }
       return endpoint;
     }, open() {
-      const item = opened++ ? null : { id: 'old', text: 'only once' };
-      return { take: () => item, close: () => { closed++; }, settle: () => assert.fail('unconfirmed') };
+      opened++;
+      return { take: () => queue.shift(), close: () => { closed++; }, settle: () => true };
     } });
     await assert.rejects(receiver.call(args, { ...context, signal: controller.signal }),
       cancel ? { code: 'ABORT_ERR' } : /proof unavailable/);
-    assert.equal(closed, 1);
-    assert.deepEqual(await receiver.call(args, context), {});
-    assert.equal(opened, 2);
+    assert.equal(closed, 0);
+    for (const id of ['one', 'two']) {
+      assert.equal((await receiver.call(args, context)).id, id);
+      await receiver.call({ ...args, action: 'settle', id, accepted: true }, context);
+    }
+    assert.equal(opened, 1);
     await receiver.close();
   }
+});
+
+test('a disposition surviving an MCP server restart cannot hold up the next poll', async () => {
+  const receiver = claudeModReceiver({ resolve: async () => endpoint, open: () => ({
+    take: () => ({ id: 'fresh', text: 'from this generation' }), close() {},
+  }) });
+  assert.deepEqual(await receiver.call({ ...args, action: 'settle', id: 'prior', accepted: true }, context), {});
+  assert.equal((await receiver.call(args, context)).id, 'fresh');
+  await receiver.close();
 });
 
 test('a stale identity read cannot retire a replacement that bound while it was waiting', async () => {

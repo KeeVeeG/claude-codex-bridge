@@ -343,8 +343,9 @@ claudeTest('a terminal Codex send reaches the verified Claude mod inbox without 
     }, context).then(({ delivery }) => {
       assert.equal(delivery.status, 'submitted');
       assert.equal(delivery.message_id, messageId);
+      assert.equal(delivery.accepted_into_queue, true);
       assert.deepEqual(storedDelivery(claude.stateDir, delivery).receipt,
-        { status: 'written', method: 'claude_mod', acknowledged: true });
+        { status: 'queued', method: 'claude_mod', acknowledged: true });
     });
     const [text] = await Promise.all([received, submitted]);
     const bodyStart = text.indexOf('\n\n');

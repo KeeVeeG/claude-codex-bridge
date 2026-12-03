@@ -82,11 +82,15 @@ Install or update the bridge in both clients. The Claude receiver is enabled by 
 
 Leaving the receiver on trusts the plugin to submit Codex messages automatically. This is separate from Claude's native inbox: when `crossSessionInbound` is unset, the native inbox can hold a message for approval if the sender and recipient have different permission-mode classes. Choose the native inbox if you want Claude to make that decision for each peer message.
 
-The receiver submits with the bridge plugin named as the source; it does not change the chat's tool permissions. It works in Manual, Auto, Accept edits, Plan and Bypass permissions, and in `dontAsk` in the interactive CLI. An idle chat starts a turn for the message. A chat that is working takes it into the running turn at the next step, as with a message typed during the turn; Claude Code before 2.1.333 waits for the turn to end, and a reply that takes longer than the sender's time limit is reported as unconfirmed. The receiver checks for an explicit inbound `hold` or `refuse` immediately before submission. Once Claude accepts the prompt, the receiver cannot recall it if policy changes. [Claude inbound policy](https://code.claude.com/docs/en/settings-reference#crosssessioninbound)
+With both clients updated, the receiver confirms as soon as the complete message is in the selected window’s queue. The sender can finish its call or close its own chat. While that receiver stays open, queued messages keep their place even if Claude works on something else for several minutes. Closing or reloading the receiver clears its in-memory queue. A full queue can refuse a new message before accepting its text.
+
+The receiver submits with the bridge plugin named as the source and keeps the chat’s tool permissions. It works in Manual, Auto, Accept edits, Plan and Bypass permissions, and in `dontAsk` in the interactive CLI. An idle chat starts a turn. A working chat can take input at its next step. Claude Code before 2.1.333 waits for the turn to end. The receiver checks the conversation and inbound policy again before submitting each queued message. An explicit `hold` or `refuse` blocks submission. [Claude inbound policy](https://code.claude.com/docs/en/settings-reference#crosssessioninbound)
 
 When the selected window has no active bridge receiver, the bridge uses Claude's native inbox. This includes older installations and `claude -p` sessions. The native inbox can hold a message after a successful write. If the bridge reports an uncertain delivery, inspect the recipient and `list_deliveries` before sending again.
 
 ## Usage
+
+When a send returns `delivery.accepted_into_queue: true`, the complete message is with the receiver. The sender can continue immediately. Looking up the same ID later shows the original receipt.
 
 Send once to the intended chat, even while it is working. The receiving client can incorporate accepted input into ongoing work or process it later. Codex’s app-server accepts ordinary follow-ups during a turn. When review or compaction explicitly refuses input, the bridge uses the same server’s native queue if available. Messages sent through a tool follow the client API’s scheduling rules. The Desktop composer’s Enter/Tab preference applies to typed messages.
 

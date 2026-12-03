@@ -15,11 +15,13 @@ const transport = { minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', ciphers: 'PSK-
 const HOST = '127.0.0.1';
 const MAX_BYTES = 1_048_576;
 const MAX_CONNECTIONS = 16;
+const MAX_QUEUE_ITEMS = 64;
+const MAX_QUEUE_BYTES = 4 * MAX_BYTES;
 const POLL_MS = 8_000;
 const LEASE_MS = 24_000;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const badState = () => failure('The Claude mod inbox registration could not be verified.', 'state_unavailable');
-const uncertain = () => failure('The Claude mod did not confirm whether a turn took the message. Inspect the receiving chat before sending again.',
+const uncertain = () => failure('The Claude receiver did not confirm the handoff. Inspect the receiving chat before sending again.',
   'delivery_unconfirmed', { deliveryUnknown: true });
 
 function directory(stateDir, create) {
@@ -92,24 +94,42 @@ export function createClaudeModInbox(stateDir, endpoint) {
   const key = secret(endpoint);
   const generation = randomUUID();
   const sockets = new Set();
-  const pending = new Set();
-  let dir, startup, server, active, waiter, lease = 0, closed = false;
-
-  // Wait with headers only. Each sender rechecks the exact window after its 100 Continue
-  // and may cancel before its turn without transmitting or leaving a message behind.
-  function admit() {
-    if (closed || active || !pending.size || performance.now() > lease) return;
-    active = pending.values().next().value;
-    pending.delete(active);
-    active.res.writeContinue();
-  }
+  // Reserve in arrival order, including incomplete uploads in both capacity limits.
+  const queue = new Set();
+  let dir, startup, server, waiter, queueBytes = 0, lease = 0, closed = false;
+  const hasPending = () => Array.from(queue).some(slot => slot.taken || slot.text !== undefined);
 
   function offer() {
-    if (!waiter || !active || active.text === undefined || active.taken) return;
-    active.taken = true;
-    const item = { id: active.id, text: active.text };
-    delete active.text;
+    if (closed) return;
+    const first = queue.values().next().value;
+    if (!first) return;
+    if (first.waitingForContinue) {
+      first.waitingForContinue = false;
+      first.legacyResponse.writeContinue();
+    }
+    if (!waiter || first.text === undefined || first.taken) return;
+    first.taken = true;
+    const item = { id: first.id, text: first.text };
+    delete first.text;
     waiter(item);
+  }
+
+  function remove(slot) {
+    if (queue.delete(slot)) {
+      queueBytes -= slot.length;
+      offer();
+    }
+  }
+
+  function finishClaim(id, accepted) {
+    const slot = queue.values().next().value;
+    if (!slot?.taken || slot.id !== id) return false;
+    if (slot.legacyResponse && !slot.legacyResponse.destroyed) {
+      if (accepted === undefined) slot.legacyResponse.destroy();
+      else reply(slot.legacyResponse, accepted ? 200 : 403);
+    }
+    remove(slot);
+    return true;
   }
 
   async function start() {
@@ -125,32 +145,39 @@ export function createClaudeModInbox(stateDir, endpoint) {
     server.on('request', (_req, res) => reply(res, 400));
     server.on('checkContinue', (req, res) => {
       if (closed || req.method !== 'POST' || req.url !== '/' || req.headers['x-bridge-window'] !== window) return reply(res, 409);
-      if (!active && !pending.size && performance.now() > lease) return reply(res, 404);
-      if (pending.size >= MAX_CONNECTIONS - 1) return reply(res, 429);
+      if (performance.now() > lease && !hasPending()) return reply(res, 404);
       const length = Number(req.headers['content-length']);
       if (!Number.isSafeInteger(length) || length < 1 || length > MAX_BYTES || req.headers['transfer-encoding']) return reply(res, 400);
-      const slot = { id: randomUUID(), res, taken: false };
-      pending.add(slot);
+      if (queue.size >= MAX_QUEUE_ITEMS || queueBytes + length > MAX_QUEUE_BYTES) return reply(res, 429);
+      const queuedReceipt = req.headers['x-bridge-receipt'] === 'queued';
+      const slot = { id: randomUUID(), length, taken: false, waitingForContinue: !queuedReceipt,
+        legacyResponse: queuedReceipt ? undefined : res };
+      queue.add(slot);
+      queueBytes += length;
       res.once('close', () => {
-        pending.delete(slot);
-        if (active === slot) { active = undefined; admit(); }
+        // A complete, queue-acknowledged body belongs to this receiver even if its reply was lost.
+        // A taken legacy claim is also still owned by the mod until its settle or abandon.
+        if (slot.taken) slot.legacyResponse = undefined;
+        else if (!queuedReceipt || slot.text === undefined) remove(slot);
       });
       req.on('error', () => res.destroy());
       const chunks = [];
       let size = 0;
       req.on('data', chunk => {
         size += chunk.length;
-        if (active !== slot || size > length) { res.destroy(); return; }
+        if (size > length) { res.destroy(); return; }
         chunks.push(chunk);
       });
       req.on('end', () => {
-        if (active !== slot || res.destroyed) return;
+        if (closed || res.destroyed || !queue.has(slot)) return;
         if (size !== length) return reply(res, 400);
         try { slot.text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size)); }
         catch { return reply(res, 400); }
+        if (queuedReceipt) reply(res, 202);
         offer();
       });
-      admit();
+      // Older senders expect to retain the body until their request is at the head of the queue.
+      if (queuedReceipt) res.writeContinue(); else offer();
     });
     try {
       await new Promise((resolve, reject) => {
@@ -177,6 +204,7 @@ export function createClaudeModInbox(stateDir, endpoint) {
   }
   return {
     ready,
+    hasPending,
     async take({ signal } = {}) {
       throwIfStopped(signal);
       if (closed) return null;
@@ -185,7 +213,6 @@ export function createClaudeModInbox(stateDir, endpoint) {
       if (closed) return null;
       if (waiter) throw failure('The Claude mod already has an outstanding receive.', 'target_busy');
       lease = performance.now() + LEASE_MS;
-      admit();
       return new Promise((resolve, reject) => {
         const done = (item, error) => {
           clearTimeout(timer);
@@ -201,16 +228,14 @@ export function createClaudeModInbox(stateDir, endpoint) {
       });
     },
     settle(id, accepted) {
-      if (!active?.taken || active.id !== id || typeof accepted !== 'boolean') return false;
-      const slot = active;
-      active = undefined;
-      reply(slot.res, accepted ? 200 : 403);
-      admit();
-      return true;
+      return typeof accepted === 'boolean' && finishClaim(id, accepted);
     },
+    abandon(id) { return finishClaim(id); },
     async close() {
       closed = true;
       waiter?.(null);
+      queue.clear();
+      queueBytes = 0;
       if (!startup) return;
       try { await startup; } catch { return; }
       server.close();
@@ -239,7 +264,7 @@ export async function sendToClaudeMod({ stateDir, endpoint, message, signal, ver
       pskCallback: () => ({ identity: record.generation, psk: key }),
       // PSK authentication proves the peer. There is intentionally no X.509 hostname/certificate.
       checkServerIdentity: () => undefined,
-      headers: { Expect: '100-continue', 'Content-Length': length, 'X-Bridge-Window': record.window } });
+      headers: { Expect: '100-continue', 'Content-Length': length, 'X-Bridge-Window': record.window, 'X-Bridge-Receipt': 'queued' } });
     const failConnection = () => failure('Could not authenticate the selected Claude mod inbox.', 'target_unverified');
     const abort = () => finish(writing ? uncertain() : stopError(signal));
     // An authenticated sender still without its 100 Continue is waiting behind earlier deliveries.
@@ -261,6 +286,7 @@ export async function sendToClaudeMod({ stateDir, endpoint, message, signal, ver
     });
     req.on('response', res => {
       res.resume();
+      if (writing && res.statusCode === 202) return finish(null, { status: 'queued', method: 'claude_mod', acknowledged: true });
       if (writing && res.statusCode === 200) return finish(null, { status: 'written', method: 'claude_mod', acknowledged: true });
       if (res.statusCode === 403) return finish(failure('The Claude mod declined the message; no turn took it.', 'request_rejected'));
       if (writing) return finish(uncertain());

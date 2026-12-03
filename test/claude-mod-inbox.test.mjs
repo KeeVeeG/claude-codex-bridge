@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { ServerResponse } from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { channel } from 'node:diagnostics_channel';
 import { createClaudeModInbox, sendToClaudeMod } from '../lib/claude-mod-inbox.mjs';
 
 function fixture(t) {
@@ -22,87 +23,97 @@ function fixture(t) {
     return inbox;
   };
   const registration = path.join(stateDir, 'claude-mod-inbox', `${endpoint.pid}.json`);
-  function nextRequest() {
-    const { port } = JSON.parse(fs.readFileSync(registration, 'utf8'));
-    const requests = channel('http.server.request.start');
-    return new Promise(resolve => {
-      const arrived = ({ socket }) => {
-        if (socket.localPort !== port) return;
-        requests.unsubscribe(arrived);
-        resolve();
-      };
-      requests.subscribe(arrived);
-    });
-  }
-  return { stateDir, endpoint, open, registration, nextRequest,
+  return { stateDir, endpoint, open, registration,
     send: (options = {}) => sendToClaudeMod({ stateDir, endpoint, message: 'A new message\nwith Unicode Ж', verify: async () => {}, ...options }) };
 }
 
-test('authenticated mod handoff admits overlapping senders in order and settles each claim separately', async t => {
+test('authenticated queue receipts precede polling and busy work can outlast the sender deadline', async t => {
   const f = fixture(t), inbox = f.open();
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now);
   await inbox.ready();
   let verified = 0;
-  const sent = f.send({ verify: async () => { verified++; } });
+  const first = await f.send({ verify: async () => { verified++; } });
+  assert.deepEqual(first, { status: 'queued', method: 'claude_mod', acknowledged: true });
+  assert.equal(inbox.hasPending(), true);
   const item = await inbox.take();
   assert.equal(verified, 1);
   assert.equal(item.text, 'A new message\nwith Unicode Ж');
-  const waiting = f.nextRequest();
-  const second = f.send({ message: 'A second sender', verify: async () => { verified++; } });
-  await waiting;
-  assert.equal(verified, 1, 'waiting sender retains the text until it can hand it off');
+  now += 90_000;
+  assert.deepEqual(await f.send({ message: 'A second sender', verify: async () => { verified++; } }), first);
+  assert.deepEqual(await f.send({ message: 'Third' }), first);
+  now += 90_000;
+  assert.equal(verified, 2);
   assert.equal(inbox.settle(randomUUID(), true), false);
   assert.equal(inbox.settle(item.id, true), true);
   assert.equal(inbox.settle(item.id, true), false);
-  assert.deepEqual(await sent, { status: 'written', method: 'claude_mod', acknowledged: true });
   const next = await inbox.take();
   assert.equal(next.text, 'A second sender');
   assert.notEqual(next.id, item.id);
-  assert.equal(verified, 2);
   inbox.settle(next.id, true);
-  assert.equal((await second).acknowledged, true);
+  const third = await inbox.take();
+  assert.equal(third.text, 'Third');
+  inbox.settle(third.id, true);
+  assert.equal(inbox.hasPending(), false);
   const record = fs.readFileSync(f.registration, 'utf8');
   assert.ok(!record.includes(f.endpoint.token) && !record.includes('A new message'));
 });
 
-test('a sender cancelled before admission leaves no message for the next poll', async t => {
+test('a later sender can finish uploading first while consumption stays in admission order', async t => {
   const f = fixture(t), inbox = f.open();
   await inbox.ready();
-  const first = f.send();
-  const claimed = await inbox.take();
-  const controller = new AbortController();
-  const waiting = f.nextRequest();
-  let verified = false;
-  const stopped = assert.rejects(f.send({ signal: controller.signal, verify: async () => { verified = true; } }),
-    error => error.code === 'ABORT_ERR' && !error.deliveryUnknown);
-  await waiting;
-  controller.abort();
-  await stopped;
-  inbox.settle(claimed.id, true);
+  let release, admitted;
+  const held = new Promise(resolve => { release = resolve; });
+  const checking = new Promise(resolve => { admitted = resolve; });
+  const first = f.send({ message: 'first', verify: () => { admitted(); return held; } });
+  try {
+    await checking;
+    assert.equal(inbox.hasPending(), false);
+    assert.equal((await f.send({ message: 'second' })).status, 'queued');
+  } finally { release(); }
   await first;
-  const third = f.send({ message: 'Still wanted' });
-  const next = await inbox.take();
-  assert.equal(next.text, 'Still wanted');
-  assert.equal(verified, false);
-  inbox.settle(next.id, true);
-  await third;
+  for (const expected of ['first', 'second']) {
+    const item = await inbox.take();
+    assert.equal(item.text, expected);
+    inbox.settle(item.id, true);
+  }
 });
 
-test('a sender still waiting behind another delivery reports a busy mod and leaves nothing behind', async t => {
+test('a sender cancelled during verification leaves no message for the next poll', async t => {
   const f = fixture(t), inbox = f.open();
   await inbox.ready();
-  const first = f.send();
+  const controller = new AbortController();
+  const stopped = assert.rejects(f.send({ signal: controller.signal, verify: async () => { controller.abort(); } }),
+    error => error.code === 'ABORT_ERR' && !error.deliveryUnknown);
+  await stopped;
+  assert.equal(inbox.hasPending(), false);
+  await f.send({ message: 'Still wanted' });
+  const next = await inbox.take();
+  assert.equal(next.text, 'Still wanted');
+  inbox.settle(next.id, true);
+});
+
+test('queue capacity counts full bodies and a claimed item, and frees space at settlement', async t => {
+  const f = fixture(t), inbox = f.open();
+  await inbox.ready();
+  const message = 'x'.repeat(1_048_576);
+  await f.send({ message });
   const claimed = await inbox.take();
+  for (let i = 0; i < 3; i++) await f.send({ message });
   let verified = false;
-  await assert.rejects(f.send({ timeoutMs: 300, verify: async () => { verified = true; } }),
+  await assert.rejects(f.send({ verify: async () => { verified = true; } }),
     error => error.reason === 'target_busy' && !error.deliveryUnknown);
   assert.equal(verified, false);
   inbox.settle(claimed.id, true);
-  await first;
-  const third = f.send({ message: 'Still wanted' });
+  await f.send({ message: 'Still wanted' });
+  for (let i = 0; i < 3; i++) {
+    const item = await inbox.take();
+    assert.equal(item.text, message);
+    inbox.settle(item.id, true);
+  }
   const next = await inbox.take();
   assert.equal(next.text, 'Still wanted');
   inbox.settle(next.id, true);
-  await third;
 });
 
 test('only an absent/inactive exact window can select native transport', async t => {
@@ -147,27 +158,72 @@ test('check the live target again before sending any text', async t => {
   await assert.rejects(waiting, { code: 'ABORT_ERR' });
 });
 
-test('the mod can positively decline a taken message before submission', async t => {
+test('a later policy refusal or an abandoned claim consumes only that exact queued message', async t => {
   const f = fixture(t), inbox = f.open();
   await inbox.ready();
-  const rejected = assert.rejects(f.send(), error => error.reason === 'request_rejected' && !error.deliveryUnknown);
-  const item = await inbox.take();
-  assert.equal(inbox.settle(item.id, false), true);
-  await rejected;
+  for (const message of ['refused', 'uncertain', 'next']) assert.equal((await f.send({ message })).status, 'queued');
+  const first = await inbox.take();
+  assert.equal(first.text, 'refused');
+  assert.equal(inbox.settle(first.id, false), true);
+  const second = await inbox.take();
+  assert.equal(second.text, 'uncertain');
+  assert.equal(inbox.abandon(first.id), false);
+  assert.equal(inbox.abandon(second.id), true);
+  const third = await inbox.take();
+  assert.equal(third.text, 'next');
+  assert.equal(inbox.settle(third.id, true), true);
+  assert.equal(inbox.hasPending(), false);
 });
 
-test('a disconnect after publication is uncertain and cannot fall back or transfer an outstanding claim', async t => {
+test('a legacy sender disconnecting after take preserves the claim and queued followers', async t => {
+  const f = fixture(t), inbox = f.open();
+  await inbox.ready();
+  // A 1.2.1 sender omits queue negotiation and keeps waiting for prompt submission.
+  const request = https.request;
+  const legacy = t.mock.method(https, 'request', (options, ...args) => {
+    const headers = { ...options.headers };
+    delete headers['X-Bridge-Receipt'];
+    return request({ ...options, headers }, ...args);
+  });
+  let closed;
+  const disconnected = new Promise(resolve => { closed = resolve; });
+  const writeContinue = ServerResponse.prototype.writeContinue;
+  const observe = t.mock.method(ServerResponse.prototype, 'writeContinue', function (...args) {
+    this.once('close', closed);
+    return writeContinue.apply(this, args);
+  });
+  const controller = new AbortController();
+  const oldSend = assert.rejects(f.send({ signal: controller.signal }), { reason: 'delivery_unconfirmed' });
+  const first = await inbox.take();
+  legacy.mock.restore();
+  observe.mock.restore();
+  assert.equal((await f.send({ message: 'queued follower' })).status, 'queued');
+  controller.abort();
+  await Promise.all([oldSend, disconnected]);
+  assert.equal(inbox.settle(first.id, true), true);
+  const follower = await inbox.take();
+  assert.equal(follower.text, 'queued follower');
+  assert.equal(inbox.settle(follower.id, true), true);
+  assert.equal(inbox.hasPending(), false);
+});
+
+test('a lost queue acknowledgement is uncertain and leaves the accepted body only in its original window', async t => {
   const f = fixture(t), first = f.open();
   await first.ready();
-  const controller = new AbortController();
-  const sent = assert.rejects(f.send({ signal: controller.signal }), { reason: 'delivery_unconfirmed', deliveryUnknown: true });
+  const writeHead = ServerResponse.prototype.writeHead;
+  const drop = t.mock.method(ServerResponse.prototype, 'writeHead', function (status, ...args) {
+    if (status === 202) this.socket.destroy();
+    return writeHead.call(this, status, ...args);
+  });
+  await assert.rejects(f.send(), { reason: 'delivery_unconfirmed', deliveryUnknown: true });
+  drop.mock.restore();
   const claimed = await first.take();
   assert.ok(claimed);
-  controller.abort();
-  await sent;
+  assert.equal(first.hasPending(), true);
   const replacement = f.open();
   await replacement.ready();
   await first.close();
+  assert.equal(first.hasPending(), false);
   assert.equal(replacement.settle(claimed.id, true), false);
   const next = f.send({ message: 'After reload.' });
   const item = await replacement.take();

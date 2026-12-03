@@ -111,7 +111,7 @@ test('CLI clear and resume follow the current exact session ID without retaining
   assert.equal((await setup.caller()).sessionId, originalId);
 });
 
-test('a verified mod starts the turn once and the native inbox resumes after the mod closes', nativeIdentityOnly, async t => {
+test('a verified mod accepts delivery before the chat takes it and native delivery resumes after close', nativeIdentityOnly, async t => {
   const pipe = await mockPipe(t);
   const setup = await fixture(t, { socketPath: pipe.pipePath });
   const endpoint = await setup.resolve();
@@ -120,18 +120,12 @@ test('a verified mod starts the turn once and the native inbox resumes after the
   const send = (body = message) => sendToClaude({ ...endpoint, stateDir: setup.stateDir, probe: setup.probe, message: body });
   try {
     await inbox.ready();
-    const received = inbox.take().then(item => {
-      assert.equal(item?.text, message);
-      assert.ok(inbox.settle(item.id, true));
-    });
-    const [receipt] = await Promise.all([send(), received]);
-    assert.equal(receipt.acknowledged, true);
-    assert.equal(receipt.method, 'claude_mod');
-    const uncertain = assert.rejects(send('Indeterminate submission'), { reason: 'delivery_unconfirmed', deliveryUnknown: true });
-    assert.equal((await inbox.take()).text, 'Indeterminate submission');
-    await inbox.close();
-    await uncertain;
-    assert.equal(pipe.connections.length, 0, 'retiring a claim never retries it through the native inbox');
+    const receipt = await send();
+    assert.deepEqual(receipt, { status: 'queued', method: 'claude_mod', acknowledged: true });
+    const item = await inbox.take();
+    assert.equal(item?.text, message);
+    assert.ok(inbox.settle(item.id, true));
+    assert.equal(pipe.connections.length, 0);
   } finally { await inbox.close(); }
   assert.equal((await send('Separate native message')).acknowledged, false);
   assert.deepEqual(pipe.messages.map(row => row.message.type), ['auth', 'user']);

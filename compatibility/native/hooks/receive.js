@@ -26,7 +26,15 @@ async function closeInbox($, run) {
   if (!run?.server) return;
   const closing = callInbox($, run, { action: "close" });
   run.server = null;
-  try { await closing; } catch { /* The owning MCP server also expires inactive receivers. */ }
+  run.disposition = null;
+  run.legacyClaim = false;
+  try { await closing; } catch { /* Best effort; the MCP server also closes on host disconnect. */ }
+}
+
+async function finishClaim($, run) {
+  await callInbox($, run, run.disposition);
+  run.disposition = null;
+  run.legacyClaim = false;
 }
 
 async function receive($, run, state) {
@@ -35,33 +43,46 @@ async function receive($, run, state) {
     await closeInbox($, run);
     return RETRY_MS;
   }
-  if (!run.server) {
+  if (!run.server || run.reconnect) {
     const connection = await $.mcp.connect("bridge-claude-codex");
     if (!connection.isConnected || run.stopped) return RETRY_MS;
     run.server = connection.server;
+    run.reconnect = false;
   }
-  if (await $.session.id() !== run.sessionId || run.stopped) return RETRY_MS;
-  const item = await callInbox($, run, { action: "take" });
-  if (!item.id) return 500;
-  if (typeof item.text !== "string" || !item.text) throw new Error("Invalid bridge inbox item");
-  if (!await permitsInbox($) || await $.session.id() !== run.sessionId || run.stopped) {
-    if (run.server) await callInbox($, run, { action: "settle", id: item.id, accepted: false });
+  if (await $.session.id() !== run.sessionId || run.stopped) {
     await closeInbox($, run);
     return RETRY_MS;
   }
+  // After Claude has seen a prompt, retry only its exact disposition, even if the
+  // MCP reply was lost. The receiver can answer a repeated settlement harmlessly.
+  if (run.disposition) {
+    await finishClaim($, run);
+    return 100;
+  }
+  const item = await callInbox($, run, { action: "take" });
+  if (!item.id) return 500;
+  run.legacyClaim = item.recoverable !== true;
+  if (typeof item.text !== "string" || !item.text) throw new Error("Invalid bridge inbox item");
+  if (!await permitsInbox($) || await $.session.id() !== run.sessionId || run.stopped) {
+    try { if (run.server) await callInbox($, run, { action: "settle", id: item.id, accepted: false }); }
+    finally { await closeInbox($, run); }
+    return RETRY_MS;
+  }
   // Omitting asUser preserves plugin attribution. With wait: false (Claude Code 2.1.333+)
-  // a working chat takes the message at its next step, within the sender's deadline,
-  // instead of after the whole turn. Claude skips this mod's own hooks for its prompt, so
-  // the check above is the last one. Only the engine's explicit drop proves non-delivery.
-  // A rejected promise leaves the claim uncertain.
+  // a working chat can take the message at its next step. Claude skips this mod's own
+  // hooks for its prompt, so the check above is the last one.
   state.submitting = run;
   let result;
   try { result = await $.prompt.submit({ text: item.text, wait: false }); }
+  catch { /* A rejected promise can mean the prompt already entered the chat. */ }
   finally { state.submitting = null; }
   const entered = typeof result?.text === "string" && result.drop === undefined;
   const dropped = typeof result?.drop === "string" && result.text === undefined;
-  if (!entered && !dropped) throw new Error("Unconfirmed bridge submission");
-  if (run.server) await callInbox($, run, { action: "settle", id: item.id, accepted: entered });
+  if (run.stopped || !run.server) return RETRY_MS;
+  run.disposition = entered || dropped
+    ? { action: "settle", id: item.id, accepted: entered }
+    : { action: "abandon", id: item.id };
+  await finishClaim($, run);
   return 100;
 }
 
@@ -70,7 +91,10 @@ function schedule($, run, state, delay) {
   run.timer = $.clock.after(delay, async () => {
     let wait = RETRY_MS;
     try { wait = await receive($, run, state); }
-    catch { await closeInbox($, run); } // Disconnect unknown claims without a negative receipt or replay.
+    catch {
+      if (run.legacyClaim) await closeInbox($, run);
+      else run.reconnect = true;
+    }
     schedule($, run, state, wait);
   });
 }

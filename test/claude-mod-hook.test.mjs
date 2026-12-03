@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { register } from '../hooks/receive.js';
+import { claudeModReceiver } from '../lib/claude-mod-receiver.mjs';
 
 function runtime({ enabled, entrypoint = 'cli', settings = {} } = {}) {
   const hooks = new Map(), timers = [], calls = [], prompts = [];
@@ -27,7 +28,9 @@ function runtime({ enabled, entrypoint = 'cli', settings = {} } = {}) {
         assert.equal(tool, 'claude_mod_inbox');
         assert.equal(server, 'own-bridge');
         calls.push(args);
+        if (host.dispatch) return { structuredContent: await host.dispatch(args) };
         if (args.action === 'close') await host.close?.();
+        if (args.action === 'abandon') await host.abandon?.();
         const value = args.action === 'take' ? await (host.take?.() ?? host.item) : {};
         return { content: [{ type: 'text', text: JSON.stringify(value) }] };
       }
@@ -109,7 +112,7 @@ test('a policy tightened during the poll declines the claim and closes this rece
   assert.equal(h.calls[1].accepted, false);
 });
 
-test('a drop is a proven refusal; submission errors or a missing result remain uncertain', async () => {
+test('Claude drops settle as refused; uncertain prompts release only their own claim', async () => {
   for (const [submit, expected] of [
     [() => ({ drop: 'stopped' }), false],
     [() => { throw new Error('lost response'); }, undefined],
@@ -123,12 +126,63 @@ test('a drop is a proven refusal; submission errors or a missing result remain u
     assert.equal(h.prompts.length, 1);
     assert.equal(h.calls.find(c => c.action === 'settle')?.accepted, expected);
     if (expected === undefined) {
-      assert.deepEqual(h.calls.map(c => c.action), ['take', 'close']);
-      h.item = {};
+      assert.deepEqual(h.calls.map(c => c.action), ['take', 'abandon']);
+      assert.equal(h.calls[1].id, 'delivery');
+      h.item = { id: 'next', text: 'next queued message' };
+      h.submit = null;
       await h.tick();
-      assert.equal(h.calls.at(-1).action, 'take');
-      assert.equal(h.prompts.length, 1);
+      assert.equal(h.calls.at(-1).action, 'settle');
+      assert.equal(h.calls.at(-1).id, 'next');
+      assert.deepEqual(h.prompts.map(p => p.text), ['peer context', 'next queued message']);
     }
+  }
+});
+
+test('a legacy MCP server without abandon closes an unclear claim without resubmitting', async () => {
+  const h = runtime();
+  h.item = { id: 'legacy', text: 'once' };
+  h.submit = () => { throw new Error('lost submission result'); };
+  h.abandon = () => { throw new Error('unsupported action'); };
+  await h.start();
+  await h.tick();
+  assert.deepEqual(h.calls.map(c => c.action), ['take', 'abandon', 'close']);
+  assert.deepEqual(h.prompts.map(p => p.text), ['once']);
+});
+
+test('lost take and settlement replies recover the same claim without losing or repeating either queued prompt', async () => {
+  for (const ambiguousPrompt of [false, true]) {
+    const h = runtime();
+    const items = [{ id: 'one', text: 'first' }, { id: 'two', text: 'second' }];
+    const completed = [];
+    const receiver = claudeModReceiver({ resolve: async () => ({ sessionId: h.id, entrypoint: 'cli' }), open: () => ({
+      take: () => items.shift(), hasPending: () => items.length > 0, close() {},
+      settle(id, ok) { assert.equal(ok, true); completed.push(['settle', id]); return true; },
+      abandon(id) { completed.push(['abandon', id]); return true; },
+    }) });
+    const context = { callerSessionId: h.id, metadata: { 'claudecode/toolUseId': 'toolu_plugin_test' } };
+    const finish = ambiguousPrompt ? 'abandon' : 'settle';
+    const faults = ['before take', 'after take', 'before ' + finish, 'after ' + finish];
+    function interrupt(point) {
+      if (faults[0] === point) { faults.shift(); throw new Error('simulated MCP disconnect'); }
+    }
+    h.dispatch = async args => {
+      interrupt('before ' + args.action);
+      const result = await receiver.call(args, context);
+      interrupt('after ' + args.action);
+      return result;
+    };
+    h.submit = ({ text }) => {
+      if (ambiguousPrompt && text === 'first') throw new Error('Claude may have accepted the prompt');
+      return { text };
+    };
+    await h.start();
+    try {
+      for (let i = 0; i < 10 && completed.length < 2; i++) await h.tick();
+      assert.deepEqual(faults, []);
+      assert.deepEqual(h.prompts.map(p => p.text), ['first', 'second']);
+      assert.deepEqual(completed, [[finish, 'one'], ['settle', 'two']]);
+      assert.equal(h.calls.some(c => c.action === 'close'), false);
+    } finally { await receiver.close(); }
   }
 });
 
