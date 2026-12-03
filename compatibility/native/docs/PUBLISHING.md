@@ -80,15 +80,17 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not verify the published tag on origin' 
 if (($remoteTag -split "`t")[0] -ne $candidate) { throw 'The remote tag does not point to the candidate' }
 ```
 
-From the same verified checkout, upload the three ZIPs and checksum file from the build the gates checked. Use the reviewed release notes, not an automatically generated account of the commit history.
+From the same verified checkout, upload the three ZIPs and checksum file from the build the gates checked. Start the reviewed release notes with a heading in the form `# vX.Y.Z — User-visible change`. GitHub uses that heading as the release title.
 
 ```powershell
+$notesFile = "docs/releases/$tag.md"
+$releaseTitle = (Get-Content -LiteralPath $notesFile -TotalCount 1 -Encoding utf8) -replace '^# ', ''
 gh release create $tag `
   "dist/claude-codex-bridge-$version.zip" `
   "dist/claude-codex-bridge-marketplace-$version.zip" `
   "dist/claude-codex-bridge-portable-$version.zip" `
   dist/SHA256SUMS `
-  --verify-tag --title $tag --notes-file "docs/releases/$tag.md"
+  --verify-tag --title $releaseTitle --notes-file $notesFile
 ```
 
 Do not commit `dist/`. If the tag or release already exists, confirm it points to the intended commit and inspect its assets before replacing anything.
