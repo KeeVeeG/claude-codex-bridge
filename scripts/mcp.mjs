@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { isMainModule } from '../lib/entry-point.mjs';
 import os from 'node:os';
 import { defaultStateDir } from '../lib/store.mjs';
-import { CLAUDE_ENTRYPOINTS, callerSessionId, resolveClaudeCaller } from '../lib/claude-sessions.mjs';
+import { CLAUDE_ENTRYPOINTS, callerSessionId, resolveClaudeCaller, sendToClaude } from '../lib/claude-sessions.mjs';
 import { createClaudeModInbox } from '../lib/claude-mod-inbox.mjs';
 import { claudeModReceiver } from '../lib/claude-mod-receiver.mjs';
 import { stopProcessProbe } from '../lib/claude-process.mjs';
@@ -88,7 +88,7 @@ const modInboxTool = {
   title: 'Bridge mod receiver',
   description: 'Reserved for the installed Claude bridge mod. Model calls are refused.',
   inputSchema: schema({
-    action: { type: 'string', enum: ['take', 'settle', 'abandon', 'renew', 'close'] },
+    action: { type: 'string', enum: ['take', 'settle', 'abandon', 'release', 'renew', 'close', 'hand_off'] },
     session_id: textProperty('Current Claude session.', 200),
     instance: { type: 'string', pattern: '^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$' },
     id: textProperty('Claim returned by take.', 100), accepted: { type: 'boolean' },
@@ -356,6 +356,12 @@ export async function runMcpServer({ input = process.stdin, output = process.std
   const receiver = claudeModReceiver({
     resolve: signal => resolveClaudeCaller({ registryDir: registryOf(env), socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET, signal }),
     open: endpoint => createClaudeModInbox(defaultStateDir({ env }), endpoint),
+    // Without a state directory this is a native write, verified against the window that queued it.
+    async forward(endpoint, { text, from }, signal) {
+      const call = startCall({ cancelSignal: signal });
+      try { await sendToClaude({ ...endpoint, message: text, senderName: from, sessionId: endpoint.sessionId, signal: call.signal }); }
+      finally { call.dispose(); }
+    },
   });
   let initialized = false;
   let stopped = false;

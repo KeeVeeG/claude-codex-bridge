@@ -462,7 +462,7 @@ export async function sendToClaude({ socketPath, token, message, senderName = 'C
     }
   }
   if (stateDir && resolved && resolved.endpoint.entrypoint !== 'sdk-cli') {
-    const receipt = await sendToClaudeMod({ stateDir, endpoint: resolved.endpoint, message, signal, verify: verifyTarget });
+    const receipt = await sendToClaudeMod({ stateDir, endpoint: resolved.endpoint, message, from: senderName, signal, verify: verifyTarget });
     if (receipt) return receipt;
   }
   const payload = `${authLine}\n${messageLine}\n`;

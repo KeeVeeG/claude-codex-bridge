@@ -47,16 +47,17 @@ test('one mod owns the pending claim and settles it only after another caller pr
   await assert.rejects(receiver.call(args, context), reason('caller_changed'));
 });
 
-test('a renewing mod keeps its queue through a long submission; a silent one releases the window', async t => {
+test('a renewing mod keeps its queue through a long submission; a silent one hands it to the native inbox', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const queue = [], abandoned = [], accepted = [];
+  const queue = [], abandoned = [], accepted = [], forwarded = [];
   let closed = 0, renewed = 0;
-  const receiver = claudeModReceiver({ resolve: async () => endpoint, open: () => ({
-    take: () => queue.shift(), renew() { renewed++; },
-    abandon(id) { abandoned.push(id); return true; },
-    settle(id, ok) { assert.equal(ok, true); accepted.push(id); return true; },
-    close() { closed++; queue.length = 0; },
-  }) });
+  const receiver = claudeModReceiver({ resolve: async () => endpoint, forward: async (...call) => { forwarded.push(call.slice(0, 2)); },
+    open: () => ({
+      take: () => queue.shift(), renew() { renewed++; },
+      abandon(id) { abandoned.push(id); return true; },
+      settle(id, ok) { assert.equal(ok, true); accepted.push(id); return true; },
+      async close(pass) { closed++; for (const item of queue.splice(0)) await pass?.forward(item); },
+    }) });
   assert.deepEqual(await receiver.call(args, context), {});
   queue.push({ id: 'first', text: 'in progress' }, { id: 'second', text: 'waiting' });
   t.mock.timers.tick(20_000);
@@ -81,8 +82,62 @@ test('a renewing mod keeps its queue through a long submission; a silent one rel
   await assert.rejects(receiver.call({ ...args, instance: randomUUID() }, context), reason('access_denied'));
   t.mock.timers.tick(1);
   assert.equal(closed, 1, 'a silent instance releases the window even with queued work');
+  assert.deepEqual(forwarded, [[endpoint, { id: 'third', text: 'unread' }]]);
   assert.deepEqual(await receiver.call({ ...args, instance: randomUUID() }, context), {}, 'the fresh copy binds');
   await receiver.close();
+});
+
+test('release keeps a refused claim at the head; a hand-off sends the unseen claim first, a close discards', async () => {
+  for (const action of ['hand_off', 'close']) {
+    const queue = [{ id: 'one', text: 'refused after Esc' }, { id: 'two', text: 'next' }];
+    const released = [], forwarded = [];
+    const receiver = claudeModReceiver({ resolve: async () => endpoint,
+      forward: async (target, item) => { assert.equal(target, endpoint); forwarded.push(item.text); },
+      open: () => ({
+        take() {
+          if (!queue.length || queue[0].taken) return null;
+          queue[0].taken = true;
+          return { id: queue[0].id, text: queue[0].text };
+        },
+        release(id) {
+          if (queue[0]?.id !== id || !queue[0].taken) return false;
+          queue[0].taken = false;
+          released.push(id);
+          return true;
+        },
+        async close(pass) { for (const item of queue.splice(0)) if (pass && !item.taken) await pass.forward(item); },
+      }) });
+    const release = { ...args, action: 'release', id: 'one' };
+    for (let i = 0; i < 2; i++) {
+      assert.equal((await receiver.call(args, context)).id, 'one');
+      assert.deepEqual(await receiver.call(release, context), {});
+      assert.deepEqual(await receiver.call(release, context), {}, 'a repeated release after a lost reply');
+    }
+    assert.deepEqual(released, ['one', 'one'], 'each refusal releases the claim once');
+    assert.equal((await receiver.call(args, context)).id, 'one');
+    await assert.rejects(receiver.call({ ...args, action: 'close', id: 'one' }, context), reason('invalid_argument'));
+    assert.deepEqual(await receiver.call({ ...args, action, ...(action === 'hand_off' ? { id: 'one' } : {}) }, context), {});
+    await receiver.close();
+    assert.deepEqual(forwarded, action === 'hand_off' ? ['refused after Esc', 'next'] : []);
+  }
+});
+
+test('a stopping server hands its queue over within ten seconds', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let stop;
+  const receiver = claudeModReceiver({ resolve: async () => endpoint,
+    forward: (_target, _item, signal) => new Promise(resolve => { stop = signal; signal.addEventListener('abort', resolve); }),
+    open: () => ({ take: () => null, async close(pass) { await pass.forward({ text: 'Claude is closing' }); } }) });
+  await receiver.call(args, context);
+  let done = false;
+  const closing = receiver.close().then(() => { done = true; });
+  t.mock.timers.tick(9_999);
+  await Promise.resolve();
+  assert.equal(stop.aborted, false);
+  assert.equal(done, false);
+  t.mock.timers.tick(1);
+  await closing;
+  assert.equal(stop.aborted, true);
 });
 
 test('a session or credential switch during the long poll discards the old generation', async () => {

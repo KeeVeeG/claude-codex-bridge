@@ -119,7 +119,7 @@ test('honors native inbound precedence and treats malformed settings as a hold',
   }
 });
 
-test('a policy tightened during the poll declines the claim and closes this receiver', async () => {
+test('a policy tightened during the poll hands the unseen claim and the queue to the native inbox', async () => {
   const h = runtime();
   h.take = () => {
     h.settings.local = 'hold';
@@ -128,13 +128,30 @@ test('a policy tightened during the poll declines the claim and closes this rece
   await h.start();
   await h.tick();
   assert.deepEqual(h.prompts, []);
-  assert.deepEqual(h.calls.map(c => c.action), ['take', 'settle', 'close']);
-  assert.equal(h.calls[1].accepted, false);
+  assert.deepEqual(h.calls.map(c => [c.action, c.id]), [['take', undefined], ['hand_off', 'delivery']]);
 });
 
-test('Claude drops settle as refused; uncertain prompts release only their own claim', async () => {
+test('an interrupted chat keeps the message at the head and offers it again every 15 seconds', async () => {
+  const h = runtime();
+  const queue = [{ id: 'first', text: 'peer text' }, { id: 'second', text: 'next' }];
+  const refusals = ['the session was stopped and nobody has sent input since', 'the prompt was removed from the queue before it ran'];
+  h.dispatch = args => {
+    if (args.action === 'take') return queue.length ? { ...queue[0], recoverable: true } : {};
+    if (args.action === 'settle') queue.shift();
+    return {};
+  };
+  h.submit = args => refusals.length ? { drop: refusals.shift() } : { text: args.text };
+  await h.start();
+  for (let i = 0; i < 4; i++) await h.tick();
+  assert.deepEqual(h.calls.map(c => [c.action, c.id]), [['take', undefined], ['release', 'first'], ['take', undefined],
+    ['release', 'first'], ['take', undefined], ['settle', 'first'], ['take', undefined], ['settle', 'second']]);
+  assert.deepEqual(h.prompts.map(p => p.text), ['peer text', 'peer text', 'peer text', 'next']);
+  assert.deepEqual(h.timers.filter(t => t.ms !== 8_000).map(t => t.ms), [1, 15_000, 15_000, 100, 100]);
+});
+
+test('a drop for another reason settles as refused; uncertain prompts release only their own claim', async () => {
   for (const [submit, expected] of [
-    [() => ({ drop: 'stopped' }), false],
+    [() => ({ drop: 'blocked by another mod' }), false],
     [() => { throw new Error('lost response'); }, undefined],
     [() => ({}), undefined], [() => ({ text: 'accepted?', drop: 'refused?' }), undefined],
   ]) {
@@ -206,7 +223,7 @@ test('lost take and settlement replies recover the same claim without losing or 
   }
 });
 
-test('a policy close that loses its request is retried before a re-enabled hook can read the old claim', async () => {
+test('a policy hand-off that loses its request is retried before a re-enabled hook can read the old claim', async () => {
   const h = runtime();
   let closed = false, closeCalls = 0;
   h.dispatch = args => {
@@ -225,7 +242,8 @@ test('a policy close that loses its request is retried before a re-enabled hook 
   delete h.settings.local;
   await h.tick(); // Confirm the close before the policy change can resume consumption.
   await h.tick();
-  assert.deepEqual(h.calls.map(c => c.action), ['take', 'settle', 'close', 'close', 'take']);
+  assert.deepEqual(h.calls.map(c => c.action), ['take', 'settle', 'hand_off', 'hand_off', 'take']);
+  assert.equal(h.calls[3].id, undefined, 'Claude saw the claim, so the hand-off names none');
   assert.deepEqual(h.prompts.map(p => p.text), ['first']);
 });
 

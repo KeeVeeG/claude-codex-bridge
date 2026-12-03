@@ -42,15 +42,16 @@ async function bridgeProcess(env, clientName) {
   };
 }
 
-async function until(check, description) {
-  const end = performance.now() + 15_000;
+async function until(check, description, ms = 15_000) {
+  const end = performance.now() + ms;
   while (!check()) {
     if (performance.now() >= end) assert.fail('Timed out waiting for ' + description);
     await sleep(50);
   }
 }
 
-test('a busy mod delivers accepted messages after their Codex sender processes exit', { timeout: 150_000 }, async t => {
+// One registered Claude window with a mock native inbox, its bridge server, and Codex senders.
+async function claudeWindow(t) {
   const { root, stateDir, cwd } = await nativeFixture(t);
   const native = await mockPipe(t), sessionId = randomUUID();
   const registryDir = path.join(root, 'sessions'), socket = native.pipePath;
@@ -70,31 +71,52 @@ test('a busy mod delivers accepted messages after their Codex sender processes e
     try { return await sender.tool(name, args, { 'x-codex-turn-metadata': { thread_id: threadId } }); }
     finally { await sender.close(); }
   }
+  return { sessionId, stateDir, native, receiver, fromCodex };
+}
 
-  // The actual hook, MCP servers, native process checks and TLS inbox run unchanged.
-  // Only the Claude Mods host is simulated, so we can suspend one prompt beyond both old expiry timers.
-  const hooks = new Map(), prompts = [];
-  let release, hostError, drained = false;
-  const held = new Promise(resolve => { release = resolve; });
-  const host = {
-    session: { id: async () => sessionId }, env: { get: async () => 'cli' }, settings: { read: async () => 'accept' },
+// The actual hook, MCP servers, native process checks and TLS inbox run unchanged; only the Claude Mods host is simulated.
+function modHost({ sessionId, receiver }, { settings = async () => 'accept', submit, onReply = () => {} }) {
+  const hooks = new Map(), host = {
+    session: { id: async () => sessionId }, env: { get: async () => 'cli' }, settings: { read: settings },
     clock: { after(ms, cb) { const timer = setTimeout(cb, ms); return { cancel: () => clearTimeout(timer) }; } },
     mcp: { connect: async () => ({ isConnected: true, server: 'bridge' }),
       async call(_server, name, args) {
         const reply = await receiver.tool(name, args, { 'claudecode/toolUseId': 'toolu_plugin_test' })
-          .catch(error => { hostError = error; throw error; });
-        if (args.action === 'take' && !reply.id && prompts.length >= 3) drained = true;
+          .catch(error => { host.error = error; throw error; });
+        onReply(args, reply);
         return { structuredContent: reply };
       } },
-    prompt: { submit: async ({ text }) => { prompts.push(text); if (prompts.length === 1) await held; return { text }; } },
+    prompt: { submit },
   };
   register((name, handler) => hooks.set(name, handler));
+  return {
+    host,
+    start: () => hooks.get('session.start')(host, { isInteractive: true }, async () => ({})),
+    end: () => hooks.get('session.end')(host, { sessionId }, async () => ({})),
+  };
+}
+
+async function receiverReady(window, mod) {
+  await until(() => {
+    if (mod.host.error) throw mod.host.error;
+    return existsSync(path.join(window.stateDir, 'claude-mod-inbox', process.pid + '.json'));
+  }, 'the live receiver');
+}
+
+test('a busy mod delivers accepted messages after their Codex sender processes exit', { timeout: 150_000 }, async t => {
+  const window = await claudeWindow(t);
+  const { native, receiver, fromCodex, sessionId } = window;
+  // Suspend one prompt beyond both old expiry timers.
+  const prompts = [];
+  let release, drained = false;
+  const held = new Promise(resolve => { release = resolve; });
+  const mod = modHost(window, {
+    onReply(args, reply) { if (args.action === 'take' && !reply.id && prompts.length >= 3) drained = true; },
+    async submit({ text }) { prompts.push(text); if (prompts.length === 1) await held; return { text }; },
+  });
   try {
-    await hooks.get('session.start')(host, { isInteractive: true }, async () => ({}));
-    await until(() => {
-      if (hostError) throw hostError;
-      return existsSync(path.join(stateDir, 'claude-mod-inbox', process.pid + '.json'));
-    }, 'the live receiver');
+    await mod.start();
+    await receiverReady(window, mod);
     const sends = ['first', 'second', 'late'].map(message => ({ threadId: randomUUID(),
       args: { session_id: sessionId, message_id: randomUUID(), message } }));
     for (const [index, { threadId, args }] of sends.slice(0, 2).entries()) {
@@ -123,7 +145,46 @@ test('a busy mod delivers accepted messages after their Codex sender processes e
     assert.equal(native.connections.length, 0, 'no alternate native delivery');
   } finally {
     release();
-    await hooks.get('session.end')(host, { sessionId }, async () => ({}));
+    await mod.end();
+    await receiver.close();
+  }
+});
+
+test('an interrupted chat keeps its queue; an inbound hold then hands it to the native inbox in order', { timeout: 120_000 }, async t => {
+  const window = await claudeWindow(t);
+  const { native, receiver, fromCodex, sessionId } = window;
+  const attempts = [];
+  let policy = 'accept';
+  const mod = modHost(window, {
+    settings: async () => policy,
+    async submit({ text }) { attempts.push(text); return { drop: 'the session was stopped and nobody has sent input since' }; },
+  });
+  const delivered = () => native.messages.filter(entry => entry.message.type === 'user').map(entry => entry.message);
+  try {
+    await mod.start();
+    await receiverReady(window, mod);
+    const sends = ['first', 'second', 'after the hand-off'].map(message => ({ threadId: randomUUID(),
+      args: { session_id: sessionId, message_id: randomUUID(), message } }));
+    for (const { threadId, args } of sends.slice(0, 2)) {
+      assert.equal((await fromCodex(threadId, 'send_to_claude', args)).delivery.accepted_into_queue, true);
+    }
+    await until(() => attempts.length === 1, 'the prompt Claude refused after Esc');
+    policy = 'hold'; // The user tightens the policy while the message waits for their next input.
+    await until(() => delivered().length === 2 && !existsSync(path.join(window.stateDir, 'claude-mod-inbox', process.pid + '.json')),
+      'the hand-off', 30_000);
+    const third = await fromCodex(sends[2].threadId, 'send_to_claude', sends[2].args);
+    assert.equal(third.outcome.reason, 'submitted');
+    assert.notEqual(third.delivery.accepted_into_queue, true);
+    await until(() => delivered().length === 3, 'the direct native delivery');
+    assert.equal(attempts.length, 1, 'nothing is offered to Claude under a hold');
+    for (const [index, message] of delivered().entries()) {
+      assert.equal(message.from, 'Codex task ' + sends[index].threadId);
+      assert.equal(message.session_id, sessionId);
+      assert.ok(message.message.content.includes(sends[index].args.message_id));
+      assert.ok(message.message.content.endsWith('\n\n' + sends[index].args.message + '\n</cross-session-message>'));
+    }
+  } finally {
+    await mod.end();
     await receiver.close();
   }
 });

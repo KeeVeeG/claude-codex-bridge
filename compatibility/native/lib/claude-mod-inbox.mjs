@@ -18,7 +18,8 @@ const MAX_CONNECTIONS = 16;
 const MAX_QUEUE_ITEMS = 64;
 const MAX_QUEUE_BYTES = 4 * MAX_BYTES;
 const POLL_MS = 8_000;
-const LEASE_MS = 24_000;
+// A backstop only: it outlasts the receiver's 30-second watchdog, which hands the queue over first.
+const LEASE_MS = 40_000;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const badState = () => failure('The Claude mod inbox registration could not be verified.', 'state_unavailable');
 const uncertain = () => failure('The Claude receiver did not confirm the handoff. Inspect the receiving chat before sending again.',
@@ -88,6 +89,14 @@ function reply(res, status) {
   res.end();
 }
 
+// The sender's name travels with the text, so a message handed to the native inbox keeps its attribution.
+function senderOf(header) {
+  if (typeof header !== 'string' || header.length > 1024) return undefined;
+  let name;
+  try { name = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(header, 'base64url')); } catch { return undefined; }
+  return name.trim() && name.length <= 200 && !/[\r\n\0]/.test(name) ? name : undefined;
+}
+
 /** One recipient MCP owns this listener. Only a long poll from its actual mod publishes it. */
 export function createClaudeModInbox(stateDir, endpoint) {
   const window = windowIdentity(endpoint);
@@ -96,11 +105,11 @@ export function createClaudeModInbox(stateDir, endpoint) {
   const sockets = new Set();
   // Reserve in arrival order, including incomplete uploads in both capacity limits.
   const queue = new Set();
-  let dir, startup, server, waiter, queueBytes = 0, lease = 0, closed = false;
+  let dir, startup, server, waiter, shutdown, queueBytes = 0, lease = 0, closing = false, closed = false;
   const hasPending = () => Array.from(queue).some(slot => slot.taken || slot.text !== undefined);
 
   function offer() {
-    if (closed) return;
+    if (closing) return;
     const first = queue.values().next().value;
     if (!first) return;
     if (first.waitingForContinue) {
@@ -109,14 +118,13 @@ export function createClaudeModInbox(stateDir, endpoint) {
     }
     if (!waiter || first.text === undefined || first.taken) return;
     first.taken = true;
-    const item = { id: first.id, text: first.text };
-    delete first.text;
-    waiter(item);
+    waiter({ id: first.id, text: first.text });
   }
 
   function remove(slot) {
     if (queue.delete(slot)) {
       queueBytes -= slot.length;
+      slot.wake?.();
       offer();
     }
   }
@@ -132,6 +140,27 @@ export function createClaudeModInbox(stateDir, endpoint) {
     return true;
   }
 
+  // Hand over, in order, what Claude never took. A claim Claude may have seen is dropped, never
+  // repeated. Intake stays open meanwhile, so a later sender cannot overtake a forwarded message.
+  async function drain(forward, signal) {
+    for (let slot; (slot = queue.values().next().value) && !signal?.aborted;) {
+      if (slot.taken) finishClaim(slot.id);
+      else if (slot.legacy) {
+        // Before 100 Continue an older sender still holds its text and can use the native route itself.
+        if (slot.legacyResponse && !slot.legacyResponse.destroyed) reply(slot.legacyResponse, slot.waitingForContinue ? 404 : 403);
+        remove(slot);
+      } else if (slot.text === undefined) {
+        await new Promise(resolve => {
+          slot.wake = () => { signal?.removeEventListener('abort', slot.wake); resolve(); };
+          signal?.addEventListener('abort', slot.wake, { once: true });
+        });
+      } else {
+        try { await forward({ text: slot.text, from: slot.from }); } catch { /* Nothing else can deliver it. */ }
+        remove(slot);
+      }
+    }
+  }
+
   async function start() {
     dir = directory(stateDir, true);
     server = https.createServer({ ...transport, handshakeTimeout: 5000,
@@ -144,15 +173,16 @@ export function createClaudeModInbox(stateDir, endpoint) {
     });
     server.on('request', (_req, res) => reply(res, 400));
     server.on('checkContinue', (req, res) => {
-      if (closed || req.method !== 'POST' || req.url !== '/' || req.headers['x-bridge-window'] !== window) return reply(res, 409);
+      if (req.method !== 'POST' || req.url !== '/' || req.headers['x-bridge-window'] !== window) return reply(res, 409);
+      const queuedReceipt = req.headers['x-bridge-receipt'] === 'queued';
       // Only a mod that polls or renews keeps the lease; an unloaded one sends later messages to the native inbox.
-      if (performance.now() > lease) return reply(res, 404);
+      // While the queue is being handed over, later messages join it so none overtakes an earlier one.
+      if (closed || (closing ? !queuedReceipt : performance.now() > lease)) return reply(res, 404);
       const length = Number(req.headers['content-length']);
       if (!Number.isSafeInteger(length) || length < 1 || length > MAX_BYTES || req.headers['transfer-encoding']) return reply(res, 400);
       if (queue.size >= MAX_QUEUE_ITEMS || queueBytes + length > MAX_QUEUE_BYTES) return reply(res, 429);
-      const queuedReceipt = req.headers['x-bridge-receipt'] === 'queued';
-      const slot = { id: randomUUID(), length, taken: false, waitingForContinue: !queuedReceipt,
-        legacyResponse: queuedReceipt ? undefined : res };
+      const slot = { id: randomUUID(), length, taken: false, legacy: !queuedReceipt, waitingForContinue: !queuedReceipt,
+        legacyResponse: queuedReceipt ? undefined : res, from: senderOf(req.headers['x-bridge-from']) };
       queue.add(slot);
       queueBytes += length;
       res.once('close', () => {
@@ -175,6 +205,7 @@ export function createClaudeModInbox(stateDir, endpoint) {
         try { slot.text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size)); }
         catch { return reply(res, 400); }
         if (queuedReceipt) reply(res, 202);
+        slot.wake?.();
         offer();
       });
       // Older senders expect to retain the body until their request is at the head of the queue.
@@ -200,19 +231,19 @@ export function createClaudeModInbox(stateDir, endpoint) {
   }
 
   function ready() {
-    if (closed) throw failure('The Claude mod receiver has closed.', 'target_changed');
+    if (closing) throw failure('The Claude mod receiver has closed.', 'target_changed');
     return startup ??= start().catch(error => { startup = undefined; throw error; });
   }
   return {
     ready,
     hasPending,
-    renew() { if (!closed) lease = performance.now() + LEASE_MS; },
+    renew() { if (!closing) lease = performance.now() + LEASE_MS; },
     async take({ signal } = {}) {
       throwIfStopped(signal);
-      if (closed) return null;
+      if (closing) return null;
       await ready();
       throwIfStopped(signal);
-      if (closed) return null;
+      if (closing) return null;
       if (waiter) throw failure('The Claude mod already has an outstanding receive.', 'target_busy');
       lease = performance.now() + LEASE_MS;
       return new Promise((resolve, reject) => {
@@ -233,25 +264,41 @@ export function createClaudeModInbox(stateDir, endpoint) {
       return typeof accepted === 'boolean' && finishClaim(id, accepted);
     },
     abandon(id) { return finishClaim(id); },
-    async close() {
-      closed = true;
+    // Claude refused the prompt without showing it, as after Esc: the message waits at the head again.
+    // An older sender is still waiting for its reply instead and learns that no turn took it.
+    release(id) {
+      const slot = queue.values().next().value;
+      if (!slot?.taken || slot.id !== id) return false;
+      if (slot.legacy) return finishClaim(id, false);
+      slot.taken = false;
+      offer();
+      return true;
+    },
+    /** With `forward`, first hand the untaken queue over in order; `signal` ends that early. */
+    close({ forward, signal } = {}) {
+      if (closing) return shutdown;
+      closing = true;
       waiter?.(null);
-      queue.clear();
-      queueBytes = 0;
-      if (!startup) return;
-      try { await startup; } catch { return; }
-      server.close();
-      for (const socket of sockets) socket.destroy();
-      await withStateLockAsync(dir, () => {
-        if (registration(dir, endpoint.pid)?.generation === generation) fs.unlinkSync(path.join(dir, `${endpoint.pid}.json`));
-      });
+      return shutdown = (async () => {
+        if (forward) await drain(forward, signal);
+        closed = true;
+        queue.clear();
+        queueBytes = 0;
+        if (!startup) return;
+        try { await startup; } catch { return; }
+        server.close();
+        for (const socket of sockets) socket.destroy();
+        await withStateLockAsync(dir, () => {
+          if (registration(dir, endpoint.pid)?.generation === generation) fs.unlinkSync(path.join(dir, `${endpoint.pid}.json`));
+        });
+      })();
     },
   };
 }
 
 /** A missing live receiver may use the native route. After the body is written only an
  * authenticated positive or negative reply settles it. A disconnect never triggers fallback. */
-export async function sendToClaudeMod({ stateDir, endpoint, message, signal, verify, timeoutMs = 50_000 }) {
+export async function sendToClaudeMod({ stateDir, endpoint, message, from, signal, verify, timeoutMs = 50_000 }) {
   throwIfStopped(signal);
   const dir = directory(stateDir, false);
   if (!dir) return null;
@@ -266,7 +313,8 @@ export async function sendToClaudeMod({ stateDir, endpoint, message, signal, ver
       pskCallback: () => ({ identity: record.generation, psk: key }),
       // PSK authentication proves the peer. There is intentionally no X.509 hostname/certificate.
       checkServerIdentity: () => undefined,
-      headers: { Expect: '100-continue', 'Content-Length': length, 'X-Bridge-Window': record.window, 'X-Bridge-Receipt': 'queued' } });
+      headers: { Expect: '100-continue', 'Content-Length': length, 'X-Bridge-Window': record.window, 'X-Bridge-Receipt': 'queued',
+        ...(from === undefined ? {} : { 'X-Bridge-From': Buffer.from(from).toString('base64url') }) } });
     const failConnection = () => failure('Could not authenticate the selected Claude mod inbox.', 'target_unverified');
     const abort = () => finish(writing ? uncertain() : stopError(signal));
     // An authenticated sender still without its 100 Continue is waiting behind earlier deliveries.

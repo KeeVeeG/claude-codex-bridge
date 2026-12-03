@@ -3,6 +3,8 @@ import { failure } from './outcome.mjs';
 
 const interactive = new Set(['cli', 'claude-desktop', 'claude-desktop-3p', 'claude-vscode']);
 const idleMs = 30_000;
+const shutdownMs = 10_000;
+const claimActions = new Set(['settle', 'abandon', 'release']);
 const changed = () => failure('Claude changed conversation or reloaded the receiving mod.', 'caller_changed');
 
 function sameWindow(a, b) {
@@ -10,19 +12,28 @@ function sameWindow(a, b) {
     a.pidDomain === b.pidDomain && a.entrypoint === b.entrypoint && a.socketPath === b.socketPath && a.token === b.token;
 }
 
-/** One connection to one Claude parent. A receiver instance owns its claim until settlement or retirement. */
-export function claudeModReceiver({ resolve, open }) {
+/** One connection to one Claude parent. A receiver instance owns its claim until settlement or retirement.
+ * `forward(endpoint, { text, from }, signal)` writes one queued message to that window's native inbox. */
+export function claudeModReceiver({ resolve, open, forward }) {
   let binding;
   let stopped = false;
   let revision = 0;
+  const handing = new Set();
+  const shutdown = new AbortController();
 
-  async function retire(current) {
-    if (!current || current !== binding) return;
+  // Work belongs to this exact Claude window. When the mod cannot submit it (an inbound policy, an
+  // unloaded mod, a stopping server), the same window's native inbox gets what Claude never saw.
+  // That write rechecks the conversation, so after a /clear or /resume nothing is delivered.
+  function retire(current, handOff = false) {
+    if (!current || current !== binding) return Promise.resolve();
     binding = undefined;
     revision++;
     clearTimeout(current.expiry);
-    // Work belongs to this exact Claude window and mod instance.
-    try { await current.inbox.close(); } catch { /* A later publication can replace the record. */ }
+    const pass = handOff && forward ? { forward: item => forward(current.endpoint, item, shutdown.signal), signal: shutdown.signal } : undefined;
+    const closing = Promise.resolve(current.inbox.close(pass)).catch(() => { /* A later publication can replace the record. */ });
+    handing.add(closing);
+    closing.finally(() => handing.delete(closing));
+    return closing;
   }
 
   // The owning mod polls between prompts and renews while Claude holds one. Silence means
@@ -30,7 +41,7 @@ export function claudeModReceiver({ resolve, open }) {
   function watch(current) {
     clearTimeout(current.expiry);
     current.expiry = setTimeout(() => {
-      if (current.taking) watch(current); else void retire(current);
+      if (current.taking) watch(current); else void retire(current, true);
     }, idleMs);
     current.expiry.unref();
   }
@@ -42,9 +53,10 @@ export function claudeModReceiver({ resolve, open }) {
         Object.hasOwn(metadata, 'claudecode/agentId') || Object.hasOwn(metadata, 'claudecode/parentToolUseId')) {
       throw failure('Receiving requires a plugin call from the main Claude session.', 'access_denied');
     }
-    const finishClaim = args.action === 'settle' || args.action === 'abandon';
-    if ((finishClaim ? !args.id : 'id' in args) || (args.action === 'settle' ? typeof args.accepted !== 'boolean' : 'accepted' in args)) {
-      throw failure('Settle and abandon require a claim ID. Only settle takes a confirmed disposition.', 'invalid_argument');
+    const claimAction = claimActions.has(args.action);
+    if ((claimAction ? !args.id : 'id' in args && args.action !== 'hand_off') ||
+        (args.action === 'settle' ? typeof args.accepted !== 'boolean' : 'accepted' in args)) {
+      throw failure('Settle, abandon and release require a claim ID. Only settle takes a confirmed disposition.', 'invalid_argument');
     }
     const observedRevision = revision, observedBinding = binding;
     const endpoint = await resolve(signal);
@@ -56,15 +68,18 @@ export function claudeModReceiver({ resolve, open }) {
       void retire(binding); // Detaches now; generation-checked disk cleanup need not delay the new chat.
     }
     if (binding && binding.instance !== args.instance) throw failure('Another mod instance owns this receiver.', 'access_denied');
-    if (args.action === 'close') {
+    if (args.action === 'close' || args.action === 'hand_off') {
       // An earlier take can still be proving its caller while the mod is being unloaded.
       if (!binding) revision++;
-      await retire(binding);
+      // A hand-off can name the claim the mod took but never showed Claude; it goes first.
+      else if (args.id !== undefined && binding.claim?.id === args.id) binding.inbox.release(args.id);
+      const closing = retire(binding, args.action === 'hand_off');
+      if (args.action === 'close') await closing; // The queue is gone; a hand-off finishes on its own.
       return {};
     }
     if (!binding) {
       // The receiver may have expired after a successful settlement whose reply was lost.
-      if (finishClaim || args.action === 'renew') return {};
+      if (claimAction || args.action === 'renew') return {};
       if (args.action !== 'take') throw changed();
       binding = { endpoint, instance: args.instance, inbox: open(endpoint) };
     }
@@ -74,10 +89,14 @@ export function claudeModReceiver({ resolve, open }) {
       current.inbox.renew();
       return {};
     }
-    if (finishClaim) {
-      if (current.last?.id === args.id && current.last.action === args.action && current.last.accepted === args.accepted) return {};
-      if (current.claim?.id !== args.id) throw failure('This message is not claimed by this mod instance.', 'invalid_argument');
-      const settled = args.action === 'settle' ? current.inbox.settle(args.id, args.accepted) : current.inbox.abandon(args.id);
+    if (claimAction) {
+      if (current.claim?.id !== args.id) {
+        // A released claim returns with the same ID, so only an unclaimed ID can repeat a finished call.
+        if (current.last?.id === args.id && current.last.action === args.action && current.last.accepted === args.accepted) return {};
+        throw failure('This message is not claimed by this mod instance.', 'invalid_argument');
+      }
+      const settled = args.action === 'settle' ? current.inbox.settle(args.id, args.accepted)
+        : args.action === 'abandon' ? current.inbox.abandon(args.id) : current.inbox.release(args.id);
       current.claim = undefined;
       if (settled === false) throw failure('The inbox no longer owns this claim.', 'delivery_unconfirmed');
       current.last = { id: args.id, action: args.action, accepted: args.accepted };
@@ -101,8 +120,20 @@ export function claudeModReceiver({ resolve, open }) {
       throw error;
     } finally {
       current.taking = false;
+      if (binding === current) watch(current);
     }
   }
 
-  return { call, close() { stopped = true; return retire(binding); } };
+  return {
+    call,
+    // A stopping server hands its queue over too, within a bound: a closing Claude may never answer.
+    async close() {
+      stopped = true;
+      const timer = setTimeout(() => shutdown.abort(), shutdownMs);
+      timer.unref();
+      void retire(binding, true);
+      await Promise.all(handing);
+      clearTimeout(timer);
+    },
+  };
 }

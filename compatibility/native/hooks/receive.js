@@ -2,6 +2,8 @@
 // module when they change. Project settings cannot enable this option.
 const RETRY_MS = 15_000;
 const RENEW_MS = 8_000;
+// After Esc or Stop, Claude refuses or drops prompts until the user's next input.
+const INTERRUPTED = /the session was stopped and nobody has sent input since|was removed from the queue before it ran/;
 
 async function permitsInbox($) {
   const key = "crossSessionInbound";
@@ -23,14 +25,15 @@ async function callInbox($, run, args) {
   return reply.structuredContent ?? JSON.parse(reply.content.find(part => part.type === "text").text);
 }
 
-async function closeInbox($, run) {
+// "hand_off" passes the queue to this chat's native inbox, which applies the inbound policy itself.
+async function closeInbox($, run, args = { action: "close" }) {
   if (!run?.server) return;
-  const closing = callInbox($, run, { action: "close" });
-  run.closePending = true;
+  const closing = callInbox($, run, args);
+  run.closePending = args;
   run.server = null;
   run.disposition = null;
   run.legacyClaim = false;
-  try { await closing; run.closePending = false; } catch { /* A live run retries before taking another item. */ }
+  try { await closing; run.closePending = null; } catch { /* A live run retries before taking another item. */ }
 }
 
 async function connectInbox($, run) {
@@ -71,7 +74,7 @@ async function receive($, run, state) {
   if (state.submitting || run.stopped) return 500;
   if (run.closePending || !await permitsInbox($) || run.stopped) {
     if (run.closePending && !run.stopped && !await connectInbox($, run)) return RETRY_MS;
-    await closeInbox($, run);
+    await closeInbox($, run, run.closePending ?? { action: "hand_off" });
     return RETRY_MS;
   }
   if ((!run.server || run.reconnect) && !await connectInbox($, run)) return RETRY_MS;
@@ -89,9 +92,13 @@ async function receive($, run, state) {
   if (!item.id) return 500;
   run.legacyClaim = item.recoverable !== true;
   if (typeof item.text !== "string" || !item.text) throw new Error("Invalid bridge inbox item");
-  if (!await permitsInbox($) || await $.session.id() !== run.sessionId || run.stopped) {
+  if (await $.session.id() !== run.sessionId || run.stopped) {
     try { if (run.server) await callInbox($, run, { action: "settle", id: item.id, accepted: false }); }
     finally { await closeInbox($, run); }
+    return RETRY_MS;
+  }
+  if (!await permitsInbox($) || run.stopped) {
+    await closeInbox($, run, { action: "hand_off", id: item.id });
     return RETRY_MS;
   }
   // Omitting asUser preserves plugin attribution. With wait: false (Claude Code 2.1.333+)
@@ -109,11 +116,13 @@ async function receive($, run, state) {
   const entered = typeof result?.text === "string" && result.drop === undefined;
   const dropped = typeof result?.drop === "string" && result.text === undefined;
   if (run.stopped || !run.server) return RETRY_MS;
-  run.disposition = entered || dropped
-    ? { action: "settle", id: item.id, accepted: entered }
+  // An interrupted chat gets the message again once the user writes; until then it keeps its place.
+  const interrupted = dropped && INTERRUPTED.test(result.drop);
+  run.disposition = interrupted ? { action: "release", id: item.id }
+    : entered || dropped ? { action: "settle", id: item.id, accepted: entered }
     : { action: "abandon", id: item.id };
   await finishClaim($, run);
-  return 100;
+  return interrupted ? RETRY_MS : 100;
 }
 
 function schedule($, run, state, delay) {

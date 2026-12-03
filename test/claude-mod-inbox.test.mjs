@@ -177,6 +177,60 @@ test('a later policy refusal or an abandoned claim consumes only that exact queu
   assert.equal(inbox.hasPending(), false);
 });
 
+test('a released message keeps its place; a hand-off forwards in order what Claude never saw while intake stays open', async t => {
+  const f = fixture(t), inbox = f.open();
+  await inbox.ready();
+  for (const message of ['seen', 'released', 'queued']) await f.send({ message, from: `Codex task ${message} Ж` });
+  const seen = await inbox.take();
+  assert.equal(inbox.settle(seen.id, true), true);
+  const released = await inbox.take();
+  assert.equal(inbox.release(released.id), true);
+  assert.equal(inbox.release(released.id), false);
+  assert.deepEqual(await inbox.take(), released, 'after Esc the same claim returns at the head');
+  assert.equal(inbox.release(released.id), true);
+  // A sender still verifying its target holds its place without text.
+  let resume, verifying;
+  const checked = new Promise(resolve => { verifying = resolve; });
+  const uploading = f.send({ message: 'uploading', verify: () => { verifying(); return new Promise(resolve => { resume = resolve; }); } });
+  await checked;
+  const forwarded = [];
+  let reachedUpload;
+  const waiting = new Promise(resolve => { reachedUpload = resolve; });
+  const closing = inbox.close({ forward: async item => { if (forwarded.push(item) === 2) reachedUpload(); } });
+  await waiting;
+  assert.equal(await inbox.take(), null, 'nothing is offered to Claude during a hand-off');
+  assert.equal((await f.send({ message: 'during hand-off' })).status, 'queued');
+  resume();
+  assert.equal((await uploading).status, 'queued');
+  await closing;
+  assert.deepEqual(forwarded.map(item => item.text), ['released', 'queued', 'uploading', 'during hand-off']);
+  assert.deepEqual(forwarded.map(item => item.from), ['Codex task released Ж', 'Codex task queued Ж', undefined, undefined]);
+  assert.equal(fs.existsSync(f.registration), false);
+  assert.equal(await f.send({ message: 'after' }), null, 'later messages use the native inbox');
+});
+
+test('a hand-off drops a claim Claude may have seen; a released claim tells an older sender no turn took it', async t => {
+  const f = fixture(t), inbox = f.open();
+  await inbox.ready();
+  const request = https.request;
+  let legacy = true;
+  t.mock.method(https, 'request', (options, ...args) => {
+    const headers = { ...options.headers };
+    if (legacy) delete headers['X-Bridge-Receipt'];
+    return request({ ...options, headers }, ...args);
+  });
+  const old = f.send({ message: 'older sender' });
+  const claim = await inbox.take();
+  assert.equal(inbox.release(claim.id), true);
+  await assert.rejects(old, { reason: 'request_rejected' });
+  legacy = false;
+  await f.send({ message: 'possibly seen' });
+  assert.equal((await inbox.take()).text, 'possibly seen');
+  const forwarded = [];
+  await inbox.close({ forward: async item => { forwarded.push(item); } });
+  assert.deepEqual(forwarded, []);
+});
+
 test('a legacy sender disconnecting after take preserves the claim and queued followers', async t => {
   const f = fixture(t), inbox = f.open();
   await inbox.ready();
