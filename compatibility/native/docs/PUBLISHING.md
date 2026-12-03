@@ -80,11 +80,11 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not verify the published tag on origin' 
 if (($remoteTag -split "`t")[0] -ne $candidate) { throw 'The remote tag does not point to the candidate' }
 ```
 
-From the same verified checkout, upload the three ZIPs and checksum file from the build the gates checked. Start the reviewed release notes with a heading in the form `# vX.Y.Z — User-visible change`. GitHub uses that heading as the release title.
+From the same verified checkout, upload the three ZIPs and checksum file from the build the gates checked. Start the release notes with `# Bridge X.Y.Z`, using the version without the leading `v`. Give the GitHub release a separate title in the form `vX.Y.Z — User-visible change`.
 
 ```powershell
 $notesFile = "docs/releases/$tag.md"
-$releaseTitle = (Get-Content -LiteralPath $notesFile -TotalCount 1 -Encoding utf8) -replace '^# ', ''
+$releaseTitle = "$tag — <short description of this release’s main change>" # Replace the text in angle brackets.
 gh release create $tag `
   "dist/claude-codex-bridge-$version.zip" `
   "dist/claude-codex-bridge-marketplace-$version.zip" `
