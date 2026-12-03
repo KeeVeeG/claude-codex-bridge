@@ -34,10 +34,6 @@ const publicThread = thread => ({ id: thread.id, originator: thread.originator, 
 function answer(request) {
   const { id, method, params } = request;
   log({ method, params, ...(method === 'initialize' ? { codexHome: process.env.CODEX_HOME ?? null } : {}) });
-  if (method === 'turn/steer') {
-    const thread = scenario.threads.find(item => item.id === params?.threadId);
-    if (thread?.becomesIdleAfterSteer) thread.status = { type: 'idle' };
-  }
   // A server-initiated request that reuses this id must not be mistaken for the response.
   if (scenario.serverRequestBefore === method) send({ id, method: 'item/permissions/requestApproval', params: {} });
   if (scenario.malformed === method) { send({ id }); return; }
@@ -64,22 +60,18 @@ function answer(request) {
     send({ id, result: { thread: { ...publicThread(thread), ...(params.includeTurns ? { turns: thread.turns ?? [] } : {}) } } });
     return;
   }
-  if (method === 'thread/turns/list') {
-    const thread = scenario.threads.find(item => item.id === params?.threadId);
-    if (!thread) { send({ id, error: { code: -32600, message: `thread not found: ${params?.threadId}` } }); return; }
-    // Scenario turns are stored oldest first; the real method answers newest first.
-    const newestFirst = [...(thread.turns ?? [])].reverse();
-    const data = typeof params?.limit === 'number' ? newestFirst.slice(0, params.limit) : newestFirst;
-    send({ id, result: { data, nextCursor: null, backwardsCursor: null } });
-    return;
-  }
   if (method === 'turn/start') {
-    const value = { id, result: { turn: { id: 'turn-started', status: 'inProgress' } } };
+    const thread = scenario.threads.find(item => item.id === params.threadId);
+    const turnId = thread?.status?.type === 'active' ? 'turn-running' : 'turn-started';
+    const value = { id, result: { turn: { id: turnId, status: 'inProgress' } } };
     if (scenario.corruptTurnSuffix) process.stdout.write(Buffer.concat([serverFrame(JSON.stringify(value)), Buffer.from([0xc1, 0])]));
     else send(value);
     return;
   }
-  if (method === 'turn/steer') { send({ id, result: { turnId: params?.expectedTurnId } }); return; }
+  if (method === 'thread/queue/add') {
+    send({ id, result: { queuedSubmission: { id: 'queued-1', input: params.input, clientUserMessageId: params.clientUserMessageId } } });
+    return;
+  }
   send({ id, error: { code: -32601, message: `unsupported method ${method}` } });
 }
 

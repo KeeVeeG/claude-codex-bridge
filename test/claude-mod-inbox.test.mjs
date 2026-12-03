@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
 import { createClaudeModInbox, sendToClaudeMod } from '../lib/claude-mod-inbox.mjs';
 
 function fixture(t) {
@@ -20,11 +21,24 @@ function fixture(t) {
     listeners.push(inbox);
     return inbox;
   };
-  return { stateDir, endpoint, open, registration: path.join(stateDir, 'claude-mod-inbox', `${endpoint.pid}.json`),
+  const registration = path.join(stateDir, 'claude-mod-inbox', `${endpoint.pid}.json`);
+  function nextRequest() {
+    const { port } = JSON.parse(fs.readFileSync(registration, 'utf8'));
+    const requests = channel('http.server.request.start');
+    return new Promise(resolve => {
+      const arrived = ({ socket }) => {
+        if (socket.localPort !== port) return;
+        requests.unsubscribe(arrived);
+        resolve();
+      };
+      requests.subscribe(arrived);
+    });
+  }
+  return { stateDir, endpoint, open, registration, nextRequest,
     send: (options = {}) => sendToClaudeMod({ stateDir, endpoint, message: 'A new message\nwith Unicode Ж', verify: async () => {}, ...options }) };
 }
 
-test('authenticated mod handoff claims a frame once and waits for the recipient to start the turn', async t => {
+test('authenticated mod handoff admits overlapping senders in order and settles each claim separately', async t => {
   const f = fixture(t), inbox = f.open();
   await inbox.ready();
   let verified = 0;
@@ -32,13 +46,45 @@ test('authenticated mod handoff claims a frame once and waits for the recipient 
   const item = await inbox.take();
   assert.equal(verified, 1);
   assert.equal(item.text, 'A new message\nwith Unicode Ж');
-  await assert.rejects(f.send(), { reason: 'target_busy' });
+  const waiting = f.nextRequest();
+  const second = f.send({ message: 'A second sender', verify: async () => { verified++; } });
+  await waiting;
+  assert.equal(verified, 1, 'waiting sender retains the text until it can hand it off');
   assert.equal(inbox.settle(randomUUID(), true), false);
   assert.equal(inbox.settle(item.id, true), true);
   assert.equal(inbox.settle(item.id, true), false);
   assert.deepEqual(await sent, { status: 'written', method: 'claude_mod', acknowledged: true });
+  const next = await inbox.take();
+  assert.equal(next.text, 'A second sender');
+  assert.notEqual(next.id, item.id);
+  assert.equal(verified, 2);
+  inbox.settle(next.id, true);
+  assert.equal((await second).acknowledged, true);
   const record = fs.readFileSync(f.registration, 'utf8');
   assert.ok(!record.includes(f.endpoint.token) && !record.includes('A new message'));
+});
+
+test('a sender cancelled before admission leaves no message for the next poll', async t => {
+  const f = fixture(t), inbox = f.open();
+  await inbox.ready();
+  const first = f.send();
+  const claimed = await inbox.take();
+  const controller = new AbortController();
+  const waiting = f.nextRequest();
+  let verified = false;
+  const stopped = assert.rejects(f.send({ signal: controller.signal, verify: async () => { verified = true; } }),
+    error => error.code === 'ABORT_ERR' && !error.deliveryUnknown);
+  await waiting;
+  controller.abort();
+  await stopped;
+  inbox.settle(claimed.id, true);
+  await first;
+  const third = f.send({ message: 'Still wanted' });
+  const next = await inbox.take();
+  assert.equal(next.text, 'Still wanted');
+  assert.equal(verified, false);
+  inbox.settle(next.id, true);
+  await third;
 });
 
 test('only an absent/inactive exact window can select native transport', async t => {

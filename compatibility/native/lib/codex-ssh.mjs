@@ -3,8 +3,8 @@
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { encodeClientFrame, MAX_MESSAGE_BYTES as MAX_MESSAGE, readFrameLength, upgradeRequest } from './ws-jsonrpc.mjs';
-import { appServerError, appServerWriteError, markDeliveryUnknown, normalizeCodexThreadId, rpcReplyKind,
-  startedTurnId, unconfirmedReply } from './codex-daemon.mjs';
+import { appServerError, markDeliveryUnknown, normalizeCodexThreadId, rpcReplyKind,
+  submitAppServerInput, unconfirmedReply } from './codex-daemon.mjs';
 import { beforeWrite, cancelledError, throwIfAborted } from './call-time.mjs';
 import { failure } from './outcome.mjs';
 
@@ -151,8 +151,7 @@ class SshRpc {
         const kind = rpcReplyKind(value);
         const written = call.mutating && call.written;
         if (kind === 'error') {
-          const error = appServerError('Codex SSH', value.error);
-          call.reject(written ? appServerWriteError('Codex SSH', error) : error);
+          call.reject(appServerError('Codex SSH', value.error));
         } else if (kind === 'result') call.resolve(value.result);
         else call.reject(written ? unconfirmedReply('Codex SSH', 'malformed response')
           : failure('Invalid Codex SSH JSON-RPC response.', 'protocol_incompatible'));
@@ -160,7 +159,7 @@ class SshRpc {
     }
   }
 
-  request(method, params, mutating = false) {
+  request(method, params, { mutating = false } = {}) {
     throwIfAborted(this.signal);
     if (this.closed) return Promise.reject(this.closeCause ?? failure('The configured SSH route is closed. Check connectivity to the configured host.', 'route_unavailable'));
     const id = ++this.id;
@@ -202,7 +201,7 @@ async function connected(options) {
   try {
     await rpc.ready;
     const result = await rpc.request('initialize', { clientInfo: { name: 'claude-codex-bridge',
-      title: 'Claude–Codex Bridge', version: runtimeVersion } });
+      title: 'Claude–Codex Bridge', version: runtimeVersion }, capabilities: { experimentalApi: true } });
     if (typeof result.userAgent !== 'string' || !result.userAgent) {
       throw failure('Codex SSH returned an unsupported initialize result.', 'protocol_incompatible');
     }
@@ -242,7 +241,7 @@ export async function listSshCodexChats(options = {}) {
     for (const id of ids.slice(0, 200)) {
       if (chats.length >= limit) break;
       const thread = target(await rpc.request('thread/read', { threadId: id, includeTurns: false }), id);
-      if (thread.status.type !== 'idle') continue;
+      if (thread.status.type !== 'idle' && thread.status.type !== 'active') continue;
       chats.push(summary(thread, id, options.sshHostAlias));
     }
     return chats;
@@ -258,13 +257,11 @@ export async function sendSshCodex(options = {}) {
   try {
     const read = await rpc.request('thread/read', { threadId, includeTurns: false });
     const status = target(read, threadId).status.type;
-    if (status === 'active') throw failure('The selected SSH chat is active. Repeat the same call when it is idle.', 'target_busy');
     if (status === 'systemError') throw failure('The selected SSH chat reports a system error. Resolve the error in that chat before sending.', 'target_unavailable');
-    if (status !== 'idle') throw failure('The selected SSH chat is not loaded. Open it on the configured host before sending.', 'target_unavailable');
+    if (status === 'notLoaded') throw failure('The selected SSH chat is not loaded. Open it on the configured host before sending.', 'target_unavailable');
     // Input to an already-loaded thread needs no subscription. Resuming here
     // could load a conversation closed after the read and hydrate its history.
-    const turnId = startedTurnId(await rpc.request('turn/start', { threadId, input: [{ type: 'text', text: message }] }, true));
-    if (!turnId) throw unconfirmedReply('Codex SSH', 'unsupported turn/start receipt');
-    return { transport: 'ssh-app-server', turnId, threadId };
+    const sent = await submitAppServerInput(rpc, { threadId, text: message, messageId: options.messageId, signal: options.signal }, 'Codex SSH');
+    return { transport: 'ssh-app-server', ...(sent.queueId ? { queueId: sent.queueId } : { turnId: sent.turnId }), threadId };
   } finally { rpc.close(); }
 }

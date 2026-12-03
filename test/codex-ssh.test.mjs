@@ -6,7 +6,7 @@ import { sendToCodex, listCodexChats } from '../lib/codex-desktop.mjs';
 import { runMcpServer } from '../scripts/mcp.mjs';
 import { sshFixture } from './ssh-helpers.mjs';
 
-const options = fixture => ({ sshHostAlias: 'codex-test-host', threadId: 'target-thread',
+const options = fixture => ({ sshHostAlias: 'codex-test-host', threadId: 'target-thread', messageId: 'one-ssh-message',
   message: 'Report with unicode ✅\nand a newline', spawnImpl: fixture.spawnImpl, timeoutMs: 1000 });
 const uncertaintyNotice = 'The message may already have arrived.';
 
@@ -25,29 +25,83 @@ test('SSH sends one turn to the loaded selected thread through the public proxy'
   assert.ok(fixture.launches[0].args.includes('-oStrictHostKeyChecking=yes'));
   assert.ok(fixture.launches[0].args.includes('codex-test-host'));
   const turns = fixture.requests.filter(r => r.method === 'turn/start');
-  assert.deepEqual(turns.map(r => r.params), [{ threadId: 'target-thread', input: [{ type: 'text', text: options(fixture).message }] }]);
+  assert.deepEqual(turns.map(r => r.params), [{ threadId: 'target-thread', clientUserMessageId: 'one-ssh-message', input: [{ type: 'text', text: options(fixture).message }] }]);
   assert.equal(fixture.requests.filter(r => r.method === 'initialize').length, 1);
   assert.equal(fixture.requests.filter(r => r.method === 'initialized').length, 1);
   assert.ok(!fixture.requests.some(r => r.method === 'thread/start' || r.method === 'thread/resume' || r.method === 'tools/call'));
   assert.ok(fixture.children[0].stdin.destroyed);
 });
 
-test('SSH discovery lists only loaded chats on the configured server', async () => {
-  const fixture = sshFixture();
-  const chats = await listCodexChats({ ...options(fixture), limit: 1 });
-  assert.deepEqual(chats, [{ thread_id: 'target-thread', title: 'Selected SSH chat', status: 'idle', cwd: '/test/project', host_id: 'ssh:codex-test-host' }]);
-  assert.equal(fixture.requests.filter(r => r.method === 'thread/read').length, 1);
-  assert.ok(!fixture.requests.some(r => r.method === 'turn/start' || r.method === 'thread/resume'));
+test('ordinary SSH discovery lists idle and active chats and skips unavailable chats', async () => {
+  const statuses = { busy: 'active', closed: 'notLoaded', failed: 'systemError', waiting: 'idle' };
+  const fixture = sshFixture({ loaded: Object.keys(statuses), statuses });
+  const chats = await listCodexChats(options(fixture));
+  assert.deepEqual(chats, ['busy', 'waiting'].map(id => ({
+    thread_id: id, title: 'Selected SSH chat', status: statuses[id], cwd: '/test/project', host_id: 'ssh:codex-test-host',
+  })));
+  assert.ok(fixture.requests.every(r => !r.method.startsWith('turn/') && r.method !== 'thread/resume'));
 });
 
-for (const [status, text, reason] of [['notLoaded', /not loaded\. Open it on the configured host/, 'target_unavailable'],
-  ['active', /active\. Repeat the same call when it is idle/, 'target_busy'], ['systemError', /system error/, 'target_unavailable']]) {
+for (const [status, text, reason] of [['notLoaded', /not loaded/i, 'target_unavailable'], ['systemError', /system error/i, 'target_unavailable']]) {
   test(`SSH refuses ${status} targets before submitting a turn, with the repair for that status (E09)`, async () => {
     const fixture = sshFixture({ status });
     await assert.rejects(sendToCodex(options(fixture)), error => text.test(error.message) && error.reason === reason);
-    assert.ok(!fixture.requests.some(r => r.method === 'turn/start'));
+    assert.ok(!fixture.requests.some(r => r.method.startsWith('turn/')));
   });
 }
+
+test('ordinary SSH input lets the server use the active turn without reading its history', async () => {
+  const fixture = sshFixture({ status: 'active' });
+  const receipt = await sendToCodex(options(fixture));
+  assert.equal(receipt.turnId, 'running-turn');
+  assert.equal(receipt.threadId, 'target-thread');
+  assert.equal(receipt.transport, 'ssh-app-server');
+  assert.ok(fixture.requests.every(r => r.method !== 'thread/turns/list' && !r.params?.includeTurns));
+  assert.deepEqual(fixture.acceptedTurns.map(({ method, params }) => [method, params]), [['turn/start', {
+    threadId: 'target-thread', clientUserMessageId: 'one-ssh-message', input: [{ type: 'text', text: options(fixture).message }],
+  }]]);
+});
+
+test('SSH sends once to the same thread when its activity changes between the read and submission', async () => {
+  for (const [before, after, turnId] of [['active', 'idle', 'accepted-turn'], ['idle', 'active', 'running-turn']]) {
+    const statuses = { 'target-thread': before };
+    const fixture = sshFixture({ statuses, onTurn() { statuses['target-thread'] = after; } });
+    assert.equal((await sendToCodex(options(fixture))).turnId, turnId);
+    assert.deepEqual(fixture.requests.filter(r => r.method.startsWith('turn/')).map(r => r.method), ['turn/start']);
+    assert.equal(fixture.acceptedTurns[0].params.threadId, 'target-thread');
+  }
+});
+
+test('SSH never resends active input after a lost or malformed receipt', async () => {
+  for (const settings of [{ dropTurn: true }, { malformedTurn: true }]) {
+    const fixture = sshFixture({ status: 'active', ...settings });
+    await assert.rejects(sendToCodex(options(fixture)), assertUnknown);
+    assert.deepEqual(fixture.requests.filter(r => r.method.startsWith('turn/')).map(r => r.method), ['turn/start']);
+    assert.ok(!fixture.requests.some(r => r.method === 'thread/queue/add'));
+    assert.equal(fixture.launches.length, 1);
+  }
+});
+
+test('a confirmed Codex review refusal queues the original SSH input once on the same connection', async () => {
+  const rpcError = { code: -32603, message: 'failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Review }' };
+  const fixture = sshFixture({ status: 'active', rpcError });
+  assert.deepEqual(await sendToCodex(options(fixture)), { transport: 'ssh-app-server', threadId: 'target-thread', queueId: 'queued-input' });
+  const [submitted, queued] = fixture.requests.filter(r => r.method === 'turn/start' || r.method === 'thread/queue/add');
+  assert.equal(submitted.method, 'turn/start');
+  assert.equal(queued.method, 'thread/queue/add');
+  assert.deepEqual(queued.params, submitted.params);
+  assert.equal(fixture.requests.filter(r => r.method === 'thread/queue/add').length, 1);
+  assert.equal(fixture.launches.length, 1);
+});
+
+test('SSH marks an unrecognized queue receipt uncertain and never sends the text again', async () => {
+  const fixture = sshFixture({ status: 'active', queueResult: {}, rpcError:
+    { code: -32603, message: 'failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }' } });
+  await assert.rejects(sendToCodex(options(fixture)), assertUnknown);
+  assert.deepEqual(fixture.requests.filter(r => ['turn/start', 'thread/queue/add'].includes(r.method)).map(r => r.method),
+    ['turn/start', 'thread/queue/add']);
+  assert.equal(fixture.launches.length, 1);
+});
 
 test('SSH accepts fragmented JSON frames interleaved with ping frames', async () => {
   const fixture = sshFixture({ fragmented: true });

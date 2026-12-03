@@ -14,6 +14,7 @@ const transport = { minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', ciphers: 'PSK-
   secureOptions: constants.SSL_OP_NO_TICKET };
 const HOST = '127.0.0.1';
 const MAX_BYTES = 1_048_576;
+const MAX_CONNECTIONS = 16;
 const POLL_MS = 8_000;
 const LEASE_MS = 24_000;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -91,7 +92,17 @@ export function createClaudeModInbox(stateDir, endpoint) {
   const key = secret(endpoint);
   const generation = randomUUID();
   const sockets = new Set();
+  const pending = new Set();
   let dir, startup, server, active, waiter, lease = 0, closed = false;
+
+  // Wait with headers only. Each sender rechecks the exact window after its 100 Continue
+  // and may cancel before its turn without transmitting or leaving a message behind.
+  function admit() {
+    if (closed || active || !pending.size || performance.now() > lease) return;
+    active = pending.values().next().value;
+    pending.delete(active);
+    active.res.writeContinue();
+  }
 
   function offer() {
     if (!waiter || !active || active.text === undefined || active.taken) return;
@@ -105,7 +116,7 @@ export function createClaudeModInbox(stateDir, endpoint) {
     dir = directory(stateDir, true);
     server = https.createServer({ ...transport, handshakeTimeout: 5000,
       pskCallback: (_socket, identity) => identity === generation ? key : null });
-    server.maxConnections = 16;
+    server.maxConnections = MAX_CONNECTIONS;
     server.on('connection', socket => {
       sockets.add(socket);
       socket.once('close', () => sockets.delete(socket));
@@ -114,19 +125,22 @@ export function createClaudeModInbox(stateDir, endpoint) {
     server.on('request', (_req, res) => reply(res, 400));
     server.on('checkContinue', (req, res) => {
       if (closed || req.method !== 'POST' || req.url !== '/' || req.headers['x-bridge-window'] !== window) return reply(res, 409);
-      if (active) return reply(res, 429);
-      if (performance.now() > lease) return reply(res, 404);
+      if (!active && !pending.size && performance.now() > lease) return reply(res, 404);
+      if (pending.size >= MAX_CONNECTIONS - 1) return reply(res, 429);
       const length = Number(req.headers['content-length']);
       if (!Number.isSafeInteger(length) || length < 1 || length > MAX_BYTES || req.headers['transfer-encoding']) return reply(res, 400);
       const slot = { id: randomUUID(), res, taken: false };
-      active = slot;
-      res.once('close', () => { if (active === slot) active = undefined; });
+      pending.add(slot);
+      res.once('close', () => {
+        pending.delete(slot);
+        if (active === slot) { active = undefined; admit(); }
+      });
       req.on('error', () => res.destroy());
       const chunks = [];
       let size = 0;
       req.on('data', chunk => {
         size += chunk.length;
-        if (size > length) { res.destroy(); return; }
+        if (active !== slot || size > length) { res.destroy(); return; }
         chunks.push(chunk);
       });
       req.on('end', () => {
@@ -136,7 +150,7 @@ export function createClaudeModInbox(stateDir, endpoint) {
         catch { return reply(res, 400); }
         offer();
       });
-      res.writeContinue();
+      admit();
     });
     try {
       await new Promise((resolve, reject) => {
@@ -171,6 +185,7 @@ export function createClaudeModInbox(stateDir, endpoint) {
       if (closed) return null;
       if (waiter) throw failure('The Claude mod already has an outstanding receive.', 'target_busy');
       lease = performance.now() + LEASE_MS;
+      admit();
       return new Promise((resolve, reject) => {
         const done = (item, error) => {
           clearTimeout(timer);
@@ -190,6 +205,7 @@ export function createClaudeModInbox(stateDir, endpoint) {
       const slot = active;
       active = undefined;
       reply(slot.res, accepted ? 200 : 403);
+      admit();
       return true;
     },
     async close() {
@@ -245,7 +261,7 @@ export async function sendToClaudeMod({ stateDir, endpoint, message, signal, ver
       if (res.statusCode === 403) return finish(failure('The Claude mod declined the message; no turn took it.', 'request_rejected'));
       if (writing) return finish(uncertain());
       if (res.statusCode === 404) return finish(null, null);
-      if (res.statusCode === 429) return finish(failure('The Claude mod is handling another bridge delivery.', 'target_busy'));
+      if (res.statusCode === 429) return finish(failure('The Claude mod cannot accept another bridge delivery yet.', 'target_busy'));
       finish(failConnection());
     });
     req.on('continue', async () => {

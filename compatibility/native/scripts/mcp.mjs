@@ -129,7 +129,7 @@ export const TOOLS = [
     description: 'Send from Claude Code to one Codex thread on the selected route.',
     inputSchema: schema({
       thread_id: textProperty('Exact Codex thread ID from discovery or the verified sender header.'),
-      transport: { type: 'string', enum: ['auto', 'desktop', 'terminal', 'ssh'], description: 'macOS: auto/ssh only to a loaded idle thread on the pinned host. Windows auto: loaded daemon thread, Desktop if absent; for notLoaded choose the known client. Local daemon input can steer active work. Explicit terminal can queue a UUID: no NUL, 16,000 UTF-16 units including wrapper.' },
+      transport: { type: 'string', enum: ['auto', 'desktop', 'terminal', 'ssh'], description: 'macOS: auto/ssh to a loaded thread on the pinned host, including a working chat. Windows auto: loaded daemon thread, Desktop if absent. For notLoaded choose the known client. The standalone terminal queue requires a UUID, no NUL, and at most 16,000 UTF-16 units including the wrapper.' },
       message: messageText,
       message_id: messageId, include_message: includeMessage, retry_failed: retryFailed,
     }, ['thread_id', 'message']),

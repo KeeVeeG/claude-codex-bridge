@@ -146,9 +146,9 @@ claudeTest('with the daemon down an ID takes the Desktop path and terminal suppo
     /No Codex Desktop registration is in this bridge’s state directory/);
 });
 
-claudeTest('a dropped connection after turn/start is recorded uncertain and the same message_id is never sent twice', async t => {
+claudeTest('a lost active-chat receipt stays uncertain on replay and never queues a duplicate', async t => {
   const termId = randomUUID();
-  const setup = await claudeCallerSetup(t, { threads: [{ id: termId, originator: 'codex-tui' }], dropAfter: 'turn/start' });
+  const setup = await claudeCallerSetup(t, { threads: [{ id: termId, originator: 'codex-tui', status: { type: 'active' } }], dropAfter: 'turn/start' });
   const desktop = await desktopApp(t, setup, [{ id: termId, title: 'Also listed in Desktop' }]);
   const queue = await fakeQueue(t);
   setup.context.queue = queue.queue;
@@ -156,20 +156,23 @@ claudeTest('a dropped connection after turn/start is recorded uncertain and the 
     error => error.deliveryUnknown === true);
   await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: termId, message: 'x', message_id: 'm-4' }, setup.context),
     /uncertain delivery/);
-  assert.equal(setup.requests().filter(entry => entry.method === 'turn/start').length, 1);
+  assert.equal(countOf(setup, 'turn/start'), 1);
+  assert.equal(countOf(setup, 'thread/queue/add'), 0);
   assert.deepEqual(desktop.sent(), []);
   assert.deepEqual(queue.queueCalls(), []);
   const status = await executeBridgeTool('list_deliveries', {}, setup.context);
   assert.equal(status.deliveries.find(message => message.message_id === 'm-4').status, 'uncertain');
 });
 
-claudeTest('a busy terminal session is refused before any write and recorded failed', async t => {
+claudeTest('an ordinary send to a busy terminal session is submitted once with its message ID', async t => {
   const termId = randomUUID();
   const setup = await claudeCallerSetup(t, { threads: [{ id: termId, originator: 'codex-tui', status: { type: 'active' } }] });
-  await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: termId, message: 'x', message_id: 'm-5' }, setup.context), /busy/);
-  assert.equal(setup.requests().some(entry => entry.method === 'turn/start'), false);
-  const status = await executeBridgeTool('list_deliveries', {}, setup.context);
-  assert.equal(status.deliveries.find(message => message.message_id === 'm-5').status, 'failed');
+  const args = { thread_id: termId, message: 'x', message_id: 'm-5' };
+  assert.equal((await executeBridgeTool('send_to_codex', args, setup.context)).outcome.reason, 'submitted');
+  assert.equal((await executeBridgeTool('send_to_codex', args, setup.context)).outcome.reason, 'already_submitted');
+  const submissions = setup.requests().filter(row => row.method === 'turn/start');
+  assert.deepEqual(submissions.map(row => [row.params.threadId, row.params.clientUserMessageId]), [[termId, args.message_id]]);
+  assert.equal(setup.requests().some(row => row.method === 'thread/turns/list'), false);
 });
 
 claudeTest('repeating a submitted message_id sends nothing new, and the same ID to another recipient is a separate message', async t => {
@@ -253,7 +256,7 @@ claudeTest('an uncertain Desktop send is never resent through terminal transport
     /uncertain delivery/);
   assert.equal(desktop.sent().length, 1);
   assert.deepEqual(queue.queueCalls(), []);
-  assert.equal(setup.requests().some(entry => entry.method === 'turn/start' || entry.method === 'turn/steer'), false);
+  assert.equal(writesOf(setup), 0);
   const status = await executeBridgeTool('list_deliveries', {}, setup.context);
   assert.equal(status.deliveries.find(message => message.message_id === 'desktop-uncertain').status, 'uncertain');
 });
@@ -644,7 +647,7 @@ claudeTest('auto routing refuses an unloaded conversation before reserving a mes
   }
   assert.deepEqual(desktop.sent(), []);
   assert.deepEqual(setup.queueCalls(), []);
-  assert.equal(setup.requests().some(entry => entry.method === 'turn/start' || entry.method === 'turn/steer'), false);
+  assert.equal(writesOf(setup), 0);
   assert.deepEqual((await executeBridgeTool('list_deliveries', {}, setup.context)).deliveries, []);
   const sent = await executeBridgeTool('send_to_codex', { thread_id: setup.termId, transport: 'terminal', message: 'changed text', message_id: 'ambiguous' }, setup.context);
   assert.equal(sent.delivery.status, 'submitted', 'the refused message ID must remain reusable');
@@ -672,7 +675,7 @@ claudeTest('R4C07: auto routing never switches to queue when a loaded session un
   await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: threadId, message: 'hello', message_id: 'unloaded-race' },
     { ...setup.context, queue: queue.queue }), error => /left the daemon/.test(error.message) && error.outcome.retry === 'new_id' && /new message_id/.test(error.message));
   assert.equal(setup.requests().filter(entry => entry.method === 'thread/read').length, 2);
-  assert.equal(setup.requests().some(entry => entry.method === 'turn/start' || entry.method === 'turn/steer'), false);
+  assert.equal(writesOf(setup), 0);
   assert.deepEqual(queue.queueCalls(), []);
   assert.deepEqual(desktop.sent(), []);
   const status = await executeBridgeTool('list_deliveries', {}, setup.context);
@@ -684,7 +687,7 @@ claudeTest('R4C07: auto routing never switches to queue when a loaded session un
   // The daemon holds the session again (later reads are idle): the same auto transport with the flag still may not reuse the ID (R4C07).
   await assert.rejects(executeBridgeTool('send_to_codex', { thread_id: threadId, message: 'hello', message_id: 'unloaded-race', retry_failed: true }, { ...setup.context, queue: queue.queue }),
     error => error.outcome.retry === 'new_id' && error.outcome.reason === 'target_unavailable' && /confirm|ask/i.test(error.message));
-  assert.equal(setup.requests().some(entry => entry.method === 'turn/start' || entry.method === 'turn/steer'), false);
+  assert.equal(writesOf(setup), 0);
   assert.deepEqual(queue.queueCalls(), []); assert.equal(desktop.sent().length, 0);
   const sent = await executeBridgeTool('send_to_codex', { ...explicit, message_id: 'confirmed-desktop' }, setup.context);
   assert.equal(sent.outcome.delivered, true); assert.equal(desktop.sent().length, 1);
@@ -698,7 +701,7 @@ claudeTest('explicit terminal delivery still queues when the daemon stops betwee
     { ...setup.context, queue: queue.queue });
   assert.equal(result.delivery.status, 'submitted');
   assert.equal(storedDelivery(setup.stateDir, result.delivery).receipt.method, 'queue');
-  assert.equal(setup.requests().some(entry => entry.method === 'turn/start' || entry.method === 'turn/steer'), false);
+  assert.equal(writesOf(setup), 0);
   assert.equal(queue.queueCalls().length, 1);
 });
 
@@ -845,46 +848,60 @@ claudeTest('DR01: discovery includes disjoint local Desktop catalogs and a send 
 });
 
 for (const closeFrame of [undefined, [0x88, 0]]) claudeTest(`SP04: a clean pre-write daemon ${closeFrame ? 'WebSocket close' : 'proxy exit'} permits only the explicitly selected terminal queue`, async t => {
-  const target = randomUUID(), s = await claudeCallerSetup(t, { threads: [{ id: target, status: { type: 'active' } }], dropAfter: 'thread/turns/list', closeFrame });
-  const queue = await fakeQueue(t), context = { ...s.context, queue: queue.queue };
-  await assert.rejects(executeBridgeTool('send_to_codex', { thread_id: target, message: 'fixture' }, context));
-  assert.equal(queue.queueCalls().length, 0);
-  const result = await executeBridgeTool('send_to_codex', { thread_id: target, transport: 'terminal', message: 'fixture' }, context);
-  assert.equal(result.outcome.reason, 'submitted'); assert.equal(queue.queueCalls().length, 1);
-  assert.ok(s.requests().every(row => !['turn/start','turn/steer'].includes(row.method)));
+  for (const transport of ['auto', 'terminal']) {
+    const target = randomUUID();
+    const s = await claudeCallerSetup(t, { threads: [{ id: target, status: { type: 'active' } }],
+      crash: { method: 'thread/read', at: [2, 3], closeFrame } });
+    const queue = await fakeQueue(t);
+    const send = executeBridgeTool('send_to_codex', { thread_id: target, transport, message: 'fixture' }, { ...s.context, queue: queue.queue });
+    if (transport === 'terminal') assert.equal((await send).outcome.reason, 'submitted');
+    else await assert.rejects(send);
+    assert.equal(queue.queueCalls().length, transport === 'terminal' ? 1 : 0);
+    assert.equal(writesOf(s), 0);
+  }
 });
 
 claudeTest('R3S04: three repeatable final routing reads, zero writes or queue fallback after timeout', async t => {
-  const target = randomUUID(), s = await claudeCallerSetup(t, { threads: [{ id: target, status: { type: 'active' } }], silent: 'thread/turns/list' });
+  const { FrameDecoder } = await import('../lib/ws-jsonrpc.mjs');
+  const target = randomUUID(), s = await claudeCallerSetup(t, { threads: [{ id: target, status: { type: 'active' } }] });
   const queue = await fakeQueue(t), context = { ...s.context, queue: queue.queue };
+  // Deliver the initial routing proof, then withhold every final read response.
+  let answers = 0;
+  const push = FrameDecoder.prototype.push;
+  t.mock.method(FrameDecoder.prototype, 'push', function (chunk) {
+    return push.call(this, chunk).filter(event => {
+      if (event.type === 'text' && JSON.parse(event.text).result?.thread?.id === target) return ++answers === 1;
+      return true;
+    });
+  });
   // Advance a 15 s inquiry timer in fixture time, not the call deadline or a transport write.
   const timer = globalThis.setTimeout;
   t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => timer(fn, ms === 15000 ? 1200 : ms, ...args));
   await assert.rejects(executeBridgeTool('send_to_codex', { thread_id: target, transport: 'terminal', message: 'fixture' }, context),
     e => e.outcome?.reason === 'route_unverified' && e.outcome.delivered === false);
-  assert.equal(s.requests().filter(row => row.method === 'thread/turns/list').length, 3);
-  assert.equal(s.requests().filter(row => ['turn/start','turn/steer'].includes(row.method)).length, 0);
+  assert.equal(countOf(s, 'thread/read'), 4);
+  assert.equal(writesOf(s), 0);
   assert.equal(queue.queueCalls().length, 0);
 });
 
 claudeTest('R3S04: a late final read followed by notLoaded never queues the message', async t => {
   const { FrameDecoder } = await import('../lib/ws-jsonrpc.mjs');
   const target = randomUUID(), active = { type: 'active' };
-  const s = await claudeCallerSetup(t, { threads: [{ id: target, statusByRead: [active, active, { type: 'notLoaded' }], turns: [{ id: 'fixture-turn', status: 'inProgress' }] }] });
-  const queue = await fakeQueue(t); let tick = performance.now(); t.mock.method(performance, 'now', () => tick);
+  const s = await claudeCallerSetup(t, { threads: [{ id: target, statusByRead: [active, active, { type: 'notLoaded' }] }] });
+  const queue = await fakeQueue(t); let tick = performance.now(), answers = 0; t.mock.method(performance, 'now', () => tick);
   const push = FrameDecoder.prototype.push;
   t.mock.method(FrameDecoder.prototype, 'push', function (chunk) {
     const events = push.call(this, chunk);
-    if (events.some(e => e.type === 'text' && JSON.parse(e.text).result?.data?.[0]?.id === 'fixture-turn')) tick += 15001;
+    if (events.some(e => e.type === 'text' && JSON.parse(e.text).result?.thread?.id === target) && ++answers === 2) tick += 15001;
     return events;
   });
   await assert.rejects(executeBridgeTool('send_to_codex', { thread_id: target, transport: 'terminal', message: 'fixture' }, { ...s.context, queue: queue.queue }),
     e => e.outcome?.reason === 'route_unverified' && e.outcome.delivered === false);
   assert.equal(s.requests().filter(e => e.method === 'thread/read').length, 3);
-  assert.ok(!s.requests().some(e => e.method === 'turn/start' || e.method === 'turn/steer')); assert.equal(queue.queueCalls().length, 0);
+  assert.equal(writesOf(s), 0); assert.equal(queue.queueCalls().length, 0);
 });
 
-const writesOf = s => s.requests().filter(row => ['turn/start', 'turn/steer'].includes(row.method)).length;
+const writesOf = s => s.requests().filter(row => ['turn/start', 'thread/queue/add'].includes(row.method)).length;
 const countOf = (s, method) => s.requests().filter(row => row.method === method).length;
 
 for (const [label, crash] of [['a nonzero proxy exit', { exitCode: 3 }], ['an abnormal WebSocket close', { closeFrame: [0x88, 2, 0x03, 0xf3] }]]) {
@@ -910,9 +927,6 @@ claudeTest('R4C03: the fresh read is one-time and typed: no second reconnect, no
   const denied = await claudeCallerSetup(t, { threads, crash: { method: 'thread/read', at: [2], closeFrame: [0x88, 2, 0x03, 0xf0] } });
   await assert.rejects(send(denied, { transport: 'terminal' }), e => e.outcome?.reason === 'access_denied');
   assert.equal(countOf(denied, 'initialize'), 1); assert.equal(writesOf(denied), 0);
-  const partial = await claudeCallerSetup(t, { threads: [{ id: target, status: { type: 'active' } }], crash: { method: 'thread/turns/list', at: [1], exitCode: 3 } });
-  await assert.rejects(send(partial, { transport: 'terminal' }), { reason: 'route_unavailable' });
-  assert.equal(countOf(partial, 'initialize'), 1, 'a thread answer already arrived on the kept proxy'); assert.equal(writesOf(partial), 0);
   assert.equal(queue.queueCalls().length, 0);
 });
 

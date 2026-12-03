@@ -74,7 +74,7 @@ For a mixed run or rollback, point every process at the **same real private dire
 2. In Codex Desktop, connect through **Settings > Connections > SSH** and open the target chat on that connection. A chat under **This computer** belongs to a different server.
 3. Install with the alias, and use the same alias on later updates: `CLAUDE_CODEX_BRIDGE_SSH_HOST=my-codex-host node scripts/install.mjs`. Marketplace installs must configure this variable themselves.
 
-`list_codex_threads` then lists only that server's loaded idle chats (`source: "ssh"`), and `send_to_codex` accepts only `auto` or `ssh`. Without an alias, macOS refuses Codex discovery and sends with `setup_incomplete`; it never falls back to a local route. The alias is visible to the models as `host_id: "ssh:<alias>"` in results and saved deliveries, so pick a neutral name. The target must be loaded and idle. The bridge never resumes or creates threads, never falls back to a local route, and never retries a submitted turn. Transport security is described in [SECURITY.md](SECURITY.md).
+`list_codex_threads` lists the pinned server's loaded idle and working chats (`source: "ssh"`). Send to either with an ordinary `send_to_codex` call. Both `auto` and `ssh` use that server. A missing alias returns `setup_incomplete`. The alias is visible as `host_id: "ssh:<alias>"` in results and saved deliveries, so pick a neutral name. Open the target on that connection before sending. [Transport security](SECURITY.md)
 
 ### Receive Codex messages in Claude
 
@@ -87,6 +87,8 @@ The receiver submits with the bridge plugin named as the source; it does not cha
 When the selected window has no active bridge receiver, the bridge uses Claude's native inbox. This includes older installations and `claude -p` sessions. The native inbox can hold a message after a successful write. If the bridge reports an uncertain delivery, inspect the recipient and `list_deliveries` before sending again.
 
 ## Usage
+
+Send once to the intended chat, even while it is working. The receiving client can incorporate accepted input into ongoing work or process it later. Codex’s app-server accepts ordinary follow-ups during a turn. When review or compaction explicitly refuses input, the bridge uses the same server’s native queue if available. Messages sent through a tool follow the client API’s scheduling rules. The Desktop composer’s Enter/Tab preference applies to typed messages.
 
 | Tool | Purpose |
 | --- | --- |
@@ -118,7 +120,7 @@ Incoming messages name their verified source, so a reply is just another `send_*
 - `desktop`: Desktop app-tools only, on the local host: discovery skips rows of other hosts, and every send names `hostId: "local"`. A Desktop build without a host-aware message tool can still list local chats but cannot accept a send. A native access denial stops the attempt; the bridge does not try a different carrier.
 - `terminal`: the daemon for loaded conversations; `codex queue` for unloaded ones or when the daemon is unavailable. The queue delivers to an open session or holds the message until the session reopens. Queued text, including the bridge's peer notice, must fit in 16,000 UTF-16 units and contain no NUL; the destination must be a UUID. A length refusal reports the excess for the formatted text in UTF-16 units. IDs the daemon does not know are refused.
 
-Terminal messages arrive as a user turn wrapped in a peer notice; a send may steer a session’s active turn. Wait to send if the user does not want it affected. The bridge never starts the daemon. Set `CLAUDE_CODEX_BRIDGE_DAEMON=off` to disable the daemon and queue routes, and `CLAUDE_CODEX_BRIDGE_CODEX_BIN` to the path of `codex.exe` if it is not found on `PATH` or through an npm, pnpm, or Volta shim.
+The terminal receives bridge text as input with a peer notice, including while it is working. Set `CLAUDE_CODEX_BRIDGE_DAEMON=off` to disable the daemon and queue routes, and `CLAUDE_CODEX_BRIDGE_CODEX_BIN` to the path of `codex.exe` if it is not found on `PATH` or through an npm, pnpm, or Volta shim.
 
 ## Troubleshooting
 

@@ -3,37 +3,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
-import { createHash, randomUUID } from 'node:crypto';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
-import { canonicalClaudeSocket } from '../lib/claude-sessions.mjs';
 import { publishCodexHost } from '../lib/codex-host.mjs';
 import { prepareInstallation } from '../scripts/install.mjs';
 import { nativeFixture, mockPipe, encodeFrame, messageTool } from './native-helpers.mjs';
 import { fakeDaemon, fakeQueue } from './codex-daemon-helpers.mjs';
-import { sshFixture } from './ssh-helpers.mjs';
+import { sshActor as actor, sshFixture } from './ssh-helpers.mjs';
 
 const mac = { skip: !['win32', 'darwin'].includes(process.platform) && 'Requires native Windows or macOS caller identity.' };
 const targetId = '01a13000-abcd-7000-8000-000000000001';
-const processStart = process.platform === 'win32' ? '133700000000000000' : 'Thu Oct  8 02:03:04 2026';
-
-async function actor(t, { alias = 'codex-test-host', platform = 'darwin' } = {}) {
-  const setup = await nativeFixture(t), sessionId = randomUUID();
-  const registryDir = path.join(setup.root, 'sessions'); fs.mkdirSync(registryDir);
-  const windows = process.platform === 'win32';
-  const socketPath = windows ? `\\\\.\\pipe\\LOCAL\\cc-msg-${randomUUID().replaceAll('-', '')}` : `/tmp/bridge-caller-${randomUUID()}.sock`;
-  const pidDomain = windows ? `win32:${os.hostname().toLowerCase()}` : 'darwin';
-  fs.writeFileSync(path.join(registryDir, `${process.pid}.json`), JSON.stringify({ pid: process.pid,
-    sessionId, entrypoint: 'claude-desktop', procStart: processStart, pidDomain, messagingSocketPath: socketPath,
-    cwd: setup.cwd, name: 'Verified test caller', version: '2.1.295', status: 'idle' }));
-  const hash = createHash('sha256').update(canonicalClaudeSocket(socketPath)).digest('hex');
-  fs.writeFileSync(path.join(registryDir, `${process.pid}.${hash}.key`), JSON.stringify({ peerToken: '1'.repeat(32), pidDomain,
-    ...(windows ? { procStartFt: processStart } : { procStart: processStart }) }));
-  const processProbe = async pid => pid === process.pid ? { start: processStart } : { missing: true };
-  return { ...setup, sessionId, context: { platform, registryDir, stateDir: setup.stateDir, parentPid: process.pid, processProbe,
-    env: { CLAUDE_CODE_MESSAGING_SOCKET: socketPath, ...(alias ? { CLAUDE_CODEX_BRIDGE_SSH_HOST: alias } : {}) } } };
-}
-
 async function localCandidates(t, setup, threadId = targetId) {
   const daemon = await fakeDaemon(t, { threads: [{ id: threadId, originator: 'codex-tui' }] });
   const queue = await fakeQueue(t);
@@ -85,27 +63,29 @@ test('macOS MCP send uses SSH without an app-tools registry and records verified
   assert.equal(fixture.requests.filter(r => r.method === 'turn/start').length, 1);
 });
 
-test('macOS MCP SSH failures retain uncertain status and block same-id replacement', mac, async t => {
-  const setup = await actor(t), fixture = sshFixture({ dropTurn: true, loaded: [targetId] });
+test('a lost SSH receipt for a busy chat remains uncertain and blocks a same-ID retry on every route', mac, async t => {
+  const setup = await actor(t), fixture = sshFixture({ status: 'active', dropTurn: true, loaded: [targetId] });
   const local = await localCandidates(t, setup);
   const context = { ...local.context, sshSpawn: fixture.spawnImpl };
   const args = { thread_id: targetId, message: 'One message', message_id: 'mac-ssh-uncertain' };
   await assert.rejects(executeBridgeTool('send_to_codex', args, context), e => e.deliveryUnknown);
   const status = await executeBridgeTool('list_deliveries', {}, context);
   assert.equal(status.deliveries[0].status, 'uncertain');
-  await assert.rejects(executeBridgeTool('send_to_codex', args, context), /uncertain delivery/);
-  assert.equal(fixture.requests.filter(r => r.method === 'turn/start').length, 1);
+  await assert.rejects(executeBridgeTool('send_to_codex', { ...args, retry_failed: true }, context), /uncertain delivery/);
+  assert.equal(fixture.acceptedTurns.length, 1);
+  assert.equal(fixture.requests.filter(r => r.method.startsWith('turn/')).length, 1);
   local.assertUntouched();
 });
 
-test('a configured SSH route lists and sends only through its pinned host despite a matching local UUID', mac, async t => {
-  const setup = await actor(t), fixture = sshFixture({ loaded: [targetId] });
+test('default discovery and SSH sends reach an active chat on its pinned host despite a matching local UUID', mac, async t => {
+  const setup = await actor(t), fixture = sshFixture({ status: 'active', loaded: [targetId] });
   const local = await localCandidates(t, setup);
   const context = { ...local.context, sshSpawn: fixture.spawnImpl };
   const listing = await executeBridgeTool('list_codex_threads', {}, context);
   assert.deepEqual(listing.warnings, []);
   assert.equal(listing.threads.length, 1);
   assert.equal(listing.threads[0].thread_id, targetId);
+  assert.equal(listing.threads[0].status, 'active');
   assert.equal(listing.threads[0].source, 'ssh');
   assert.equal(listing.threads[0].host_id, 'ssh:codex-test-host');
   for (const transport of ['auto', 'ssh']) {
@@ -262,13 +242,12 @@ test('macOS invalid SSH route fails closed without private-socket fallback', mac
   local.assertUntouched();
 });
 
-test('macOS doctor does not advertise send readiness when only active chats are loaded', mac, async t => {
+test('macOS doctor recognizes a host with only active chats without submitting input', mac, async t => {
   const setup = await actor(t), fixture = sshFixture({ status: 'active' });
   const result = await executeBridgeTool('bridge_doctor', {}, { ...setup.context, sshSpawn: fixture.spawnImpl });
-  assert.ok(result.checks.some(c => c.name === 'codex_context' && c.status === 'warning'));
-  assert.equal(result.ready, false);
+  assert.ok(result.checks.some(c => c.name === 'codex_context' && c.status === 'pass'));
   assert.equal(Object.hasOwn(result, 'diagnosis'), false);
-  assert.ok(!fixture.requests.some(r => r.method === 'turn/start'));
+  assert.ok(!fixture.requests.some(r => r.method.startsWith('turn/') || r.method === 'thread/resume'));
 });
 
 test('doctor retains the operator action for a refused SSH host key, not a catalog failure', mac, async t => {
@@ -288,13 +267,13 @@ test('macOS doctor reports incompatible SSH discovery without inferring a send b
   assert.ok(!fixture.requests.some(r => r.method === 'turn/start' || r.method === 'thread/resume'));
 });
 
-test('SSH doctor finds an idle conversation after the first busy conversation and never probes local transports', mac, async t => {
-  const setup = await actor(t), fixture = sshFixture({ loaded: ['busy-first', 'idle-second'], statuses: { 'busy-first': 'active', 'idle-second': 'idle' } });
+test('SSH doctor finds a busy conversation after an unavailable one and never probes local transports', mac, async t => {
+  const setup = await actor(t), fixture = sshFixture({ loaded: ['closed-first', 'busy-second'], statuses: { 'closed-first': 'notLoaded', 'busy-second': 'active' } });
   const local = await localCandidates(t, setup);
   const result = await executeBridgeTool('bridge_doctor', {}, { ...local.context, sshSpawn: fixture.spawnImpl });
   assert.ok(result.checks.some(c => c.name === 'codex_context' && c.status === 'pass'));
-  assert.ok(fixture.requests.some(r => r.method === 'thread/read' && r.params.threadId === 'idle-second'));
-  assert.ok(!fixture.requests.some(r => r.method === 'turn/start' || r.method === 'thread/resume'));
+  assert.ok(fixture.requests.some(r => r.method === 'thread/read' && r.params.threadId === 'busy-second'));
+  assert.ok(!fixture.requests.some(r => r.method.startsWith('turn/') || r.method === 'thread/resume'));
   local.assertUntouched();
 });
 

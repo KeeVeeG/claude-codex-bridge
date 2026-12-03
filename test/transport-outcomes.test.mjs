@@ -55,7 +55,7 @@ async function desktop(t, actor, mutationReply) {
 const send = (context, messageId, transport = 'auto') => executeBridgeTool('send_to_codex', {
   thread_id: target, message: 'Transport fixture input', message_id: messageId, transport,
 }, context);
-const mutations = requests => requests.filter(({ method }) => /^turn\/(start|steer)$/.test(method))
+const mutations = requests => requests.filter(({ method }) => ['turn/start', 'thread/queue/add'].includes(method))
   .map(({ method, params }) => [method, params.threadId]);
 
 async function settled(context, id, expected, sendAttempt = send(context, id)) {
@@ -71,23 +71,42 @@ async function settled(context, id, expected, sendAttempt = send(context, id)) {
 const uncertain = { delivered: 'unknown', reason: 'delivery_unconfirmed', retry: 'inspect' };
 const unavailable = { delivered: false, reason: 'target_unavailable', retry: 'after_fix' };
 
-for (const turnKind of ['review', 'compact']) {
-  test(`K02: a verified ${turnKind} steer refusal is retryable as busy, never a new turn`, nativeOnly, async t => {
+for (const turnKind of ['Review', 'Compact']) {
+  test(`K02: a verified ${turnKind} refusal queues the input in the same Codex app-server`, nativeOnly, async t => {
     const caller = await actor(t), app = await desktop(t, caller), queue = await fakeQueue(t);
-    const data = { codexErrorInfo: { activeTurnNotSteerable: { turnKind } } };
-    const daemon = await fakeDaemon(t, { threads: [{ id: target, status: { type: 'active' },
-      turns: [{ id: 'running-turn', status: 'inProgress' }], becomesIdleAfterSteer: true }],
-    errors: { 'turn/steer': { code: -32600, message: 'Active turn is not steerable', data } } });
+    const daemon = await fakeDaemon(t, { threads: [{ id: target, status: { type: 'active' } }],
+      errors: { 'turn/start': { code: -32603, message: `failed to submit turn input: ActiveTurnNotSteerable { turn_kind: ${turnKind} }` } } });
     const context = { ...caller.context, daemon: daemon.daemon, queue: queue.queue };
-    let detail;
-    const attempt = send(context, 'busy', 'terminal').catch(error => { detail = error.rpcData; throw error; });
-    await settled(context, 'busy', { delivered: false, reason: 'target_busy', retry: 'same_id' }, attempt);
-    assert.deepEqual(detail, data);
-    assert.deepEqual(mutations(daemon.requests()), [['turn/steer', target]]);
+    assert.equal((await send(context, 'busy')).delivery.status, 'submitted');
+    assert.equal((await send(context, 'busy')).outcome.reason, 'already_submitted');
+    assert.deepEqual(mutations(daemon.requests()), [['turn/start', target], ['thread/queue/add', target]]);
+    const writes = daemon.requests().filter(({ method }) => ['turn/start', 'thread/queue/add'].includes(method));
+    assert.deepEqual(writes[1].params, writes[0].params);
     assert.deepEqual(app.messages, []);
     assert.deepEqual(queue.queueCalls(), []);
   });
 }
+
+test('a Codex build without native queue support records a confirmed review refusal as unwritten', nativeOnly, async t => {
+  const caller = await actor(t);
+  const daemon = await fakeDaemon(t, { threads: [{ id: target, status: { type: 'active' } }], errors: {
+    'turn/start': { code: -32603, message: 'failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Review }' },
+    'thread/queue/add': { code: -32601, message: 'method not found' },
+  } });
+  const context = { ...caller.context, daemon: daemon.daemon };
+  await settled(context, 'noqueue', { delivered: false, reason: 'target_busy', retry: 'same_id' });
+  assert.deepEqual(mutations(daemon.requests()), [['turn/start', target], ['thread/queue/add', target]]);
+});
+
+test('a diagnostic mentioning a non-steerable turn does not prove that the input was refused', nativeOnly, async t => {
+  const caller = await actor(t);
+  const daemon = await fakeDaemon(t, { threads: [{ id: target, status: { type: 'active' } }], errors: {
+    'turn/start': { code: -32603, message: 'failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Review }; state unknown' },
+  } });
+  const context = { ...caller.context, daemon: daemon.daemon };
+  await settled(context, 'unknown', uncertain);
+  assert.deepEqual(mutations(daemon.requests()), [['turn/start', target]]);
+});
 
 test('X01: Desktop ignores a same-ID server request, then honors a verified dispatcher refusal', nativeOnly, async t => {
   const caller = await actor(t);

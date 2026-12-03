@@ -22,7 +22,7 @@ test('issue #1: Claude adapter retains the bypass peer envelope, auth order, Uni
   const envelope = pipe.messages[1].message;
   assert.equal(envelope.type, 'user');
   assert.equal(envelope.uuid, response.messageId);
-  assert.equal(envelope.priority, 'next');
+  assert.equal(Object.hasOwn(envelope, 'priority'), false, 'the receiving client assigns its input priority');
   assert.equal(envelope.message.role, 'user');
   assert.equal(envelope.message.content,
     `<cross-session-message from-name="Codex desktop bridge" from-mode="bypass">\n${message}\n</cross-session-message>`);

@@ -1,6 +1,11 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { canonicalClaudeSocket } from '../lib/claude-sessions.mjs';
+import { nativeFixture } from './native-helpers.mjs';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 
 function frame(data, opcode = 1, fin = true) {
@@ -17,7 +22,7 @@ function frame(data, opcode = 1, fin = true) {
 // masked frames and RPCs while replacing only the external SSH subprocess.
 export function sshFixture({ status = 'idle', handshake = 'valid', dropTurn = false,
   rpcError = false, fragmented = false, malformedTurn = false, silent = false,
-  loaded = ['target-thread'], onTurn, thread = {}, collidingRequests = false,
+  loaded = ['target-thread'], onTurn, thread = {}, collidingRequests = false, queueResult,
   historyBytes = 0, unloadAfterRead = false, statuses = {}, turnSuffix, closeAfterRead = false } = {}) {
   const requests = [], launches = [], children = [], acceptedTurns = [], pongs = [];
   function spawnImpl(command, args, options) {
@@ -63,7 +68,7 @@ export function sshFixture({ status = 'idle', handshake = 'valid', dropTurn = fa
         if (opcode !== 1) continue;
         const request = JSON.parse(payload.toString()); requests.push(request);
         if (request.id === undefined) continue;
-        let result;
+        let result, error;
         if (request.method === 'initialize') result = { userAgent: 'codex-test', platformFamily: 'unix', platformOs: 'macos' };
         else if (request.method === 'thread/loaded/list') result = { data: loaded, nextCursor: null };
         else if (request.method === 'thread/read' || request.method === 'thread/resume') {
@@ -80,13 +85,17 @@ export function sshFixture({ status = 'idle', handshake = 'valid', dropTurn = fa
         }
         else if (request.method === 'turn/start') {
           onTurn?.(request, child);
-          if (!rpcError && !unloaded) acceptedTurns.push(request);
+          if (unloaded) error = { code: -32600, message: 'thread not found' };
+          else if (rpcError) error = rpcError === true ? { code: -32000, message: 'Request failed' } : rpcError;
+          if (!error) acceptedTurns.push(request);
           if (dropTurn) { queueMicrotask(() => child.stdout.end()); return; }
-          result = malformedTurn ? {} : { turn: { id: 'accepted-turn', status: 'inProgress', items: [], error: null } };
+          const turnId = (statuses[request.params.threadId] ?? status) === 'active' ? 'running-turn' : 'accepted-turn';
+          result = malformedTurn ? {} : { turn: { id: turnId, status: 'inProgress', items: [], error: null } };
+        } else if (request.method === 'thread/queue/add') {
+          result = queueResult ?? { queuedSubmission: { id: 'queued-input', input: request.params.input,
+            clientUserMessageId: request.params.clientUserMessageId } };
         } else assert.fail(`Unexpected RPC ${request.method}`);
-        const value = request.method === 'turn/start' && unloaded ? { id: request.id, error: { code: -32600, message: 'thread not found' } }
-          : request.method === 'turn/start' && rpcError ? { id: request.id, error: { code: -32000, message: 'Request failed' } }
-          : { id: request.id, result };
+        const value = error ? { id: request.id, error } : { id: request.id, result };
         if (collidingRequests) child.stdout.write(frame(JSON.stringify({ id: request.id,
           method: 'item/commandExecution/requestApproval', params: { threadId: 'unrelated-thread' } })));
         const bytes = Buffer.from(JSON.stringify(value));
@@ -104,4 +113,23 @@ export function sshFixture({ status = 'idle', handshake = 'valid', dropTurn = fa
     return child;
   }
   return { spawnImpl, requests, launches, children, acceptedTurns, pongs };
+}
+
+const processStart = process.platform === 'win32' ? '133700000000000000' : 'Thu Oct  8 02:03:04 2026';
+
+export async function sshActor(t, { alias = 'codex-test-host', platform = 'darwin' } = {}) {
+  const setup = await nativeFixture(t), sessionId = randomUUID();
+  const registryDir = path.join(setup.root, 'sessions'); fs.mkdirSync(registryDir);
+  const windows = process.platform === 'win32';
+  const socketPath = windows ? `\\\\.\\pipe\\LOCAL\\cc-msg-${randomUUID().replaceAll('-', '')}` : `/tmp/bridge-caller-${randomUUID()}.sock`;
+  const pidDomain = windows ? `win32:${os.hostname().toLowerCase()}` : 'darwin';
+  fs.writeFileSync(path.join(registryDir, `${process.pid}.json`), JSON.stringify({ pid: process.pid,
+    sessionId, entrypoint: 'claude-desktop', procStart: processStart, pidDomain, messagingSocketPath: socketPath,
+    cwd: setup.cwd, name: 'Verified test caller', version: '2.1.295', status: 'idle' }));
+  const hash = createHash('sha256').update(canonicalClaudeSocket(socketPath)).digest('hex');
+  fs.writeFileSync(path.join(registryDir, `${process.pid}.${hash}.key`), JSON.stringify({ peerToken: '1'.repeat(32), pidDomain,
+    ...(windows ? { procStartFt: processStart } : { procStart: processStart }) }));
+  const processProbe = async pid => pid === process.pid ? { start: processStart } : { missing: true };
+  return { ...setup, sessionId, context: { platform, registryDir, stateDir: setup.stateDir, parentPid: process.pid, processProbe,
+    env: { CLAUDE_CODE_MESSAGING_SOCKET: socketPath, ...(alias ? { CLAUDE_CODEX_BRIDGE_SSH_HOST: alias } : {}) } } };
 }

@@ -14,6 +14,7 @@ test('openDaemon completes the WebSocket upgrade, initializes, and answers reque
   const result = await connection.request('thread/list', { limit: 5 });
   assert.equal(result.data[0].id, 'a');
   assert.deepEqual(setup.requests().map(entry => entry.method), ['initialize', 'initialized', 'thread/list']);
+  assert.deepEqual(setup.requests()[0].params.capabilities, { experimentalApi: true });
 });
 
 test('a JSON-RPC error rejects with its code and message and is not delivery-unknown for reads', async t => {
@@ -171,20 +172,21 @@ test('daemon reads use canonical UUID identity and still reject a different UUID
   await assert.rejects(() => readTerminalThread(wrongThread, uuid), /different thread/);
 });
 
-test('daemon sends normalize UUIDs for idle, active, and stale-steer fallback requests', async t => {
+test('the daemon takes ordinary input in idle and active threads without reading their turns', async t => {
   const uuid = '01A13000-ABCD-7000-8000-000000000002';
-  for (const state of ['idle', 'active', 'stale']) {
-    const setup = await fakeDaemon(t, { threads: [{ id: uuid.toLowerCase(), originator: 'Codex Desktop',
-      status: { type: state === 'idle' ? 'idle' : 'active' }, turns: [{ id: 'turn-live', status: 'inProgress' }],
-      becomesIdleAfterSteer: state === 'stale' }],
-    ...(state === 'stale' ? { errors: { 'turn/steer': { code: -32600, message: 'no active turn to steer' } } } : {}) });
+  const id = uuid.toLowerCase();
+  for (const status of ['idle', 'active']) {
+    const setup = await fakeDaemon(t, { threads: [{ id, originator: 'Codex Desktop', status: { type: status } }] });
     const connection = await openDaemon({ ...setup.daemon });
     t.after(() => connection.close());
-    const result = await sendToTerminalThread(connection, { threadId: uuid, text: 'hello', messageId: `m-${state}` });
-    assert.equal(result.method, state === 'active' ? 'turn/steer' : 'turn/start');
-    const threadRequests = setup.requests().filter(entry => entry.params?.threadId !== undefined);
-    assert.ok(threadRequests.length > 1);
-    assert.ok(threadRequests.every(entry => entry.params.threadId === uuid.toLowerCase()));
+    const messageId = `m-${status}`;
+    const result = await sendToTerminalThread(connection, { threadId: uuid, text: 'hello', messageId });
+    assert.deepEqual(result, { method: 'turn/start', turnId: status === 'active' ? 'turn-running' : 'turn-started' });
+    const requests = setup.requests().filter(entry => entry.params?.threadId !== undefined);
+    assert.deepEqual(requests, [
+      { method: 'thread/read', params: { threadId: id, includeTurns: false } },
+      { method: 'turn/start', params: { threadId: id, input: [{ type: 'text', text: 'hello' }], clientUserMessageId: messageId } },
+    ]);
   }
 });
 
@@ -293,117 +295,6 @@ test('the version check honors the kill switch from the process environment but 
     args: ['-e', "console.log(JSON.stringify({cliVersion:'1',appServerVersion:'2'}))"] }), { cli: '1', server: '2' });
 });
 
-const busyThreads = [
-  { id: 'busy-turn', originator: 'codex-tui', status: { type: 'active' }, turns: [{ id: 'turn-a', status: 'completed' }, { id: 'turn-b', status: 'inProgress' }] },
-  { id: 'busy-noturn', originator: 'codex-tui', status: { type: 'active' }, turns: [{ id: 'turn-a', status: 'completed' }] },
-];
-
-test('a busy session created in Desktop is steered with the active turn id and no other parameters', async t => {
-  const setup = await fakeDaemon(t, { threads: busyThreads.map(thread => ({ ...thread, originator: 'Codex Desktop' })) });
-  const connection = await openDaemon({ ...setup.daemon });
-  t.after(() => connection.close());
-  const result = await sendToTerminalThread(connection, { threadId: 'busy-turn', text: 'hello', messageId: 'm-steer' });
-  assert.deepEqual(result, { method: 'turn/steer', turnId: 'turn-b' });
-  const steer = setup.requests().find(entry => entry.method === 'turn/steer');
-  assert.deepEqual(steer.params, { threadId: 'busy-turn', expectedTurnId: 'turn-b', input: [{ type: 'text', text: 'hello' }] });
-  assert.equal(setup.requests().some(entry => entry.method === 'turn/start'), false);
-  const lists = setup.requests().filter(entry => entry.method === 'thread/turns/list');
-  assert.equal(lists.length, 1);
-  assert.deepEqual(lists[0].params, { threadId: 'busy-turn', limit: 1 });
-  assert.equal(setup.requests().some(entry => entry.method === 'thread/read' && entry.params?.includeTurns === true), false);
-});
-
-test('the running turn of a long busy session is found with a single bounded turn-list read', async t => {
-  const turns = Array.from({ length: 60 }, (_, index) => ({ id: `turn-${index}`, status: 'completed' }));
-  turns.push({ id: 'turn-last', status: 'inProgress' });
-  const setup = await fakeDaemon(t, { threads: [{ id: 'long', originator: 'codex-tui', status: { type: 'active' }, turns }] });
-  const connection = await openDaemon({ ...setup.daemon });
-  t.after(() => connection.close());
-  const result = await sendToTerminalThread(connection, { threadId: 'long', text: 'hello', messageId: 'm-long' });
-  assert.deepEqual(result, { method: 'turn/steer', turnId: 'turn-last' });
-  assert.equal(setup.requests().find(entry => entry.method === 'turn/steer').params.expectedTurnId, 'turn-last');
-  const lists = setup.requests().filter(entry => entry.method === 'thread/turns/list');
-  assert.equal(lists.length, 1);
-  assert.equal(lists[0].params.limit, 1);
-});
-
-test('a busy session with no identifiable active turn is refused before any write', async t => {
-  const setup = await fakeDaemon(t, { threads: busyThreads });
-  const connection = await openDaemon({ ...setup.daemon });
-  t.after(() => connection.close());
-  await assert.rejects(() => sendToTerminalThread(connection, { threadId: 'busy-noturn', text: 'x', messageId: 'm' }),
-    error => /busy/.test(error.message) && !error.deliveryUnknown);
-  assert.equal(setup.requests().some(entry => /turn\/(start|steer)/.test(entry.method)), false);
-});
-
-test('a stale steer falls back to exactly one turn/start only when the thread has gone idle', async t => {
-  const stale = { code: -32600, message: 'no active turn to steer' };
-  const idle = await fakeDaemon(t, { threads: [{ id: 'race', originator: 'codex-tui', status: { type: 'active' },
-    turns: [{ id: 'turn-x', status: 'inProgress' }], becomesIdleAfterSteer: true }], errors: { 'turn/steer': stale } });
-  const connection = await openDaemon({ ...idle.daemon });
-  t.after(() => connection.close());
-  const result = await sendToTerminalThread(connection, { threadId: 'race', text: 'x', messageId: 'm-race' });
-  assert.equal(result.method, 'turn/start');
-  assert.equal(idle.requests().filter(entry => entry.method === 'turn/start').length, 1);
-});
-
-test('a steer rejected for a turn-id mismatch is stale and falls back to exactly one turn/start only when the thread is now idle', async t => {
-  const mismatch = { code: -32600, message: 'expected active turn id `turn-x` but found `turn-y`' };
-  const idle = await fakeDaemon(t, { threads: [{ id: 'mismatch', originator: 'codex-tui', status: { type: 'active' },
-    turns: [{ id: 'turn-x', status: 'inProgress' }], becomesIdleAfterSteer: true }], errors: { 'turn/steer': mismatch } });
-  const connection = await openDaemon({ ...idle.daemon });
-  t.after(() => connection.close());
-  const result = await sendToTerminalThread(connection, { threadId: 'mismatch', text: 'x', messageId: 'm-mismatch' });
-  assert.equal(result.method, 'turn/start');
-  assert.equal(idle.requests().filter(entry => entry.method === 'turn/start').length, 1);
-});
-
-test('an internal error that merely mentions an expected turn is never treated as a stale steer', async t => {
-  const setup = await fakeDaemon(t, { threads: [{ id: 'internal', originator: 'codex-tui', status: { type: 'active' },
-    turns: [{ id: 'turn-x', status: 'inProgress' }], becomesIdleAfterSteer: true }],
-  errors: { 'turn/steer': { code: -32603, message: 'internal error: expected turn state was corrupt' } } });
-  const connection = await openDaemon({ ...setup.daemon });
-  t.after(() => connection.close());
-  await assert.rejects(() => sendToTerminalThread(connection, { threadId: 'internal', text: 'x', messageId: 'm' }),
-    error => error.deliveryUnknown === true);
-  assert.equal(setup.requests().some(entry => entry.method === 'turn/start'), false);
-});
-
-test('a stale steer on a thread that is still busy fails without delivery and without a fallback', async t => {
-  const setup = await fakeDaemon(t, { threads: [{ id: 'still', originator: 'codex-tui', status: { type: 'active' },
-    turns: [{ id: 'turn-x', status: 'inProgress' }] }], errors: { 'turn/steer': { code: -32600, message: 'no active turn to steer' } } });
-  const connection = await openDaemon({ ...setup.daemon });
-  t.after(() => connection.close());
-  await assert.rejects(() => sendToTerminalThread(connection, { threadId: 'still', text: 'x', messageId: 'm' }),
-    error => /changed turns/.test(error.message) && !error.deliveryUnknown);
-  assert.equal(setup.requests().some(entry => entry.method === 'turn/start'), false);
-});
-
-test('a stale steer cannot start a turn when the reread returns a different or unloaded thread', async () => {
-  for (const current of [
-    { id: 'different-thread', status: { type: 'idle' } },
-    { id: 'selected', status: { type: 'notLoaded' } },
-    null,
-  ]) {
-    const calls = [];
-    let reads = 0;
-    const connection = { async request(method, params) {
-      calls.push({ method, params });
-      if (method === 'thread/read') return { thread: ++reads === 1
-        ? { id: 'selected', originator: 'Codex Desktop', status: { type: 'active' } } : current };
-      if (method === 'thread/turns/list') return { data: [{ id: 'turn-1', status: 'inProgress' }] };
-      if (method === 'turn/steer') throw Object.assign(new Error('no active turn to steer'),
-        { rpcCode: -32600, rpcMessage: 'no active turn to steer' });
-      assert.fail(`Unexpected mutation: ${method}`);
-    } };
-    await assert.rejects(() => sendToTerminalThread(connection, { threadId: 'selected', text: 'x', messageId: 'm' }),
-      error => /different thread|no longer loaded|unsupported thread read/.test(error.message) && !error.deliveryUnknown);
-    assert.equal(reads, 2);
-    assert.equal(calls.filter(entry => entry.method === 'turn/steer').length, 1);
-    assert.equal(calls.some(entry => entry.method === 'turn/start'), false);
-  }
-});
-
 test('a codex.cmd shim is refused with a clear message instead of throwing from spawn', async t => {
   const fixture = await nativeFixture(t);
   const shim = path.join(fixture.root, 'codex.cmd');
@@ -412,17 +303,6 @@ test('a codex.cmd shim is refused with a clear message instead of throwing from 
   await assert.rejects(() => openDaemon({ env }),
     error => error instanceof DaemonUnavailableError && /must point to a native Codex \.exe/.test(error.message));
   assert.equal(await readDaemonVersions({ env }), null);
-});
-
-test('an oversize running-turn read while steering is refused cleanly before any write', async t => {
-  const huge = 'x'.repeat(9 * 1024 * 1024);
-  const setup = await fakeDaemon(t, { threads: [{ id: 'huge', originator: 'codex-tui', status: { type: 'active' },
-    turns: [{ id: 'turn-h', status: 'inProgress', items: huge }] }] });
-  const connection = await openDaemon({ ...setup.daemon });
-  t.after(() => connection.close());
-  await assert.rejects(() => sendToTerminalThread(connection, { threadId: 'huge', text: 'x', messageId: 'm' }),
-    error => /exceeds the transport limit/.test(error.message) && error.reason === 'target_busy' && !error.deliveryUnknown);
-  assert.equal(setup.requests().some(entry => /turn\/(start|steer)/.test(entry.method)), false);
 });
 
 test('terminal titles are collapsed to one line and capped at 200 characters', async t => {
@@ -441,13 +321,13 @@ test('proxy stderr never reaches the unreachable message', async t => {
     error => error instanceof DaemonUnavailableError && /not reachable/.test(error.message) && !/secret|Users/.test(error.message));
 });
 
-test('a connection lost after turn/steer was written is delivery-unknown and never falls back to turn/start', async t => {
-  const setup = await fakeDaemon(t, { threads: busyThreads, dropAfter: 'turn/steer' });
+test('an unconfirmed send into an active turn never issues a second mutation', async t => {
+  const setup = await fakeDaemon(t, { threads, dropAfter: 'turn/start' });
   const connection = await openDaemon({ ...setup.daemon });
   t.after(() => connection.close());
-  await assert.rejects(() => sendToTerminalThread(connection, { threadId: 'busy-turn', text: 'x', messageId: 'm' }),
+  await assert.rejects(() => sendToTerminalThread(connection, { threadId: 'busy-1', text: 'x', messageId: 'm' }),
     error => error.deliveryUnknown === true);
-  assert.equal(setup.requests().some(entry => entry.method === 'turn/start'), false);
+  assert.deepEqual(setup.requests().map(entry => entry.method), ['initialize', 'initialized', 'thread/read', 'turn/start']);
 });
 
 test('a notLoaded thread is refused with TerminalNotLoadedError before any write', async t => {

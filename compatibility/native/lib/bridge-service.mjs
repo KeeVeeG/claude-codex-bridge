@@ -17,7 +17,7 @@ import { publishCodexHost, getCodexHosts } from './codex-host.mjs';
 import { canonicalLocalSocket, localSocketPresence } from './local-socket.mjs';
 import { defaultStateDir, ledgerAt, ownerId } from './store.mjs';
 import { createSession, lookupMessage, recordMessage, finishMessage, listMessages, retainSettlement, checkSettlementCapacity, repairSettlement } from './call-store.mjs';
-import { openDaemon, listTerminalThreads, readDaemonVersions, readTerminalThread, readTerminalPlan, writeTerminalPlan, normalizeCodexThreadId,
+import { openDaemon, listTerminalThreads, readDaemonVersions, readTerminalThread, readTerminalPlan, submitAppServerInput, normalizeCodexThreadId,
   queueToTerminalThread, queueRefusal, queueTargetRefusal, TerminalNotLoadedError, DaemonUnavailableError, NOT_RUNNING_MESSAGE, ABNORMAL_CLOSE } from './codex-daemon.mjs';
 import { codexPeerContent, collaboratorNotice, quoted } from './codex-peer.mjs';
 import { validateSshHostAlias } from './codex-ssh.mjs';
@@ -445,10 +445,10 @@ async function doctorCodexChecks(config, who, signal) {
     try {
       const chats = await listCodexChats({ ...ssh, limit: 50, signal, timeoutMs: 6000 });
       add('codex_tools', 'pass', 'The configured SSH host accepts public app-server discovery.');
-      found.acceptedContext = chats.some(chat => chat.status === 'idle');
+      found.acceptedContext = chats.length > 0;
       add('codex_context', found.acceptedContext ? 'pass' : 'warning', found.acceptedContext
-        ? 'The configured SSH host has a loaded idle chat.'
-        : 'No idle chat was found in the bounded loaded-chat catalog.', 'target_unavailable');
+        ? 'The configured SSH host has a loaded chat that can receive messages.'
+        : 'No eligible chat was found in the bounded loaded-chat catalog.', 'target_unavailable');
     } catch (error) {
       throwIfStopped(signal);
       const slow = error.reason === 'route_unverified';
@@ -855,7 +855,7 @@ async function deliver(name, args, context, config, who, held) {
       try {
         if (terminalTarget.queueOnly) throw new TerminalNotLoadedError('The daemon is unavailable for this explicit terminal route.');
         const plan = await terminalPlan(held, config, route.to.id, signal);
-        sent = await writeTerminalPlan(held.connection, plan, { text: peerText, messageId, signal });
+        sent = await submitAppServerInput(held.connection, { ...plan, text: peerText, messageId, signal });
       } catch (error) {
         // Thrown before anything is written, so the queue fallback can never double-deliver. An explicit
         // terminal route also queues when the daemon went away before the input was written (Q03).
@@ -869,7 +869,7 @@ async function deliver(name, args, context, config, who, held) {
       receipt = { status: 'written', method: sent.method, ...(sent.turnId ? { turn_id: sent.turnId } : {}),
         ...(sent.queueId ? { queue_id: sent.queueId } : {}), acknowledged: false };
     } else if (ssh) {
-      const delivered = await sendToCodex({ ...ssh, threadId: route.to.id, message: peerText, signal });
+      const delivered = await sendToCodex({ ...ssh, threadId: route.to.id, message: peerText, messageId, signal });
       receipt = { ...delivered, host_id: route.to.host_id };
     } else {
       const entrypoint = who.endpoint.entrypoint;

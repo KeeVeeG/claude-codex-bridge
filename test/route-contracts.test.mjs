@@ -49,9 +49,9 @@ test('local pins and recent results are deduplicated, host-filtered and independ
 });
 
 test('SSH keeps legal cwd text, disables connection sharing, and lists only sendable targets (U202, X03)', async () => {
-  const fixture = sshFixture({ loaded: ['busy', 'ready'], statuses: { busy: 'active' }, thread: { cwd: '/project/line\nbreak' } });
+  const fixture = sshFixture({ loaded: ['busy', 'ready', 'unloaded'], statuses: { busy: 'active', unloaded: 'notLoaded' }, thread: { cwd: '/project/line\nbreak' } });
   const rows = await listSshCodexChats({ sshHostAlias: 'fixture', spawnImpl: fixture.spawnImpl });
-  assert.deepEqual(rows.map(row => [row.thread_id, row.cwd]), [['ready', '/project/line\nbreak']]);
+  assert.deepEqual(rows.map(row => [row.thread_id, row.cwd]), [['busy', '/project/line\nbreak'], ['ready', '/project/line\nbreak']]);
   assert.ok(fixture.launches[0].args.includes('-oControlMaster=no') && fixture.launches[0].args.includes('-oControlPath=none'));
 });
 
@@ -141,16 +141,6 @@ test('a frame split into small chunks is copied a bounded number of times (Z05)'
   t.mock.restoreAll();
   assert.deepEqual(events, [{ type: 'text', text: payload }]);
   assert.ok(copied < 4 * frame.length, `copied ${copied} bytes for a ${frame.length}-byte frame`);
-});
-
-test('a busy terminal target says the same call can be repeated, and why it is busy (V04)', async () => {
-  const connection = { async request(method) {
-    if (method === 'thread/read') return { thread: { id: 'busy', status: { type: 'active' } } };
-    if (method === 'thread/turns/list') return { data: [{ id: 'finished', status: 'completed' }] };
-    assert.fail(`unexpected ${method}`);
-  } };
-  await assert.rejects(sendToTerminalThread(connection, { threadId: 'busy', text: 'x', messageId: 'm' }),
-    error => error.reason === 'target_busy' && /running turn could not be identified\. Repeat the same call when it is idle/.test(error.message));
 });
 
 test('IDs are shown with formatting controls neutralised and a quoted header cannot pass for the bridge line (M02, M03)', () => {
