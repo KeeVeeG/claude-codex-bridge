@@ -260,7 +260,7 @@ function appServerWriteError(source, error) {
   // Connection failures already carry their write classification.
   if (error.rpcCode === undefined) return error;
   // These replies prove the dispatcher or exact target refused before accepting input.
-  return ['target_unavailable', 'protocol_incompatible', 'request_rejected'].includes(error.reason)
+  return ['target_unavailable', 'protocol_incompatible', 'request_rejected', 'access_denied'].includes(error.reason)
     ? error : unconfirmedReply(source, undefined, error);
 }
 

@@ -5,7 +5,7 @@
 Two-way messaging between **Claude Code** and **Codex** conversations. Works with Claude and Codex in their desktop apps and terminals, in any combination. Either side can start, ask, share progress, or reply whenever useful. Every message names its exact recipient: there is no pairing step, deadline, or mandatory reply. The bridge carries text through ordinary MCP tools and leaves its meaning to the participants.
 
 - **Windows:** Claude can receive through the [bridge mod](#receive-codex-messages-in-claude) or its native session inbox. Codex Desktop uses the local app-tools pipe. Codex CLI uses the local app-server daemon or `codex queue`.
-- **macOS:** Claude through its Unix inbox; Codex only through a configured SSH host (see [macOS SSH host](#macos-ssh-host)). The merged macOS implementation has not had a live smoke test yet.
+- **macOS:** Claude through its Unix inbox; Codex only through a configured SSH host (see [macOS SSH host](#macos-ssh-host)). CI on a hosted Mac sends over real loopback SSH and to a real Unix inbox; the signed-in macOS apps are not covered.
 
 ## Requirements
 
@@ -191,7 +191,7 @@ The installer's own locks are not bridge state, and copying or re-pinning state 
 
 The Windows receiver-mode checks used Claude Code 2.1.334 in both the interactive terminal and the local Code tab of Claude Desktop. Run `claude --version` in the terminal or `/status` in the Desktop chat to check the engine that runs the mod. [Claude mod support by host](https://code.claude.com/docs/en/plugins/mods/overview#where-mods-run)
 
-Validated locally with Claude Desktop 2.7032.0.0, Claude Code 2.1.284–2.1.299, Codex backend 0.155.0-alpha.16.3 with `codex-app-tools` 0.1.4, and Codex CLI/daemon 0.162.1. These are observed versions, not a guarantee: the bridge relies on private application interfaces that can change. The macOS route was smoke-tested by the author of [PR #2](https://github.com/KeeVeeG/claude-codex-bridge/pull/2) before later changes; the merged version is covered only by simulated transport tests.
+Validated locally with Claude Desktop 2.7032.0.0, Claude Code 2.1.284–2.1.299, Codex backend 0.155.0-alpha.16.3 with `codex-app-tools` 0.1.4, and Codex CLI/daemon 0.162.1. These are observed versions, not a guarantee: the bridge relies on private application interfaces that can change. Delivery to a working Codex chat, including the queue during review and compaction, was checked in isolated profiles with Codex 0.155.0-alpha.16.3, 0.166.0 and 0.171.0-alpha.13.2 on Windows. On macOS, CI sends over real loopback SSH to Codex 0.166.0 and to the Unix inbox of Claude Code 2.1.335, both with local model stand-ins.
 
 ## Security and privacy
 

@@ -87,6 +87,24 @@ test('a sender cancelled before admission leaves no message for the next poll', 
   await third;
 });
 
+test('a sender still waiting behind another delivery reports a busy mod and leaves nothing behind', async t => {
+  const f = fixture(t), inbox = f.open();
+  await inbox.ready();
+  const first = f.send();
+  const claimed = await inbox.take();
+  let verified = false;
+  await assert.rejects(f.send({ timeoutMs: 300, verify: async () => { verified = true; } }),
+    error => error.reason === 'target_busy' && !error.deliveryUnknown);
+  assert.equal(verified, false);
+  inbox.settle(claimed.id, true);
+  await first;
+  const third = f.send({ message: 'Still wanted' });
+  const next = await inbox.take();
+  assert.equal(next.text, 'Still wanted');
+  inbox.settle(next.id, true);
+  await third;
+});
+
 test('only an absent/inactive exact window can select native transport', async t => {
   const f = fixture(t);
   assert.equal(await f.send(), null);

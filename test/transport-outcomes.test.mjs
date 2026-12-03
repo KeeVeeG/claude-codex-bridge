@@ -108,6 +108,14 @@ test('a diagnostic mentioning a non-steerable turn does not prove that the input
   assert.deepEqual(mutations(daemon.requests()), [['turn/start', target]]);
 });
 
+test('an app-server access denial of the input is a refusal, not an uncertain write', nativeOnly, async t => {
+  const caller = await actor(t);
+  const daemon = await fakeDaemon(t, { threads: [{ id: target, status: { type: 'active' } }],
+    errors: { 'turn/start': { code: -32600, message: 'permission denied' } } });
+  await settled({ ...caller.context, daemon: daemon.daemon }, 'denied', { delivered: false, reason: 'access_denied', retry: 'after_fix' });
+  assert.deepEqual(mutations(daemon.requests()), [['turn/start', target]]);
+});
+
 test('X01: Desktop ignores a same-ID server request, then honors a verified dispatcher refusal', nativeOnly, async t => {
   const caller = await actor(t);
   const app = await desktop(t, caller, (_request, reply, receipt) => {
