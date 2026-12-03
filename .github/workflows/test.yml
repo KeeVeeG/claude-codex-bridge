@@ -20,3 +20,17 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm test
       - run: npm run package
+  macos-ssh:
+    runs-on: macos-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install pinned Codex
+        run: |
+          npm install --prefix "$RUNNER_TEMP/bridge-codex" --no-audit --no-fund @openai/codex@0.166.0
+          echo "$RUNNER_TEMP/bridge-codex/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Send to idle and working Codex threads over real SSH
+        run: bash test/integration/macos-ssh.sh
