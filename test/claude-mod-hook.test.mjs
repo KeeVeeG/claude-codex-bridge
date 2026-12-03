@@ -186,6 +186,29 @@ test('lost take and settlement replies recover the same claim without losing or 
   }
 });
 
+test('a policy close that loses its request is retried before a re-enabled hook can read the old claim', async () => {
+  const h = runtime();
+  let closed = false, closeCalls = 0;
+  h.dispatch = args => {
+    if (args.action === 'take') return closed ? {} : { id: 'one', text: 'first', recoverable: true };
+    if (args.action === 'settle') {
+      h.settings.local = 'hold';
+      throw new Error('lost settlement request');
+    }
+    if (++closeCalls === 1) throw new Error('lost close request');
+    closed = true;
+    return {};
+  };
+  await h.start();
+  await h.tick(); // Claude received the item; the receiver still owns that claim.
+  await h.tick(); // Explicit hold; the first close is lost.
+  delete h.settings.local;
+  await h.tick(); // Confirm the close before the policy change can resume consumption.
+  await h.tick();
+  assert.deepEqual(h.calls.map(c => c.action), ['take', 'settle', 'close', 'close', 'take']);
+  assert.deepEqual(h.prompts.map(p => p.text), ['first']);
+});
+
 test('ending a chat during the pre-poll identity read does not wait on cleanup or revive the poll', async () => {
   const h = runtime();
   await h.start();

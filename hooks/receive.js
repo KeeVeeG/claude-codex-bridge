@@ -25,10 +25,19 @@ async function callInbox($, run, args) {
 async function closeInbox($, run) {
   if (!run?.server) return;
   const closing = callInbox($, run, { action: "close" });
+  run.closePending = true;
   run.server = null;
   run.disposition = null;
   run.legacyClaim = false;
-  try { await closing; } catch { /* Best effort; the MCP server also closes on host disconnect. */ }
+  try { await closing; run.closePending = false; } catch { /* A live run retries before taking another item. */ }
+}
+
+async function connectInbox($, run) {
+  const connection = await $.mcp.connect("bridge-claude-codex");
+  if (!connection.isConnected || run.stopped) return false;
+  run.server = connection.server;
+  run.reconnect = false;
+  return true;
 }
 
 async function finishClaim($, run) {
@@ -39,16 +48,12 @@ async function finishClaim($, run) {
 
 async function receive($, run, state) {
   if (state.submitting || run.stopped) return 500;
-  if (!await permitsInbox($) || run.stopped) {
+  if (run.closePending || !await permitsInbox($) || run.stopped) {
+    if (run.closePending && !run.stopped && !await connectInbox($, run)) return RETRY_MS;
     await closeInbox($, run);
     return RETRY_MS;
   }
-  if (!run.server || run.reconnect) {
-    const connection = await $.mcp.connect("bridge-claude-codex");
-    if (!connection.isConnected || run.stopped) return RETRY_MS;
-    run.server = connection.server;
-    run.reconnect = false;
-  }
+  if ((!run.server || run.reconnect) && !await connectInbox($, run)) return RETRY_MS;
   if (await $.session.id() !== run.sessionId || run.stopped) {
     await closeInbox($, run);
     return RETRY_MS;
