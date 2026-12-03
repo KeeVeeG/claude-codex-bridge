@@ -1,6 +1,6 @@
 {
   "name": "bridge-claude-codex",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Asynchronous two-way messaging between Claude Code and Codex conversations.",
   "author": {
     "name": "KeeVeeG",
@@ -23,7 +23,7 @@
       "command": "node",
       "args": [
         "${CLAUDE_PLUGIN_ROOT}/scripts/mcp.mjs",
-        "--plugin-version=1.2.0"
+        "--plugin-version=1.2.1"
       ],
       "env": {
         "CLAUDE_CODE_MESSAGING_SOCKET": "${CLAUDE_CODE_MESSAGING_SOCKET:-}",
