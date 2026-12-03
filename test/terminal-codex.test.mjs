@@ -861,28 +861,35 @@ for (const closeFrame of [undefined, [0x88, 0]]) claudeTest(`SP04: a clean pre-w
   }
 });
 
-claudeTest('R3S04: three repeatable final routing reads, zero writes or queue fallback after timeout', async t => {
-  const { FrameDecoder } = await import('../lib/ws-jsonrpc.mjs');
-  const target = randomUUID(), s = await claudeCallerSetup(t, { threads: [{ id: target, status: { type: 'active' } }] });
-  const queue = await fakeQueue(t), context = { ...s.context, queue: queue.queue };
-  // Deliver the initial routing proof, then withhold every final read response.
-  let answers = 0;
-  const push = FrameDecoder.prototype.push;
-  t.mock.method(FrameDecoder.prototype, 'push', function (chunk) {
-    return push.call(this, chunk).filter(event => {
-      if (event.type === 'text' && JSON.parse(event.text).result?.thread?.id === target) return ++answers === 1;
-      return true;
+for (const stallReconnect of [false, true]) {
+  const scenario = stallReconnect ? 'one attempt times out during reconnect' : 'three final reads time out';
+  claudeTest(`R3S04: ${scenario} without sending or queueing`, async t => {
+    const { FrameDecoder } = await import('../lib/ws-jsonrpc.mjs');
+    const target = randomUUID(), s = await claudeCallerSetup(t, { threads: [{ id: target, status: { type: 'active' } }] });
+    const queue = await fakeQueue(t), context = { ...s.context, queue: queue.queue, signal: AbortSignal.timeout(30_000) };
+    let now = 0, connections = 0, answers = 0;
+    t.mock.method(performance, 'now', () => now);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const push = FrameDecoder.prototype.push;
+    t.mock.method(FrameDecoder.prototype, 'push', function (chunk) {
+      return push.call(this, chunk).filter(event => {
+        const reconnect = event.type === 'open' && ++connections === 2;
+        const finalRead = event.type === 'text' && JSON.parse(event.text).result?.thread?.id === target && ++answers > 1;
+        if (!finalRead && !(reconnect && stallReconnect)) return true;
+        // Discard the selected reply, then expire this attempt. Slow child startup uses no fixture time.
+        now += 15_000;
+        t.mock.timers.tick(15_000);
+        return false;
+      });
     });
+    await assert.rejects(executeBridgeTool('send_to_codex', { thread_id: target, transport: 'terminal', message: 'fixture' }, context),
+      e => e.outcome?.reason === 'route_unverified' && e.outcome.delivered === false && e.outcome.record?.status === 'failed');
+    assert.equal(connections, 3);
+    assert.equal(countOf(s, 'thread/read'), stallReconnect ? 3 : 4);
+    assert.deepEqual(s.requests().filter(row => !['initialize', 'initialized', 'thread/read'].includes(row.method)), []);
+    assert.equal(queue.queueCalls().length, 0);
   });
-  // Advance a 15 s inquiry timer in fixture time, not the call deadline or a transport write.
-  const timer = globalThis.setTimeout;
-  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => timer(fn, ms === 15000 ? 1200 : ms, ...args));
-  await assert.rejects(executeBridgeTool('send_to_codex', { thread_id: target, transport: 'terminal', message: 'fixture' }, context),
-    e => e.outcome?.reason === 'route_unverified' && e.outcome.delivered === false);
-  assert.equal(countOf(s, 'thread/read'), 4);
-  assert.equal(writesOf(s), 0);
-  assert.equal(queue.queueCalls().length, 0);
-});
+}
 
 claudeTest('R3S04: a late final read followed by notLoaded never queues the message', async t => {
   const { FrameDecoder } = await import('../lib/ws-jsonrpc.mjs');
