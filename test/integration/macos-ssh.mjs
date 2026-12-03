@@ -35,14 +35,16 @@ function completeResponse(res) {
   res.end(events.map(event => 'event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n').join(''));
 }
 
-test('ordinary bridge sends reach an idle and then a working Codex thread through loopback SSH', { timeout: 90000 }, async t => {
+test('ordinary bridge sends reach idle and working Codex threads and survive a minute in the native queue', { timeout: 180000 }, async t => {
   assert.equal(process.platform, 'darwin');
   const sshConfig = process.env.BRIDGE_TEST_SSH_CONFIG, profile = process.env.CODEX_HOME;
   assert.ok(sshConfig && profile, 'Run via macos-ssh.sh with a private SSH config and Codex profile.');
   const idleText = 'Idle delivery ' + randomUUID(), busyText = 'Busy delivery ' + randomUUID();
   const requests = [];
-  let release;
-  const held = new Promise(resolve => { release = resolve; });
+  let held, release;
+  function holdModel() {
+    held = new Promise(resolve => { release = resolve; });
+  }
   const model = createServer(async (req, res) => {
     if (!req.url.endsWith('/responses')) { res.writeHead(404).end(); return; }
     const chunks = [];
@@ -50,11 +52,11 @@ test('ordinary bridge sends reach an idle and then a working Codex thread throug
     const { input } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     const messages = input.filter(item => item.role === 'user').map(item => JSON.stringify(item.content));
     requests.push(messages);
-    if (messages.some(text => text.includes(idleText))) await held;
+    await held;
     completeResponse(res);
   });
   await new Promise(resolve => model.listen(0, '127.0.0.1', resolve));
-  t.after(() => { release(); model.closeAllConnections(); model.close(); });
+  t.after(() => { release?.(); model.closeAllConnections(); model.close(); });
   writeFileSync(path.join(profile, 'config.toml'), `model = "test-model"
 model_provider = "fixture"
 [model_providers.fixture]
@@ -82,6 +84,7 @@ stream_max_retries = 0
 
   const context = { ...actor.context, sshSpawn: (exe, args, opts) => spawn(exe, ['-F', sshConfig, ...args], opts) };
   const send = (message, messageId) => executeBridgeTool('send_to_codex', { thread_id: threadId, message, message_id: messageId }, context);
+  holdModel();
   const idle = await send(idleText, randomUUID());
   assert.equal(idle.delivery.status, 'submitted');
   await until(() => requests.some(batch => batch.some(text => text.includes(idleText))), 'the idle message at the model');
@@ -97,6 +100,34 @@ stream_max_retries = 0
   release();
   await until(async () => requests.some(batch => batch.some(text => text.includes(busyText))) && await status() === 'idle', 'busy input at the model');
   for (const batch of requests) assert.ok(batch.filter(text => text.includes(busyText)).length <= 1, 'duplicate busy input');
+
+  const requestsBeforeReview = requests.length;
+  holdModel();
+  await control.request('review/start', { threadId, target: { type: 'custom', instructions: 'Review the prior reply.' }, delivery: 'inline' });
+  await until(() => requests.length > requestsBeforeReview, 'the blocked review request');
+  const queuedId = randomUUID(), queuedText = 'Queued delivery ' + randomUUID();
+  const sendStarted = performance.now();
+  const queued = await send(queuedText, queuedId);
+  assert.ok(performance.now() - sendStarted < 55_000, 'Codex acknowledged before the bridge deadline');
+  assert.equal(queued.delivery.status, 'submitted');
+  assert.equal(queued.delivery.accepted_into_queue, true);
+
+  // The sender has returned and closed its SSH connection. Keep Codex busy beyond the entire call deadline.
+  await sleep(62_000);
+  assert.equal(await status(), 'active');
+  assert.ok(requests.every(batch => batch.every(text => !text.includes(queuedText))));
+  const queue = await control.request('thread/queue/list', { threadId });
+  const expectedQueueId = storedDelivery(actor.stateDir, queued.delivery).receipt.queueId;
+  assert.deepEqual(queue.data.map(item => [item.id, item.clientUserMessageId]), [[expectedQueueId, queuedId]]);
+  release();
+  await until(async () => requests.some(batch => batch.some(text => text.includes(queuedText))) && await status() === 'idle', 'automatic queued delivery');
+  const turns = await control.request('thread/turns/list', { threadId, limit: 8, itemsView: 'full' });
+  const copies = turns.data.flatMap(turn => turn.items).filter(item => item.type === 'userMessage'
+    && item.content.some(input => input.type === 'text' && input.text.includes(queuedText)));
+  assert.equal(copies.length, 1, 'exactly one queued user message reached the Codex transcript');
+  const replay = await send(queuedText, queuedId);
+  assert.equal(replay.outcome.reason, 'already_submitted');
+  assert.equal(replay.delivery.accepted_into_queue, true);
 
   const wrongKey = { ...context, env: { ...context.env, CLAUDE_CODEX_BRIDGE_SSH_HOST: 'bridge-wrong-key' } };
   await assert.rejects(executeBridgeTool('list_codex_threads', {}, wrongKey), /SSH|host key/i);

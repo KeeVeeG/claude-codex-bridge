@@ -86,6 +86,8 @@ test('ordinary bridge sends reach an idle and a working Claude CLI through its n
     const id = randomUUID();
     assert.equal((await send(busy, id)).delivery.status, 'submitted');
     assert.equal((await send(busy, id)).outcome.reason, 'already_submitted');
+    // Keep the first model response in flight beyond the bridge's entire 55 s call budget.
+    await sleep(66_000);
     release();
     await until(() => requests.some(batch => batch.some(text => text.includes(busy))), 'the busy handoff at the model');
     for (const marker of [idle, busy]) {

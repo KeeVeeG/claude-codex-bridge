@@ -46,5 +46,5 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/bridge-claude" --no-audit --no-fund @anthropic-ai/claude-code@2.1.335
           echo "$RUNNER_TEMP/bridge-claude/node_modules/.bin" >> "$GITHUB_PATH"
-      - name: Send to an idle and a working Claude CLI through its native inbox
-        run: node --test test/integration/claude-inbox.mjs
+      - name: Verify native Claude input and receiver queue delivery after a long turn
+        run: node --test test/integration/claude-inbox.mjs test/integration/claude-mod-queue.mjs
