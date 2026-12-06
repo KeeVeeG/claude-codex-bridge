@@ -9,14 +9,18 @@ const RUNTIME_IDENTITY_ENV_VARS = [
   'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN',
   'CODEX_APP_TOOLS_PIPE_PATH', 'CODEX_THREAD_ID',
   'ANTIGRAVITY_LS_ADDRESS', 'ANTIGRAVITY_CSRF_TOKEN', 'ANTIGRAVITY_CONVERSATION_ID', 'ANTIGRAVITY_PROJECT_ID',
-  'CLAUDE_CODEX_BRIDGE_ANTIGRAVITY_BIN', 'CLAUDE_CODEX_BRIDGE_ANTIGRAVITY_HOST', 'CLAUDE_CODEX_BRIDGE_CLIENT',
 ];
 
 // Keep every test process off the real Codex daemon. Always force it (an inherited
 // value such as "on" must not win); only an explicitly injected fake command bypasses it.
-process.env.CLAUDE_CODEX_BRIDGE_DAEMON = 'off';
-// A run started inside a Claude Code or Codex session inherits that session's runtime
-// identity, which would override the fixtures' own callers. Drop the ambient values.
+for (const name of Object.keys(process.env)) {
+  if (name.startsWith('MULTI_AGENT_BRIDGE_') || name.startsWith('CLAUDE_CODEX_BRIDGE_') || name.startsWith('CODEX_CLAUDE_BRIDGE_')) {
+    delete process.env[name];
+  }
+}
+process.env.MULTI_AGENT_BRIDGE_DAEMON = 'off';
+// A run started inside a Claude Code, Codex, or Antigravity session inherits that session's
+// runtime identity, which would override the fixtures' own callers. Drop the ambient values.
 for (const name of RUNTIME_IDENTITY_ENV_VARS) delete process.env[name];
 
 const testRoot = fileURLToPath(new URL('../work/desktop-bridge-tests/', import.meta.url));
