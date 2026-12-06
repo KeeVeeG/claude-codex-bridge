@@ -1,0 +1,314 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  ANTIGRAVITY_MAX_ARG_UNITS,
+  resolveAntigravityExecutable,
+  validateAntigravityMessageArgs,
+} from '../lib/antigravity-binary.mjs';
+
+const filesOnly = known => candidate => known.includes(candidate);
+
+test('Windows agentapi.bat shim parses quoted native .exe with spaces and Unicode', () => {
+  const shim = 'C:\\Users\\Alice\\.gemini\\antigravity\\bin\\agentapi.bat';
+  const exe = 'C:\\Users\\Иван Петров\\AppData\\Local\\Programs\\Antigravity IDE\\agy.exe';
+  const content = `@echo off\r\nREM Antigravity shim\r\n:: comment\r\nsetlocal\r\n"${exe}" agentapi %*\r\nendlocal\r\n`;
+  const resolved = resolveAntigravityExecutable({
+    platform: 'win32',
+    homeDir: 'C:\\Users\\Alice',
+    env: {},
+    exists: filesOnly([shim, exe]),
+    read: file => {
+      assert.equal(file, shim);
+      return content;
+    },
+  });
+  assert.deepEqual(resolved, { command: exe, prefixArgs: ['agentapi'] });
+});
+
+test('Windows agentapi.bat shim resolves %~dp0 relative paths and distinguishes agy vs agentapi', () => {
+  const shimDir = 'C:\\Users\\Alice\\.gemini\\antigravity\\bin';
+  const shim = path.win32.join(shimDir, 'agentapi.bat');
+  const agentapiExe = path.win32.resolve(shimDir, '..\\native\\agentapi.exe');
+  const agyExe = path.win32.resolve(shimDir, 'agy.exe');
+
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir: 'C:\\Users\\Alice',
+      env: {},
+      exists: filesOnly([shim, agentapiExe]),
+      read: () => '@echo off\r\n"%~dp0\\..\\native\\agentapi.exe" %*\r\n',
+    }),
+    { command: agentapiExe, prefixArgs: [] },
+  );
+
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir: 'C:\\Users\\Alice',
+      env: {},
+      exists: filesOnly([shim, agyExe]),
+      read: () => '@"%~dp0agy.exe" %*\r\n',
+    }),
+    { command: agyExe, prefixArgs: ['agentapi'] },
+  );
+});
+
+test('Windows agentapi.bat shim rejects shell metacharacters, multi-command, non-.exe, and unparseable content fail-closed', () => {
+  const shim = 'C:\\tools\\agentapi.bat';
+  const exe = 'C:\\tools\\agy.exe';
+  const rejectedContents = [
+    '@echo off\r\n"C:\\tools\\agy.exe" agentapi %* & calc.exe\r\n',
+    '@echo off\r\n"C:\\tools\\agy.exe" agentapi %* | more\r\n',
+    '@echo off\r\n"C:\\tools\\agy.exe" agentapi %* > out.txt\r\n',
+    '@echo off\r\n"C:\\tools\\agy.exe" agentapi %* < in.txt\r\n',
+    '@echo off\r\n"C:\\tools\\agy.exe" ^agentapi %*\r\n',
+    '@echo off\r\n"%TEMP%\\agy.exe" agentapi %*\r\n',
+    '@echo off\r\n"C:\\tools\\agy.exe" agentapi %*;echo hi\r\n',
+    '@echo off\r\n"C:\\tools\\agy.exe" agentapi %* !VAR!\r\n',
+    '@echo off\r\n"C:\\tools\\agy.exe" agentapi %* `id`\r\n',
+    '@echo off\r\n"C:\\tools\\agy.exe" agentapi %*\0\r\n',
+    '@echo off\r\n"C:\\tools\\agy.exe" agentapi %*\r\n"C:\\tools\\agy.exe" agentapi %*\r\n',
+    '@echo off\r\n"C:\\tools\\other.cmd" agentapi %*\r\n',
+    '@echo off\r\n"C:\\tools\\node.exe" "C:\\tools\\script.js" %*\r\n',
+    '@echo off\r\nrelative\\agy.exe agentapi %*\r\n',
+    '',
+    '   \r\n',
+    '@echo off\r\nREM only comments\r\n',
+  ];
+
+  for (const text of rejectedContents) {
+    const viaOverride = resolveAntigravityExecutable({
+      platform: 'win32',
+      env: { MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: shim },
+      exists: filesOnly([shim, exe, 'C:\\tools\\other.cmd', 'C:\\tools\\node.exe']),
+      read: () => text,
+    });
+    assert.equal(viaOverride, null, `expected null for shim: ${JSON.stringify(text)}`);
+  }
+
+  // Missing target exe also returns null and never returns .bat as command.
+  assert.equal(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      env: { MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: shim },
+      exists: filesOnly([shim]),
+      read: () => `@echo off\r\n"${exe}" agentapi %*\r\n`,
+    }),
+    null,
+  );
+
+  // Unreadable shim fails closed.
+  assert.equal(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      env: { MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: shim },
+      exists: filesOnly([shim, exe]),
+      read: () => { throw new Error('EACCES'); },
+    }),
+    null,
+  );
+});
+
+test('MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN override wins or returns null without falling back', () => {
+  const overrideAgy = '/custom/bin/agy';
+  const overrideAgentapi = '/custom/bin/agentapi';
+  const fallback = '/Users/alice/.gemini/bin/agy';
+
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'darwin',
+      homeDir: '/Users/alice',
+      env: { MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: overrideAgy, PATH: '/usr/local/bin' },
+      exists: filesOnly([overrideAgy, fallback]),
+    }),
+    { command: overrideAgy, prefixArgs: ['agentapi'] },
+  );
+
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'darwin',
+      homeDir: '/Users/alice',
+      env: { MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: overrideAgentapi, PATH: '/usr/local/bin' },
+      exists: filesOnly([overrideAgentapi, fallback]),
+    }),
+    { command: overrideAgentapi, prefixArgs: [] },
+  );
+
+  // Non-existent override must return null without falling back to home or PATH.
+  assert.equal(
+    resolveAntigravityExecutable({
+      platform: 'darwin',
+      homeDir: '/Users/alice',
+      env: { MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: '/does/not/exist/agy', PATH: '/usr/local/bin' },
+      exists: filesOnly([fallback, '/usr/local/bin/agy']),
+    }),
+    null,
+  );
+});
+
+test('Windows default home and PATH search order prefers agentapi.bat -> agy.exe -> PATH', () => {
+  const homeDir = 'C:\\Users\\Alice';
+  const defaultBat = path.win32.join(homeDir, '.gemini', 'antigravity', 'bin', 'agentapi.bat');
+  const batTarget = 'C:\\Program Files\\Antigravity\\agy.exe';
+  const defaultAgy = path.win32.join(homeDir, '.gemini', 'bin', 'agy.exe');
+  const pathDir1 = 'C:\\bin1';
+  const pathDir2 = 'C:\\bin2';
+  const pathAgy = path.win32.join(pathDir1, 'agy.exe');
+  const pathAgentapi = path.win32.join(pathDir1, 'agentapi.exe');
+  const pathBat = path.win32.join(pathDir2, 'agentapi.bat');
+  const pathBatTarget = 'C:\\opt\\agentapi.exe';
+
+  // 1. Default agentapi.bat wins when parseable.
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir,
+      env: { Path: `${pathDir1};${pathDir2}` },
+      exists: filesOnly([defaultBat, batTarget, defaultAgy, pathAgy]),
+      read: () => `@echo off\r\n"${batTarget}" agentapi %*\r\n`,
+    }),
+    { command: batTarget, prefixArgs: ['agentapi'] },
+  );
+
+  // 2. Unparseable default agentapi.bat falls through to default agy.exe (never returning .bat).
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir,
+      env: { Path: `${pathDir1};${pathDir2}` },
+      exists: filesOnly([defaultBat, defaultAgy, pathAgy]),
+      read: () => '@echo off\r\n"C:\\bad" & evil\r\n',
+    }),
+    { command: defaultAgy, prefixArgs: ['agentapi'] },
+  );
+
+  // 3. PATH search: agy.exe before agentapi.exe before agentapi.bat (and honors Path casing).
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir,
+      env: { Path: `${pathDir1};${pathDir2}` },
+      exists: filesOnly([pathAgy, pathAgentapi, pathBat, pathBatTarget]),
+      read: () => `@echo off\r\n"${pathBatTarget}" %*\r\n`,
+    }),
+    { command: pathAgy, prefixArgs: ['agentapi'] },
+  );
+
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir,
+      env: { Path: `${pathDir1};${pathDir2}` },
+      exists: filesOnly([pathAgentapi, pathBat, pathBatTarget]),
+      read: () => `@echo off\r\n"${pathBatTarget}" %*\r\n`,
+    }),
+    { command: pathAgentapi, prefixArgs: [] },
+  );
+
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir,
+      env: { Path: `${pathDir1};${pathDir2}` },
+      exists: filesOnly([pathBat, pathBatTarget]),
+      read: () => `@echo off\r\n"${pathBatTarget}" %*\r\n`,
+    }),
+    { command: pathBatTarget, prefixArgs: [] },
+  );
+
+  assert.equal(
+    resolveAntigravityExecutable({ platform: 'win32', homeDir, env: { PATH: '' }, exists: () => false }),
+    null,
+  );
+});
+
+test('macOS default home and PATH search order prefers ~/.gemini/bin/agy -> ~/.gemini/antigravity/bin/agentapi -> PATH', () => {
+  const homeDir = '/Users/alice';
+  const defaultAgy = '/Users/alice/.gemini/bin/agy';
+  const defaultAgentapi = '/Users/alice/.gemini/antigravity/bin/agentapi';
+  const pathAgy = '/opt/homebrew/bin/agy';
+  const pathAgentapi = '/usr/local/bin/agentapi';
+
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'darwin',
+      homeDir,
+      env: { PATH: '/opt/homebrew/bin:/usr/local/bin' },
+      exists: filesOnly([defaultAgy, defaultAgentapi, pathAgy, pathAgentapi]),
+    }),
+    { command: defaultAgy, prefixArgs: ['agentapi'] },
+  );
+
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'darwin',
+      homeDir,
+      env: { PATH: '/opt/homebrew/bin:/usr/local/bin' },
+      exists: filesOnly([defaultAgentapi, pathAgy, pathAgentapi]),
+    }),
+    { command: defaultAgentapi, prefixArgs: [] },
+  );
+
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'darwin',
+      homeDir,
+      env: { PATH: '/opt/homebrew/bin:/usr/local/bin' },
+      exists: filesOnly([pathAgy, pathAgentapi]),
+    }),
+    { command: pathAgy, prefixArgs: ['agentapi'] },
+  );
+
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'darwin',
+      homeDir,
+      env: { PATH: '/opt/homebrew/bin:/usr/local/bin' },
+      exists: filesOnly([pathAgentapi]),
+    }),
+    { command: pathAgentapi, prefixArgs: [] },
+  );
+
+  assert.equal(
+    resolveAntigravityExecutable({ platform: 'darwin', homeDir, env: { PATH: '' }, exists: () => false }),
+    null,
+  );
+});
+
+test('real on-disk Windows .bat shim resolves via default fs reader', {
+  skip: process.platform !== 'win32' && 'Real Windows drive-letter shim path check.',
+}, t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-bin-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const fakeExe = path.join(dir, 'agy.exe');
+  const shim = path.join(dir, 'agentapi.bat');
+  fs.writeFileSync(fakeExe, '');
+  fs.writeFileSync(shim, `@echo off\r\n"${fakeExe}" agentapi %*\r\n`);
+  const resolved = resolveAntigravityExecutable({
+    platform: 'win32',
+    env: { MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: shim },
+  });
+  assert.deepEqual(resolved, { command: path.win32.normalize(fakeExe), prefixArgs: ['agentapi'] });
+});
+
+test('validateAntigravityMessageArgs rejects empty, NUL, lone surrogates, and Windows > max units', () => {
+  assert.throws(() => validateAntigravityMessageArgs('', { platform: 'win32' }), err => err.reason === 'invalid_argument');
+  assert.throws(() => validateAntigravityMessageArgs('   \n\t  ', { platform: 'darwin' }), err => err.reason === 'invalid_argument');
+  assert.throws(() => validateAntigravityMessageArgs(null, { platform: 'win32' }), err => err.reason === 'invalid_argument');
+  assert.throws(() => validateAntigravityMessageArgs('hello\0world', { platform: 'win32' }), err => err.reason === 'invalid_argument');
+  assert.throws(() => validateAntigravityMessageArgs('hello\0world', { platform: 'darwin' }), err => err.reason === 'invalid_argument');
+  assert.throws(() => validateAntigravityMessageArgs('bad\uD800surrogate', { platform: 'win32' }), err => err.reason === 'invalid_argument');
+  assert.throws(() => validateAntigravityMessageArgs('bad\uDC00surrogate', { platform: 'darwin' }), err => err.reason === 'invalid_argument');
+
+  const overLimit = 'a'.repeat(ANTIGRAVITY_MAX_ARG_UNITS + 1);
+  assert.throws(() => validateAntigravityMessageArgs(overLimit, { platform: 'win32' }), err => err.reason === 'queued_message_too_long');
+
+  // Exact boundary on win32 and over-limit on darwin are accepted.
+  assert.doesNotThrow(() => validateAntigravityMessageArgs('a'.repeat(ANTIGRAVITY_MAX_ARG_UNITS), { platform: 'win32' }));
+  assert.doesNotThrow(() => validateAntigravityMessageArgs(overLimit, { platform: 'darwin' }));
+  assert.doesNotThrow(() => validateAntigravityMessageArgs('Valid body 🦊 & | %PATH% "quotes"\nПривет 世界', { platform: 'win32' }));
+});

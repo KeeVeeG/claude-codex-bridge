@@ -1,0 +1,382 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { main, PLUGIN_NAME, prepareInstallation } from '../scripts/install.mjs';
+import { antigravityPluginFiles, antigravitySidecarConfig } from '../scripts/manifests.mjs';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const workDir = path.join(repoRoot, 'work');
+
+function installerFixture(t) {
+  fs.mkdirSync(workDir, { recursive: true });
+  const homeDir = fs.mkdtempSync(path.join(workDir, 'ag-installer-'));
+  t.after(() => {
+    const resolved = fs.realpathSync(homeDir);
+    const relative = path.relative(fs.realpathSync(workDir), resolved);
+    assert.ok(relative && !relative.startsWith('..') && !path.isAbsolute(relative));
+    assert.ok(path.basename(resolved).startsWith('ag-installer-'));
+    fs.rmSync(resolved, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  return { homeDir };
+}
+
+function readJson(file) {
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+async function probeMcpStartup(command, args, { cwd, env }) {
+  const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  return await new Promise((resolve, reject) => {
+    let buffer = '';
+    let stderr = '';
+    let initialize = null;
+    let tools = null;
+    let settled = false;
+    const timer = setTimeout(() => finish(new Error(`Staged MCP startup timed out: ${stderr}`)), 15_000);
+
+    function finish(error) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) {
+        child.kill();
+        reject(error);
+      } else {
+        resolve({ initialize, tools });
+      }
+    }
+
+    function send(message) {
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+    }
+
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-16_000); });
+    child.on('error', finish);
+    child.stdin.on('error', finish);
+    child.once('spawn', () => send({
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'antigravity', version: '1.0.0' } },
+    }));
+    child.stdout.on('data', chunk => {
+      buffer += chunk;
+      for (;;) {
+        const nl = buffer.indexOf('\n');
+        if (nl < 0) break;
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { finish(new Error('Staged MCP stdout was not valid JSON.')); return; }
+        if (msg.error) { finish(new Error(`Staged MCP protocol error: ${JSON.stringify(msg.error)}`)); return; }
+        if (msg.id === 1) {
+          initialize = msg.result;
+          send({ method: 'notifications/initialized', params: {} });
+          send({ id: 2, method: 'tools/list', params: {} });
+        } else if (msg.id === 2) {
+          tools = msg.result?.tools;
+          child.stdin.end();
+        }
+      }
+    });
+    child.once('close', code => {
+      if (code !== 0) finish(new Error(`Staged MCP exited with ${code}: ${stderr}`));
+      else if (!initialize || !Array.isArray(tools)) finish(new Error(`Staged MCP exited without tools/list: ${stderr}`));
+      else finish();
+    });
+  });
+}
+
+function runHookProcess(scriptPath, stdinPayload, { cwd, env }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [scriptPath], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`Hook process timed out: ${stderr}`));
+    }, 15_000);
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', err => { clearTimeout(timer); reject(err); });
+    child.once('close', code => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+    child.stdin.end(stdinPayload);
+  });
+}
+
+test('antigravityPluginFiles and antigravitySidecarConfig produce exact Antigravity manifest schemas', () => {
+  const manifest = readJson(path.join(repoRoot, 'plugin.json'));
+  const mcp = readJson(path.join(repoRoot, 'mcp.json'));
+  const files = antigravityPluginFiles(manifest, mcp, {
+    stateDir: '/tmp/bridge-state',
+    installRoot: '/Users/alice/.gemini/config/plugins/multi-agent-bridge',
+  });
+
+  // Strict 8-field plugin.json (no $schema, extensions, keywords, license)
+  const agPlugin = files['plugin.json'];
+  assert.deepEqual(
+    Object.keys(agPlugin).sort(),
+    ['author', 'description', 'displayName', 'homepage', 'logo', 'name', 'repository', 'version'],
+  );
+  assert.equal(agPlugin.name, PLUGIN_NAME);
+  assert.equal(agPlugin.displayName, 'Multi-Agent Bridge');
+  assert.equal(agPlugin.version, manifest.version);
+  assert.equal(agPlugin.logo, 'assets/bridge.svg');
+  assert.equal(Object.hasOwn(agPlugin, '$schema'), false);
+  assert.equal(Object.hasOwn(agPlugin, 'extensions'), false);
+  assert.equal(Object.hasOwn(agPlugin, 'keywords'), false);
+  assert.equal(Object.hasOwn(agPlugin, 'license'), false);
+
+  // mcp_config.json uses ${PLUGIN_ROOT} and sets MULTI_AGENT_BRIDGE_CLIENT: 'antigravity'
+  const mcpConfig = files['mcp_config.json'];
+  const server = mcpConfig.mcpServers[PLUGIN_NAME];
+  assert.equal(server.command, 'node');
+  assert.deepEqual(server.args, ['${PLUGIN_ROOT}/scripts/mcp.mjs']);
+  assert.equal(server.env.MULTI_AGENT_BRIDGE_CLIENT, 'antigravity');
+  assert.equal(server.env.MULTI_AGENT_BRIDGE_STATE_DIR, '/tmp/bridge-state');
+  assert.equal(server.env.MULTI_AGENT_BRIDGE_INSTALL_ROOT, '/Users/alice/.gemini/config/plugins/multi-agent-bridge');
+
+  // Root hooks.json declares SessionStart and PreInvocation command hooks
+  const hooks = files['hooks.json']['multi-agent-bridge-caller'];
+  assert.ok(Array.isArray(hooks.SessionStart) && hooks.SessionStart.length === 1);
+  assert.ok(Array.isArray(hooks.PreInvocation) && hooks.PreInvocation.length === 1);
+  assert.equal(hooks.SessionStart[0].type, 'command');
+  assert.equal(hooks.SessionStart[0].command, 'node ./hooks/antigravity-caller.mjs');
+  assert.equal(hooks.PreInvocation[0].type, 'command');
+  assert.equal(hooks.PreInvocation[0].command, 'node ./hooks/antigravity-caller.mjs');
+
+  // Sidecar config converts Windows backslashes to POSIX forward slashes
+  const winSidecar = antigravitySidecarConfig({
+    installRoot: 'C:\\Users\\Alice\\.gemini\\config\\plugins\\multi-agent-bridge\\',
+  });
+  assert.equal(winSidecar.command, 'node');
+  assert.deepEqual(winSidecar.args, ['C:/Users/Alice/.gemini/config/plugins/multi-agent-bridge/scripts/antigravity-host.mjs']);
+  assert.equal(winSidecar.restart_policy, 'always');
+  assert.equal(winSidecar.display_name, 'Multi-Agent Bridge Host');
+  assert.equal(winSidecar.args[0].includes('\\'), false);
+
+  const macSidecar = antigravitySidecarConfig({
+    installRoot: '/Users/alice/.gemini/config/plugins/multi-agent-bridge/',
+  });
+  assert.deepEqual(macSidecar.args, ['/Users/alice/.gemini/config/plugins/multi-agent-bridge/scripts/antigravity-host.mjs']);
+
+  assert.throws(() => antigravitySidecarConfig({ installRoot: 'relative/path' }), /absolute/);
+});
+
+test('install.mjs --antigravity installs plugin & sidecar without touching config.json/user_config.json, starts staged MCP, and hooks resolve pinned stateDir', async t => {
+  const { homeDir } = installerFixture(t);
+  const agConfigDir = path.join(homeDir, '.gemini', 'config');
+  fs.mkdirSync(agConfigDir, { recursive: true });
+
+  // Pre-seed user_config.json sentinel and leave config.json absent.
+  const userConfigPath = path.join(agConfigDir, 'user_config.json');
+  const configPath = path.join(agConfigDir, 'config.json');
+  const sentinel = JSON.stringify({ theme: 'dark', untouched: true }, null, 2) + '\n';
+  fs.writeFileSync(userConfigPath, sentinel);
+
+  const pinnedStateDir = path.join(homeDir, 'custom-shared-state');
+  const prepared = await main(['--antigravity'], {
+    homeDir,
+    env: { MULTI_AGENT_BRIDGE_STATE_DIR: pinnedStateDir },
+    log() {},
+    execute() { assert.fail('--antigravity must not invoke claude or codex CLIs'); },
+  });
+
+  const pluginDir = path.join(agConfigDir, 'plugins', PLUGIN_NAME);
+  const sidecarPath = path.join(agConfigDir, 'sidecars', 'multi-agent-bridge-host', 'sidecar.json');
+  assert.equal(prepared.antigravity, true);
+  assert.equal(prepared.codex, false);
+  assert.equal(prepared.claude, false);
+  assert.equal(prepared.antigravityDestination, pluginDir);
+  assert.equal(prepared.antigravitySidecarPath, sidecarPath);
+
+  // Required plugin files exist
+  for (const rel of [
+    'plugin.json',
+    'mcp_config.json',
+    'hooks.json',
+    'hooks/antigravity-caller.mjs',
+    'scripts/antigravity-host.mjs',
+    'scripts/mcp.mjs',
+    'config/mcp-source.json',
+    'assets/bridge.svg',
+  ]) {
+    assert.equal(fs.existsSync(path.join(pluginDir, rel)), true, `missing staged file ${rel}`);
+  }
+
+  // config.json still absent, user_config.json byte-for-byte untouched
+  assert.equal(fs.existsSync(configPath), false, 'config.json must never be created');
+  assert.equal(fs.readFileSync(userConfigPath, 'utf8'), sentinel, 'user_config.json must never be modified');
+
+  // Sidecar points to staged scripts/antigravity-host.mjs with POSIX separators
+  const sidecar = readJson(sidecarPath);
+  assert.equal(sidecar.command, 'node');
+  assert.equal(sidecar.args[0], `${pluginDir.replace(/\\/g, '/')}/scripts/antigravity-host.mjs`);
+  assert.equal(fs.existsSync(sidecar.args[0]), true);
+
+  // Staged scripts/mcp.mjs starts cleanly and answers initialize + tools/list
+  const mcpConfig = readJson(path.join(pluginDir, 'mcp_config.json'));
+  const serverDef = mcpConfig.mcpServers[PLUGIN_NAME];
+  const resolvedArgs = serverDef.args.map(arg => arg.replace('${PLUGIN_ROOT}', pluginDir));
+  const startup = await probeMcpStartup(process.execPath, resolvedArgs, {
+    cwd: pluginDir,
+    env: {
+      ...serverDef.env,
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+      ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+      ...(process.env.PATH ? { PATH: process.env.PATH } : {}),
+    },
+  });
+  assert.equal(startup.initialize.serverInfo.name, PLUGIN_NAME);
+  assert.equal(startup.initialize.serverInfo.version, '2.0.0');
+  const toolNames = startup.tools.map(tool => tool.name);
+  assert.ok(toolNames.includes('list_conversations'));
+  assert.ok(toolNames.includes('send'));
+  assert.ok(toolNames.includes('list_deliveries'));
+  assert.ok(toolNames.includes('bridge_doctor'));
+  assert.equal(toolNames.includes('send_to_claude'), false);
+  assert.equal(toolNames.includes('send_to_codex'), false);
+
+  // Staged hooks/antigravity-caller.mjs resolves pinned MULTI_AGENT_BRIDGE_STATE_DIR from config/mcp-source.json when env var is unset
+  const decoyHome = path.join(homeDir, 'decoy-home');
+  fs.mkdirSync(decoyHome, { recursive: true });
+  const hookEnv = {
+    HOME: decoyHome,
+    USERPROFILE: decoyHome,
+    ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+    ...(process.env.PATH ? { PATH: process.env.PATH } : {}),
+  };
+  const hookResult = await runHookProcess(
+    path.join(pluginDir, 'hooks', 'antigravity-caller.mjs'),
+    JSON.stringify({ hookEventName: 'PreInvocation', conversationId: 'ag-pinned-state-conv' }),
+    { cwd: pluginDir, env: hookEnv },
+  );
+  assert.equal(hookResult.code, 0, hookResult.stderr);
+  assert.equal(hookResult.stdout, '{}\n');
+
+  const callersFile = path.join(pinnedStateDir, 'antigravity-callers.json');
+  assert.equal(fs.existsSync(callersFile), true, 'hook must write callers store into pinned stateDir');
+  const callers = readJson(callersFile);
+  assert.equal(callers.entries.some(entry => entry.conversationId === 'ag-pinned-state-conv'), true);
+});
+
+test('install.mjs --all skips Antigravity when ~/.gemini/config is absent and includes it when present', async t => {
+  // Case 1: ~/.gemini/config absent -> Antigravity skipped
+  {
+    const { homeDir } = installerFixture(t);
+    const prepared = await main(['--all', '--prepare-only'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('--prepare-only must not invoke CLIs'); },
+    });
+    assert.equal(prepared.antigravity, false);
+    assert.equal(prepared.antigravityDestination, null);
+    assert.equal(fs.existsSync(path.join(homeDir, '.gemini')), false);
+  }
+
+  // Case 2: ~/.gemini/config exists -> Antigravity automatically included
+  {
+    const { homeDir } = installerFixture(t);
+    fs.mkdirSync(path.join(homeDir, '.gemini', 'config'), { recursive: true });
+    const prepared = await main(['--all', '--prepare-only'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('--prepare-only must not invoke CLIs'); },
+    });
+    assert.equal(prepared.antigravity, true);
+    assert.equal(fs.existsSync(path.join(prepared.antigravityDestination, 'plugin.json')), true);
+    assert.equal(fs.existsSync(prepared.antigravitySidecarPath), true);
+  }
+});
+
+test('Antigravity upgrade/re-install is idempotent and failure rolls back both plugin and sidecar cleanly', async t => {
+  // 1. Fresh --all install fails during Claude CLI step -> rolls back Antigravity plugin AND sidecar completely
+  {
+    const { homeDir } = installerFixture(t);
+    const agConfigDir = path.join(homeDir, '.gemini', 'config');
+    fs.mkdirSync(agConfigDir, { recursive: true });
+    const pluginDir = path.join(agConfigDir, 'plugins', PLUGIN_NAME);
+    const sidecarPath = path.join(agConfigDir, 'sidecars', 'multi-agent-bridge-host', 'sidecar.json');
+
+    await assert.rejects(
+      main(['--all'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute(app, args) {
+          if (app === 'claude' && args[1] === 'install') throw new Error('simulated claude install failure');
+          return '[]';
+        },
+      }),
+      /simulated claude install failure/,
+    );
+    assert.equal(fs.existsSync(pluginDir), false, 'fresh Antigravity plugin must be rolled back on failure');
+    assert.equal(fs.existsSync(sidecarPath), false, 'fresh Antigravity sidecar must be rolled back on failure');
+  }
+
+  // 2. Re-install idempotency + upgrade rollback restores previous plugin and previous sidecar
+  {
+    const { homeDir } = installerFixture(t);
+    const agConfigDir = path.join(homeDir, '.gemini', 'config');
+    fs.mkdirSync(agConfigDir, { recursive: true });
+
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { return '[]'; } });
+    const second = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { return '[]'; } });
+    assert.equal(second.antigravityDestination, first.antigravityDestination);
+    assert.equal(second.antigravitySidecarBackup, null, 'unchanged sidecar.json needs no rewrite or backup');
+
+    // Run a third time to verify backup pruning bounds identical backups
+    await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { return '[]'; } });
+    const backups = fs.readdirSync(path.join(agConfigDir, 'plugins')).filter(name => name.startsWith(`.${PLUGIN_NAME}.backup-`));
+    assert.equal(backups.length, 1, 'identical Antigravity backups should be pruned to one');
+
+    // Customize sidecar.json to simulate an upgrade changing sidecar content, then fail during --all
+    const priorSidecar = JSON.stringify({ command: 'node', args: ['/prior/antigravity-host.mjs'], restart_policy: 'always' }, null, 2) + '\n';
+    fs.writeFileSync(first.antigravitySidecarPath, priorSidecar);
+
+    await assert.rejects(
+      main(['--all'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute(app, args) {
+          if (app === 'claude' && args[1] === 'install') throw new Error('simulated upgrade failure');
+          return '[]';
+        },
+      }),
+      /simulated upgrade failure/,
+    );
+    assert.equal(fs.existsSync(path.join(first.antigravityDestination, 'plugin.json')), true, 'prior Antigravity plugin must remain intact');
+    assert.equal(fs.readFileSync(first.antigravitySidecarPath, 'utf8'), priorSidecar, 'prior sidecar.json must be restored on rollback');
+  }
+
+  // 3. prepareInstallation rollback when sidecar write itself fails inside writeJsonAtomic
+  {
+    const { homeDir } = installerFixture(t);
+    const agConfigDir = path.join(homeDir, '.gemini', 'config');
+    const sidecarBackupDir = path.join(agConfigDir, 'sidecars', 'multi-agent-bridge-host', '.multi-agent-bridge-backups');
+    // Unmarked backup folder causes privateBackupFolder inside writeJsonAtomic to fail after plugin staging.
+    fs.mkdirSync(sidecarBackupDir, { recursive: true });
+    assert.throws(
+      () => prepareInstallation({ homeDir, env: {}, codex: false, claude: false, antigravity: true, log() {} }),
+      /not installer-owned/,
+    );
+    assert.equal(
+      fs.existsSync(path.join(agConfigDir, 'plugins', PLUGIN_NAME)),
+      false,
+      'Antigravity plugin stage must be rolled back when sidecar write fails',
+    );
+  }
+});

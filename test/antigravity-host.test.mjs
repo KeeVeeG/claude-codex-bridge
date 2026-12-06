@@ -1,0 +1,368 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import path from 'node:path';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import {
+  getAntigravityConversation,
+  getAntigravityHosts,
+  listAntigravityConversations,
+  probeAntigravityHost,
+  sendToAntigravity,
+  startAntigravityHostServer,
+} from '../lib/antigravity-host.mjs';
+import { nativeFixture } from './native-helpers.mjs';
+
+const fakeCliPath = fileURLToPath(new URL('./fixtures/fake-antigravity-cli.mjs', import.meta.url));
+
+async function mockLsServer(t, { csrfToken, conversations }) {
+  const sockets = new Set();
+  const server = http.createServer((req, res) => {
+    req.on('error', () => {});
+    res.on('error', () => {});
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      if (req.headers['x-antigravity-csrf-token'] !== csrfToken) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'unauthenticated' }));
+        return;
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (req.url === '/product.v1.ConversationService/ListConversations') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversations: [...conversations.values()] }));
+        return;
+      }
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        const found = conversations.get(body.conversationId);
+        if (!found) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 'not_found' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversation: found }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  server.on('connection', socket => {
+    sockets.add(socket);
+    socket.on('error', () => {});
+    socket.once('close', () => sockets.delete(socket));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); });
+  });
+  const close = async () => {
+    for (const socket of sockets) socket.destroy();
+    if (!server.listening) return;
+    await new Promise(resolve => server.close(resolve));
+  };
+  t.after(close);
+  return { lsAddress: `127.0.0.1:${server.address().port}`, close };
+}
+
+function rawPskRequest({ port, identity, tokenHex, method = 'POST', url = '/list', generationHeader, body = '{}' }) {
+  return new Promise((resolve, reject) => {
+    const payload = Buffer.from(body, 'utf8');
+    const req = https.request({
+      minVersion: 'TLSv1.2',
+      maxVersion: 'TLSv1.2',
+      ciphers: 'PSK-AES128-GCM-SHA256',
+      secureOptions: crypto.constants.SSL_OP_NO_TICKET,
+      agent: false,
+      host: '127.0.0.1',
+      port,
+      method,
+      path: url,
+      pskCallback: () => ({ identity, psk: Buffer.from(tokenHex, 'hex') }),
+      checkServerIdentity: () => undefined,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(method === 'POST' ? { 'Content-Length': payload.length } : {}),
+        ...(generationHeader !== undefined ? { 'X-Bridge-Generation': generationHeader } : {}),
+      },
+    }, res => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = JSON.parse(text); } catch {}
+        resolve({ statusCode: res.statusCode, text, json });
+      });
+    });
+    req.setTimeout(5000, () => req.destroy(new Error('PSK request timed out')));
+    req.on('error', reject);
+    if (method === 'POST') req.end(payload);
+    else req.end();
+  });
+}
+
+function readJsonl(file) {
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
+}
+
+test('Antigravity host enforces TLS 1.2 PSK, never persists LS secrets, enforces allowlist, and checks GetConversation before CLI send', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = `super-secret-csrf-${crypto.randomUUID()}`;
+  const logFile = path.join(fixture.root, 'host-cli.jsonl');
+  const conversations = new Map([
+    ['conv-idle', { conversationId: 'conv-idle', annotations: { title: 'Idle One', archived: false }, state: { runState: 'RUN_STATE_IDLE' } }],
+    ['conv-running', { conversationId: 'conv-running', annotations: { title: 'Busy One', archived: false }, state: { runState: 'RUN_STATE_RUNNING' } }],
+    ['conv-archived', { conversationId: 'conv-archived', annotations: { title: 'Archived One', archived: true }, state: { runState: 'RUN_STATE_IDLE' } }],
+  ]);
+  const ls = await mockLsServer(t, { csrfToken, conversations });
+  const binary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: ls.lsAddress,
+    csrfToken,
+    binary,
+    env: { ...process.env, FAKE_ANTIGRAVITY_LOG_FILE: logFile, FAKE_ANTIGRAVITY_MODE: 'ok' },
+  });
+  t.after(() => host.close());
+
+  // 1. Registry file NEVER persists ANTIGRAVITY_CSRF_TOKEN or ANTIGRAVITY_LS_ADDRESS.
+  const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
+  const rawRegistry = fs.readFileSync(hostFile, 'utf8');
+  assert.doesNotMatch(rawRegistry, new RegExp(csrfToken));
+  assert.doesNotMatch(rawRegistry, /ANTIGRAVITY_CSRF_TOKEN/);
+  assert.doesNotMatch(rawRegistry, /ANTIGRAVITY_LS_ADDRESS/);
+  assert.equal(rawRegistry.includes(ls.lsAddress), false, 'lsAddress must never be persisted to antigravity-host.json');
+  const published = JSON.parse(rawRegistry);
+  assert.equal(published.schemaVersion, 1);
+  assert.equal(published.pid, process.pid);
+  assert.equal(published.port, host.port);
+  assert.equal(published.generation, host.generation);
+
+  // 2. Wrong PSK key and wrong PSK identity fail TLS handshake.
+  const wrongToken = '0'.repeat(32) === published.token ? 'f'.repeat(32) : '0'.repeat(32);
+  await assert.rejects(rawPskRequest({
+    port: host.port,
+    identity: published.generation,
+    tokenHex: wrongToken,
+    generationHeader: published.generation,
+  }));
+  await assert.rejects(rawPskRequest({
+    port: host.port,
+    identity: crypto.randomUUID(),
+    tokenHex: published.token,
+    generationHeader: published.generation,
+  }));
+
+  // 3. Valid PSK with wrong X-Bridge-Generation header is rejected with 403.
+  const badGen = await rawPskRequest({
+    port: host.port,
+    identity: published.generation,
+    tokenHex: published.token,
+    generationHeader: crypto.randomUUID(),
+  });
+  assert.equal(badGen.statusCode, 403);
+  assert.equal(badGen.json?.reason, 'access_denied');
+
+  // 4. Least-privilege allowlist rejects unknown routes and non-POST methods.
+  const delRes = await rawPskRequest({
+    port: host.port,
+    identity: published.generation,
+    tokenHex: published.token,
+    generationHeader: published.generation,
+    method: 'POST',
+    url: '/delete',
+  });
+  assert.equal(delRes.statusCode, 404);
+
+  const createRes = await rawPskRequest({
+    port: host.port,
+    identity: published.generation,
+    tokenHex: published.token,
+    generationHeader: published.generation,
+    method: 'POST',
+    url: '/CreateConversation',
+  });
+  assert.equal(createRes.statusCode, 404);
+
+  const getMethodRes = await rawPskRequest({
+    port: host.port,
+    identity: published.generation,
+    tokenHex: published.token,
+    generationHeader: published.generation,
+    method: 'GET',
+    url: '/list',
+  });
+  assert.equal(getMethodRes.statusCode, 405);
+
+  // 5. Dual-mode client via host proxy (env has ZERO ANTIGRAVITY_* vars).
+  const probeHost = await probeAntigravityHost({ stateDir: fixture.stateDir, env: {} });
+  assert.equal(probeHost.configured, true);
+  assert.equal(probeHost.reachable, true);
+  assert.equal(probeHost.mode, 'host');
+  assert.equal(probeHost.binaryAvailable, true);
+
+  const listed = await listAntigravityConversations({ stateDir: fixture.stateDir, env: {} });
+  assert.deepEqual(listed.conversations.map(c => c.conversation_id).sort(), ['conv-idle', 'conv-running']);
+
+  const got = await getAntigravityConversation({ stateDir: fixture.stateDir, env: {}, conversationId: 'conv-running' });
+  assert.equal(got.status, 'running');
+
+  // 6. Mandatory GetConversation before CLI send: 404 & archived NEVER invoke CLI!
+  await assert.rejects(
+    sendToAntigravity({ stateDir: fixture.stateDir, env: {}, conversationId: 'conv-missing', text: 'do not send' }),
+    err => err.reason === 'target_unavailable' && err.deliveryUnknown === false,
+  );
+  await assert.rejects(
+    sendToAntigravity({ stateDir: fixture.stateDir, env: {}, conversationId: 'conv-archived', text: 'do not send' }),
+    err => err.reason === 'target_unavailable' && err.deliveryUnknown === false,
+  );
+  assert.equal(readJsonl(logFile).length, 0, 'CLI must never run for 404 or archived conversations');
+
+  // 7. Valid sends succeed via host proxy and return targetStatus.
+  const sentIdle = await sendToAntigravity({ stateDir: fixture.stateDir, env: {}, conversationId: 'conv-idle', text: 'hello idle' });
+  assert.equal(sentIdle.status, 'submitted');
+  assert.equal(sentIdle.targetStatus, 'idle');
+
+  const sentRunning = await sendToAntigravity({ stateDir: fixture.stateDir, env: {}, conversationId: 'conv-running', text: 'hello running' });
+  assert.equal(sentRunning.status, 'submitted');
+  assert.equal(sentRunning.targetStatus, 'running');
+  assert.equal(readJsonl(logFile).length, 2);
+
+  // 8. Dual-mode direct client also works with ANTIGRAVITY_LS_ADDRESS + ANTIGRAVITY_CSRF_TOKEN.
+  const directEnv = { ...process.env, ANTIGRAVITY_LS_ADDRESS: ls.lsAddress, ANTIGRAVITY_CSRF_TOKEN: csrfToken, FAKE_ANTIGRAVITY_LOG_FILE: logFile };
+  const directProbe = await probeAntigravityHost({ stateDir: fixture.stateDir, env: directEnv, binary });
+  assert.equal(directProbe.mode, 'direct');
+  assert.equal(directProbe.reachable, true);
+  const directSent = await sendToAntigravity({
+    stateDir: fixture.stateDir,
+    env: directEnv,
+    conversationId: 'conv-idle',
+    text: 'hello direct',
+    binary,
+  });
+  assert.equal(directSent.status, 'submitted');
+  assert.equal(readJsonl(logFile).length, 3);
+
+  // 9. Clean close() removes antigravity-host.json when last host exits.
+  await host.close();
+  assert.equal(fs.existsSync(hostFile), false);
+  assert.deepEqual(await getAntigravityHosts({ stateDir: fixture.stateDir }), []);
+});
+
+test('Dead PID pruning, multi-host newest-wins failover, and partial unpublishing on close()', async t => {
+  const fixture = await nativeFixture(t);
+  const logFile1 = path.join(fixture.root, 'host1.jsonl');
+  const logFile2 = path.join(fixture.root, 'host2.jsonl');
+  const binary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
+
+  const ls1 = await mockLsServer(t, {
+    csrfToken: 'tok-1',
+    conversations: new Map([
+      ['conv-only-1', { conversationId: 'conv-only-1', annotations: { title: 'Only On 1' }, state: { runState: 'RUN_STATE_IDLE' } }],
+      ['conv-shared', { conversationId: 'conv-shared', annotations: { title: 'Title From Host 1' }, state: { runState: 'RUN_STATE_IDLE' } }],
+    ]),
+  });
+  const ls2 = await mockLsServer(t, {
+    csrfToken: 'tok-2',
+    conversations: new Map([
+      ['conv-only-2', { conversationId: 'conv-only-2', annotations: { title: 'Only On 2' }, state: { runState: 'RUN_STATE_RUNNING' } }],
+      ['conv-shared', { conversationId: 'conv-shared', annotations: { title: 'Title From Host 2' }, state: { runState: 'RUN_STATE_RUNNING' } }],
+    ]),
+  });
+
+  // Pre-seed a dead PID record in antigravity-host.json.
+  fs.mkdirSync(fixture.stateDir, { recursive: true });
+  const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
+  const deadRecord = {
+    schemaVersion: 1,
+    pid: 2_147_483_647,
+    port: 49152,
+    generation: crypto.randomUUID(),
+    token: 'a'.repeat(32),
+    publishedAt: Date.now() - 5000,
+    hosts: [],
+  };
+  fs.writeFileSync(hostFile, JSON.stringify(deadRecord, null, 2));
+  assert.deepEqual(await getAntigravityHosts({ stateDir: fixture.stateDir }), [], 'dead PID should be filtered out');
+
+  // Start host 1 -> dead PID pruned from disk.
+  const host1 = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: ls1.lsAddress,
+    csrfToken: 'tok-1',
+    binary,
+    env: { ...process.env, FAKE_ANTIGRAVITY_LOG_FILE: logFile1, FAKE_ANTIGRAVITY_MODE: 'ok' },
+  });
+  t.after(() => host1.close());
+
+  const afterHost1 = JSON.parse(fs.readFileSync(hostFile, 'utf8'));
+  assert.equal(afterHost1.pid, process.pid);
+  assert.equal(afterHost1.hosts.length, 0, 'dead PID must be pruned when publishing a new host');
+
+  // Ensure strictly newer publishedAt for host 2.
+  await delay(25);
+  const host2 = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: ls2.lsAddress,
+    csrfToken: 'tok-2',
+    binary,
+    env: { ...process.env, FAKE_ANTIGRAVITY_LOG_FILE: logFile2, FAKE_ANTIGRAVITY_MODE: 'ok' },
+  });
+  t.after(() => host2.close());
+
+  // Newest live host wins in getAntigravityHosts ordering.
+  const liveHosts = await getAntigravityHosts({ stateDir: fixture.stateDir });
+  assert.equal(liveHosts.length, 2);
+  assert.equal(liveHosts[0].generation, host2.generation);
+  assert.equal(liveHosts[1].generation, host1.generation);
+
+  // Listing merges both hosts, preferring newest host's record for conv-shared.
+  const listed = await listAntigravityConversations({ stateDir: fixture.stateDir, env: {} });
+  const byId = new Map(listed.conversations.map(c => [c.conversation_id, c]));
+  assert.equal(byId.get('conv-shared')?.title, 'Title From Host 2');
+  assert.equal(byId.get('conv-only-1')?.title, 'Only On 1');
+  assert.equal(byId.get('conv-only-2')?.title, 'Only On 2');
+
+  // GetConversation resolves newest host for shared and fails over to host 1 for conv-only-1.
+  const shared = await getAntigravityConversation({ stateDir: fixture.stateDir, env: {}, conversationId: 'conv-shared' });
+  assert.equal(shared.title, 'Title From Host 2');
+  const only1 = await getAntigravityConversation({ stateDir: fixture.stateDir, env: {}, conversationId: 'conv-only-1' });
+  assert.equal(only1.title, 'Only On 1');
+
+  // Multi-host send routes conv-only-1 -> host1 and conv-only-2 -> host2.
+  const sent1 = await sendToAntigravity({ stateDir: fixture.stateDir, env: {}, conversationId: 'conv-only-1', text: 'to host 1' });
+  assert.equal(sent1.status, 'submitted');
+  assert.equal(readJsonl(logFile1).length, 1);
+  assert.equal(readJsonl(logFile2).length, 0);
+
+  const sent2 = await sendToAntigravity({ stateDir: fixture.stateDir, env: {}, conversationId: 'conv-only-2', text: 'to host 2' });
+  assert.equal(sent2.status, 'submitted');
+  assert.equal(sent2.targetStatus, 'running');
+  assert.equal(readJsonl(logFile2).length, 1);
+
+  // If host 2's LS goes down, failover to host 1 still lists conv-only-1 (with a partial warning) and resolves it.
+  await ls2.close();
+  const degradedList = await listAntigravityConversations({ stateDir: fixture.stateDir, env: {} });
+  assert.ok(degradedList.conversations.some(c => c.conversation_id === 'conv-only-1'));
+  assert.ok(degradedList.warnings.length >= 1);
+  const failoverGet = await getAntigravityConversation({ stateDir: fixture.stateDir, env: {}, conversationId: 'conv-only-1' });
+  assert.equal(failoverGet.title, 'Only On 1');
+
+  // Closing host 2 leaves host 1 published; closing host 1 deletes the registry file.
+  await host2.close();
+  assert.equal(fs.existsSync(hostFile), true);
+  const remaining = await getAntigravityHosts({ stateDir: fixture.stateDir });
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].generation, host1.generation);
+
+  await host1.close();
+  assert.equal(fs.existsSync(hostFile), false);
+});

@@ -18,8 +18,23 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
+      - run: npm run manifests:check
       - run: npm test
       - run: npm run package
+  antigravity-integration:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run multi-process Antigravity bridge integration suite
+        run: node --test test/integration/antigravity-bridge.mjs
   macos-ssh:
     runs-on: macos-latest
     timeout-minutes: 8

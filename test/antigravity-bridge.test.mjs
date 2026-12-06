@@ -1,0 +1,868 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { runAntigravityCallerHook } from '../hooks/antigravity-caller.mjs';
+import { startAntigravityHostServer } from '../lib/antigravity-host.mjs';
+import { getBridgeConversation } from '../lib/bridge-history.mjs';
+import { executeBridgeTool } from '../lib/bridge-service.mjs';
+import { canonicalClaudeSocket } from '../lib/claude-sessions.mjs';
+import { publishCodexHost } from '../lib/codex-host.mjs';
+import { runMcpServer } from '../scripts/mcp.mjs';
+import { encodeFrame, messageTool, mockPipe, nativeFixture } from './native-helpers.mjs';
+
+const fakeCliPath = fileURLToPath(new URL('./fixtures/fake-antigravity-cli.mjs', import.meta.url));
+const procStart = process.platform === 'win32' ? '133700000000000000' : 'Thu Oct  8 02:03:04 2026';
+const pidDomain = process.platform === 'win32' ? `win32:${os.hostname().toLowerCase()}` : 'darwin';
+
+const listThreadsTool = {
+  name: 'list_threads',
+  namespace: 'codex_app',
+  inputSchema: { type: 'object', properties: { limit: { type: 'integer' } } },
+};
+
+function readJsonl(file) {
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
+}
+
+async function mockLsServer(t, { csrfToken, conversations }) {
+  const sockets = new Set();
+  const server = http.createServer((req, res) => {
+    req.on('error', () => {});
+    res.on('error', () => {});
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      if (req.headers['x-antigravity-csrf-token'] !== csrfToken) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'unauthenticated' }));
+        return;
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (req.url === '/product.v1.ConversationService/ListConversations') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversations: [...conversations.values()] }));
+        return;
+      }
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        const found = conversations.get(body.conversationId);
+        if (!found) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 'not_found' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversation: found }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  server.on('connection', socket => {
+    sockets.add(socket);
+    socket.on('error', () => {});
+    socket.once('close', () => sockets.delete(socket));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); });
+  });
+  const close = async () => {
+    for (const socket of sockets) socket.destroy();
+    if (!server.listening) return;
+    await new Promise(resolve => server.close(resolve));
+  };
+  t.after(close);
+  return { lsAddress: `127.0.0.1:${server.address().port}`, close };
+}
+
+async function claudeSessionFixture(t, root, cwd, { sessionId = crypto.randomUUID(), name = 'Claude Session' } = {}) {
+  const registryDir = path.join(root, `claude-reg-${crypto.randomUUID().slice(0, 8)}`);
+  fs.mkdirSync(registryDir, { recursive: true });
+  const pipe = await mockPipe(t);
+  const record = {
+    pid: process.pid,
+    sessionId,
+    entrypoint: 'cli',
+    procStart,
+    pidDomain,
+    messagingSocketPath: pipe.pipePath,
+    cwd,
+    name,
+    version: '2.1.335',
+    status: 'idle',
+  };
+  fs.writeFileSync(path.join(registryDir, `${process.pid}.json`), JSON.stringify(record));
+  const hash = crypto.createHash('sha256').update(canonicalClaudeSocket(pipe.pipePath)).digest('hex');
+  const token = '2'.repeat(32);
+  fs.writeFileSync(path.join(registryDir, `${process.pid}.${hash}.key`), JSON.stringify({
+    peerToken: token,
+    procStartFt: procStart,
+    pidDomain,
+  }));
+  const processProbe = async pid => (pid === process.pid ? { start: procStart } : { missing: true });
+  return { registryDir, sessionId, pipe, token, processProbe };
+}
+
+async function codexDesktopFixture(t, cwd, { threadId = `codex-${crypto.randomUUID().slice(0, 8)}`, title = 'Codex Task' } = {}) {
+  const sentPrompts = [];
+  const pipe = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') {
+        socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, result: { tools: [messageTool, listThreadsTool] } }));
+      } else if (message.method === 'tools/call' && message.params?.tool === 'list_threads') {
+        socket.write(encodeFrame({
+          jsonrpc: '2.0',
+          id: message.id,
+          result: {
+            success: true,
+            contentItems: [{
+              type: 'inputText',
+              text: JSON.stringify({
+                threads: [{ id: threadId, kind: 'codex', hostId: 'local', title, status: 'idle', cwd }],
+              }),
+            }],
+          },
+        }));
+      } else if (message.method === 'tools/call' && message.params?.tool === 'send_message_to_thread') {
+        sentPrompts.push(message.params.arguments);
+        socket.write(encodeFrame({
+          jsonrpc: '2.0',
+          id: message.id,
+          result: { success: true, contentItems: [{ type: 'inputText', text: 'sent' }] },
+        }));
+      }
+    },
+  });
+  return { pipe, threadId, sentPrompts };
+}
+
+async function invokeCallerHook(payload, env) {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  let output = '';
+  stdout.setEncoding('utf8');
+  stdout.on('data', chunk => { output += chunk; });
+  const run = runAntigravityCallerHook({ stdin, stdout, env });
+  stdin.end(JSON.stringify(payload));
+  await run;
+  assert.equal(output, '{}\n');
+}
+
+async function createInMemoryMcpClient(t, { env = {}, clientInfo = { name: 'test-client', version: '1.0.0' }, executor } = {}) {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const serverDone = runMcpServer({ input, output, env, ...(executor ? { executor } : {}) });
+  const pending = new Map();
+  let buffer = '';
+  output.setEncoding('utf8');
+  output.on('data', chunk => {
+    buffer += chunk;
+    for (;;) {
+      const nl = buffer.indexOf('\n');
+      if (nl < 0) break;
+      const line = buffer.slice(0, nl).trim();
+      buffer = buffer.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const resolve = pending.get(msg.id);
+        pending.delete(msg.id);
+        resolve(msg);
+      }
+    }
+  });
+  let nextId = 1;
+  const request = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error(`MCP request ${method} timed out`));
+    }, 10_000);
+    pending.set(id, msg => { clearTimeout(timer); resolve(msg); });
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+  });
+  const notify = (method, params = {}) => {
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+  };
+  t.after(async () => {
+    input.end();
+    await serverDone;
+  });
+  const initReply = await request('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo });
+  notify('notifications/initialized', {});
+  return { request, initReply, close: async () => { input.end(); await serverDone; } };
+}
+
+test('list_conversations({ app: "antigravity" }) works direct and via host proxy and validates limits', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = 'csrf-list-test';
+  const conversations = new Map([
+    ['ag-1', { conversationId: 'ag-1', annotations: { title: 'First AG', projectId: 'p1' }, state: { runState: 'RUN_STATE_IDLE' }, updatedAt: '2026-12-06T00:00:00Z' }],
+    ['ag-2', { conversationId: 'ag-2', annotations: { title: 'Second AG', projectId: 'p2' }, state: { runState: 'RUN_STATE_RUNNING' }, updatedAt: '2026-12-06T01:00:00Z' }],
+  ]);
+  const ls = await mockLsServer(t, { csrfToken, conversations });
+  const binary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
+
+  // Direct mode
+  const direct = await executeBridgeTool('list_conversations', { app: 'antigravity', limit: 1 }, {
+    stateDir: fixture.stateDir,
+    env: { ANTIGRAVITY_LS_ADDRESS: ls.lsAddress, ANTIGRAVITY_CSRF_TOKEN: csrfToken },
+  });
+  assert.equal(direct.app, 'antigravity');
+  assert.equal(direct.conversations.length, 1);
+  assert.deepEqual(direct.conversations[0], {
+    id: 'ag-1',
+    app: 'antigravity',
+    title: 'First AG',
+    status: 'idle',
+    cwd: '',
+    project_id: 'p1',
+    updated_at: '2026-12-06T00:00:00Z',
+  });
+  assert.deepEqual(direct.warnings, []);
+
+  // Host-proxy mode (caller env has NO ANTIGRAVITY_* vars)
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: ls.lsAddress,
+    csrfToken,
+    binary,
+  });
+  t.after(() => host.close());
+
+  const proxied = await executeBridgeTool('list_conversations', { app: 'antigravity', limit: 100 }, {
+    stateDir: fixture.stateDir,
+    env: {},
+  });
+  assert.equal(proxied.app, 'antigravity');
+  assert.equal(proxied.conversations.length, 2);
+
+  // Rejects limit: 0 and limit: 101
+  await assert.rejects(
+    executeBridgeTool('list_conversations', { app: 'antigravity', limit: 0 }, { stateDir: fixture.stateDir, env: {} }),
+    err => err.reason === 'invalid_argument',
+  );
+  await assert.rejects(
+    executeBridgeTool('list_conversations', { app: 'antigravity', limit: 101 }, { stateDir: fixture.stateDir, env: {} }),
+    err => err.reason === 'invalid_argument',
+  );
+});
+
+test('Codex -> Antigravity send covers idle/running, framing, idempotency, conflict, retry_failed, 404, NUL, oversized, and rejects transport', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = 'csrf-codex-to-ag';
+  const logFile = path.join(fixture.root, 'codex-to-ag.jsonl');
+  const scenarioFile = path.join(fixture.root, 'codex-to-ag-scenario.json');
+  fs.writeFileSync(scenarioFile, JSON.stringify({ mode: 'ok', logFile }));
+
+  const conversations = new Map([
+    ['ag-idle', { conversationId: 'ag-idle', annotations: { title: 'Idle AG' }, state: { runState: 'RUN_STATE_IDLE' } }],
+    ['ag-busy', { conversationId: 'ag-busy', annotations: { title: 'Busy AG' }, state: { runState: 'RUN_STATE_RUNNING' } }],
+  ]);
+  const ls = await mockLsServer(t, { csrfToken, conversations });
+  const binary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: ls.lsAddress,
+    csrfToken,
+    binary,
+    env: { ...process.env, FAKE_ANTIGRAVITY_SCENARIO_FILE: scenarioFile },
+  });
+  t.after(() => host.close());
+
+  const codex = await codexDesktopFixture(t, fixture.cwd, { threadId: 'codex-sender-1' });
+  const codexContext = {
+    stateDir: fixture.stateDir,
+    platform: 'win32',
+    metadata: { 'openai/threadId': codex.threadId },
+    env: { CODEX_APP_TOOLS_PIPE_PATH: codex.pipe.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  };
+
+  // Rejects transport on Antigravity sends
+  await assert.rejects(
+    executeBridgeTool('send', { app: 'antigravity', target_id: 'ag-idle', message: 'hi', transport: 'desktop' }, codexContext),
+    err => err.reason === 'invalid_argument',
+  );
+  assert.equal(readJsonl(logFile).length, 0);
+
+  // Send to idle target
+  const idleRes = await executeBridgeTool('send', {
+    app: 'antigravity',
+    target_id: 'ag-idle',
+    message: 'Hello idle Antigravity',
+    message_id: 'msg-idle-1',
+  }, codexContext);
+  assert.equal(idleRes.delivery.status, 'submitted');
+  assert.deepEqual(idleRes.delivery.from, { app: 'codex', id: codex.threadId });
+  assert.deepEqual(idleRes.delivery.to, { app: 'antigravity', id: 'ag-idle' });
+  assert.equal(idleRes.delivery.accepted_into_queue, undefined);
+  assert.equal(idleRes.outcome.reason, 'submitted');
+  assert.equal(idleRes.summary, 'Handed off; recipient outcome unknown.');
+
+  const callsAfterIdle = readJsonl(logFile);
+  assert.equal(callsAfterIdle.length, 1);
+  assert.match(callsAfterIdle[0].content, /^<cross-session-message from-kind="codex" from-id="codex-sender-1" bridge-message="msg-idle-1">/);
+  assert.match(callsAfterIdle[0].content, /Hello idle Antigravity/);
+  assert.match(callsAfterIdle[0].content, /<\/cross-session-message>$/);
+
+  // Idempotent replay with same message_id returns already_submitted without invoking CLI again
+  const replayRes = await executeBridgeTool('send', {
+    app: 'antigravity',
+    target_id: 'ag-idle',
+    message: 'Hello idle Antigravity',
+    message_id: 'msg-idle-1',
+  }, codexContext);
+  assert.equal(replayRes.outcome.reason, 'already_submitted');
+  assert.equal(readJsonl(logFile).length, 1);
+
+  // id_conflict on changed body with same message_id
+  await assert.rejects(
+    executeBridgeTool('send', {
+      app: 'antigravity',
+      target_id: 'ag-idle',
+      message: 'Different text',
+      message_id: 'msg-idle-1',
+    }, codexContext),
+    err => err.reason === 'id_conflict' && err.outcome?.delivered === false,
+  );
+  assert.equal(readJsonl(logFile).length, 1);
+
+  // Send to running target -> accepted_into_queue: true
+  const busyRes = await executeBridgeTool('send', {
+    app: 'antigravity',
+    target_id: 'ag-busy',
+    message: 'Queue into busy Antigravity',
+    message_id: 'msg-busy-1',
+  }, codexContext);
+  assert.equal(busyRes.delivery.status, 'submitted');
+  assert.equal(busyRes.delivery.accepted_into_queue, true);
+  assert.equal(busyRes.summary, 'Accepted into the recipient’s queue. No resend needed.');
+  assert.equal(readJsonl(logFile).length, 2);
+
+  // Pre-write dispatch failure -> recorded failed -> retry_failed: true succeeds
+  fs.writeFileSync(scenarioFile, JSON.stringify({ mode: 'pre_delivery_error', logFile }));
+  await assert.rejects(
+    executeBridgeTool('send', {
+      app: 'antigravity',
+      target_id: 'ag-idle',
+      message: 'Retry me',
+      message_id: 'msg-retry-1',
+    }, codexContext),
+    err => err.reason === 'request_rejected' && err.outcome?.delivered === false && err.outcome?.record?.status === 'failed',
+  );
+  assert.equal(readJsonl(logFile).length, 3);
+
+  // Without retry_failed: true, replay refuses without firing CLI
+  await assert.rejects(
+    executeBridgeTool('send', {
+      app: 'antigravity',
+      target_id: 'ag-idle',
+      message: 'Retry me',
+      message_id: 'msg-retry-1',
+    }, codexContext),
+    err => err.reason === 'request_rejected' && /retry_failed/.test(err.message),
+  );
+  assert.equal(readJsonl(logFile).length, 3);
+
+  // Fix CLI and retry with retry_failed: true
+  fs.writeFileSync(scenarioFile, JSON.stringify({ mode: 'ok', logFile }));
+  const retried = await executeBridgeTool('send', {
+    app: 'antigravity',
+    target_id: 'ag-idle',
+    message: 'Retry me',
+    message_id: 'msg-retry-1',
+    retry_failed: true,
+  }, codexContext);
+  assert.equal(retried.delivery.status, 'submitted');
+  assert.equal(readJsonl(logFile).length, 4);
+
+  // 404 target fails pre-write BEFORE recording or invoking CLI
+  await assert.rejects(
+    executeBridgeTool('send', {
+      app: 'antigravity',
+      target_id: 'ag-does-not-exist',
+      message: 'Never sent',
+      message_id: 'msg-404-unrecorded',
+    }, codexContext),
+    err => err.reason === 'target_unavailable' && err.outcome?.delivered === false,
+  );
+  assert.equal(readJsonl(logFile).length, 4);
+
+  // NUL and Windows oversized fail pre-write BEFORE recording or invoking CLI
+  await assert.rejects(
+    executeBridgeTool('send', {
+      app: 'antigravity',
+      target_id: 'ag-idle',
+      message: 'bad\0nul',
+      message_id: 'msg-nul-unrecorded',
+    }, codexContext),
+    err => err.reason === 'invalid_argument' && err.outcome?.delivered === false,
+  );
+  await assert.rejects(
+    executeBridgeTool('send', {
+      app: 'antigravity',
+      target_id: 'ag-idle',
+      message: 'x'.repeat(28_100),
+      message_id: 'msg-big-unrecorded',
+    }, codexContext),
+    err => err.reason === 'queued_message_too_long' && err.outcome?.delivered === false,
+  );
+  assert.equal(readJsonl(logFile).length, 4);
+
+  const ledger = await executeBridgeTool('list_deliveries', {}, codexContext);
+  const recordedIds = new Set(ledger.deliveries.map(d => d.message_id));
+  assert.equal(recordedIds.has('msg-404-unrecorded'), false);
+  assert.equal(recordedIds.has('msg-nul-unrecorded'), false);
+  assert.equal(recordedIds.has('msg-big-unrecorded'), false);
+});
+
+test('Claude -> Antigravity delivers through TLS-PSK host proxy with zero ANTIGRAVITY_* env vars', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = 'csrf-claude-to-ag';
+  const logFile = path.join(fixture.root, 'claude-to-ag.jsonl');
+  const conversations = new Map([
+    ['ag-target', { conversationId: 'ag-target', annotations: { title: 'Target AG' }, state: { runState: 'RUN_STATE_IDLE' } }],
+  ]);
+  const ls = await mockLsServer(t, { csrfToken, conversations });
+  const binary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: ls.lsAddress,
+    csrfToken,
+    binary,
+    env: { ...process.env, FAKE_ANTIGRAVITY_LOG_FILE: logFile, FAKE_ANTIGRAVITY_MODE: 'ok' },
+  });
+  t.after(() => host.close());
+
+  const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+  const claudeContext = {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    parentPid: process.pid,
+    processProbe: claude.processProbe,
+    env: { CLAUDE_CODE_MESSAGING_SOCKET: claude.pipe.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  };
+
+  const listed = await executeBridgeTool('list_conversations', { app: 'antigravity' }, claudeContext);
+  assert.deepEqual(listed.conversations.map(c => c.id), ['ag-target']);
+
+  const sent = await executeBridgeTool('send', {
+    app: 'antigravity',
+    target_id: 'ag-target',
+    message: 'Greetings from Claude Code',
+    message_id: 'claude-msg-1',
+  }, claudeContext);
+  assert.equal(sent.delivery.status, 'submitted');
+  assert.deepEqual(sent.delivery.from, { app: 'claude', id: claude.sessionId });
+  assert.deepEqual(sent.delivery.to, { app: 'antigravity', id: 'ag-target' });
+
+  const calls = readJsonl(logFile);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].content, new RegExp(`from-kind="claude" from-id="${claude.sessionId}"`));
+  assert.match(calls[0].content, /Greetings from Claude Code/);
+});
+
+test('Antigravity -> Claude and Antigravity -> Codex cover _meta, PreInvocation/PreToolUse hooks, disambiguation, env, wrong_tool, and ledger isolation', async t => {
+  const fixture = await nativeFixture(t);
+  const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd, { name: 'Target Claude' });
+  const codex = await codexDesktopFixture(t, fixture.cwd, { threadId: 'codex-target-1', title: 'Target Codex' });
+  publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipe.pipePath, threadId: codex.threadId });
+
+  const baseAgContext = {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    platform: 'win32',
+    env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  };
+
+  // List Claude conversations from Antigravity
+  const claudeList = await executeBridgeTool('list_conversations', { app: 'claude' }, baseAgContext);
+  assert.equal(claudeList.app, 'claude');
+  assert.equal(claudeList.conversations.length, 1);
+  assert.equal(claudeList.conversations[0].id, claude.sessionId);
+
+  // (a) Caller identified via _meta
+  const sentViaMeta = await executeBridgeTool('send', {
+    app: 'claude',
+    target_id: claude.sessionId,
+    message: 'Via _meta',
+    message_id: 'ag-meta-1',
+  }, {
+    ...baseAgContext,
+    metadata: { 'com.google.antigravity/conversationId': 'ag-conv-meta' },
+  });
+  assert.deepEqual(sentViaMeta.delivery.from, { app: 'antigravity', id: 'ag-conv-meta' });
+  assert.equal(claude.pipe.messages.at(-1).message.type, 'user');
+  assert.match(claude.pipe.messages.at(-1).message.message.content, /\[From Antigravity conversation "ag-conv-meta"; bridge message "ag-meta-1"\]/);
+
+  // (b) Caller identified via hooks/antigravity-caller.mjs (PreInvocation)
+  await invokeCallerHook(
+    { hookEventName: 'PreInvocation', conversationId: 'ag-conv-hook-1', cwd: fixture.cwd },
+    { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir },
+  );
+  const sentViaHook = await executeBridgeTool('send', {
+    app: 'claude',
+    target_id: claude.sessionId,
+    message: 'Via PreInvocation hook',
+    message_id: 'ag-hook-1',
+  }, baseAgContext);
+  assert.deepEqual(sentViaHook.delivery.from, { app: 'antigravity', id: 'ag-conv-hook-1' });
+
+  // Fail-closed caller_unverified when 2 distinct Antigravity conversations are simultaneously active via PreInvocation
+  await invokeCallerHook(
+    { hookEventName: 'PreInvocation', conversationId: 'ag-conv-hook-2', cwd: fixture.cwd },
+    { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir },
+  );
+  await assert.rejects(
+    executeBridgeTool('send', {
+      app: 'claude',
+      target_id: claude.sessionId,
+      message: 'Ambiguous caller',
+      message_id: 'ag-ambiguous-1',
+    }, baseAgContext),
+    err => err.reason === 'caller_unverified',
+  );
+
+  // Disambiguation 1: PreToolUse argsHash uniquely identifies ag-conv-hook-2
+  const disambigArgs = {
+    app: 'claude',
+    target_id: claude.sessionId,
+    message: 'Disambiguated via PreToolUse argsHash',
+    message_id: 'ag-disambig-args',
+  };
+  await invokeCallerHook(
+    {
+      hookEventName: 'PreToolUse',
+      conversationId: 'ag-conv-hook-2',
+      toolName: 'mcp__multi-agent-bridge__send',
+      toolInput: disambigArgs,
+    },
+    { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir },
+  );
+  const sentByArgs = await executeBridgeTool('send', disambigArgs, baseAgContext);
+  assert.deepEqual(sentByArgs.delivery.from, { app: 'antigravity', id: 'ag-conv-hook-2' });
+
+  // Disambiguation 2: PreToolUse toolCallId uniquely identifies ag-conv-hook-1
+  await invokeCallerHook(
+    {
+      hookEventName: 'PreToolUse',
+      conversationId: 'ag-conv-hook-1',
+      toolCallId: 'tool-call-unique-99',
+      toolName: 'send',
+      toolInput: { app: 'claude', target_id: claude.sessionId, message: 'other' },
+    },
+    { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir },
+  );
+  const sentByCallId = await executeBridgeTool('send', {
+    app: 'claude',
+    target_id: claude.sessionId,
+    message: 'Disambiguated via toolCallId',
+    message_id: 'ag-disambig-callid',
+  }, {
+    ...baseAgContext,
+    metadata: { 'antigravity/toolCallId': 'tool-call-unique-99' },
+  });
+  assert.deepEqual(sentByCallId.delivery.from, { app: 'antigravity', id: 'ag-conv-hook-1' });
+
+  // (c) Caller identified via ANTIGRAVITY_CONVERSATION_ID env var (with empty hook store in fresh stateDir)
+  const envFixture = await nativeFixture(t);
+  const sentViaEnv = await executeBridgeTool('send', {
+    app: 'claude',
+    target_id: claude.sessionId,
+    message: 'Via env conversation ID',
+    message_id: 'ag-env-1',
+  }, {
+    stateDir: envFixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    env: { ANTIGRAVITY_CONVERSATION_ID: 'ag-conv-env', MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  });
+  assert.deepEqual(sentViaEnv.delivery.from, { app: 'antigravity', id: 'ag-conv-env' });
+
+  // Antigravity -> Codex (list_conversations + send over mock Codex Desktop pipe)
+  const codexList = await executeBridgeTool('list_conversations', { app: 'codex' }, {
+    ...baseAgContext,
+    metadata: { 'com.google.antigravity/conversationId': 'ag-conv-meta' },
+  });
+  assert.equal(codexList.app, 'codex');
+  assert.equal(codexList.conversations.length, 1);
+  assert.equal(codexList.conversations[0].id, codex.threadId);
+  assert.equal(codexList.conversations[0].source, 'desktop');
+
+  const sentToCodex = await executeBridgeTool('send', {
+    app: 'codex',
+    target_id: codex.threadId,
+    message: 'Hello Codex from Antigravity',
+    message_id: 'ag-to-codex-1',
+  }, {
+    ...baseAgContext,
+    metadata: { 'com.google.antigravity/conversationId': 'ag-conv-meta' },
+  });
+  assert.equal(sentToCodex.delivery.status, 'submitted');
+  assert.deepEqual(sentToCodex.delivery.from, { app: 'antigravity', id: 'ag-conv-meta' });
+  assert.deepEqual(sentToCodex.delivery.to, { app: 'codex', id: codex.threadId });
+  assert.equal(codex.sentPrompts.length, 1);
+  assert.match(codex.sentPrompts[0].prompt, /\[From Antigravity conversation "ag-conv-meta"; bridge message "ag-to-codex-1"\]/);
+  assert.match(codex.sentPrompts[0].prompt, /Hello Codex from Antigravity/);
+
+  // Antigravity -> Antigravity rejected with wrong_tool
+  await assert.rejects(
+    executeBridgeTool('send', {
+      app: 'antigravity',
+      target_id: 'ag-other',
+      message: 'loopback self',
+    }, {
+      ...baseAgContext,
+      metadata: { 'com.google.antigravity/conversationId': 'ag-conv-meta' },
+    }),
+    err => err.reason === 'wrong_tool',
+  );
+
+  // list_deliveries for Antigravity caller + ledger isolation (antigravity:<id> vs other ag id vs same raw Codex id)
+  const deliveriesMeta = await executeBridgeTool('list_deliveries', {}, {
+    ...baseAgContext,
+    metadata: { 'com.google.antigravity/conversationId': 'ag-conv-meta' },
+  });
+  assert.equal(deliveriesMeta.application, 'antigravity');
+  assert.equal(deliveriesMeta.sender_id, 'ag-conv-meta');
+  assert.deepEqual(deliveriesMeta.deliveries.map(d => d.message_id).sort(), ['ag-meta-1', 'ag-to-codex-1']);
+
+  const deliveriesOtherAg = await executeBridgeTool('list_deliveries', {}, {
+    ...baseAgContext,
+    metadata: { 'com.google.antigravity/conversationId': 'ag-conv-empty' },
+  });
+  assert.equal(deliveriesOtherAg.deliveries.length, 0);
+
+  // A Codex caller with the exact same raw ID string does NOT see antigravity:<id> ledger entries
+  const deliveriesSameRawCodex = await executeBridgeTool('list_deliveries', {}, {
+    stateDir: fixture.stateDir,
+    metadata: { 'openai/threadId': 'ag-conv-meta' },
+    env: { CODEX_APP_TOOLS_PIPE_PATH: codex.pipe.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  });
+  assert.equal(deliveriesSameRawCodex.application, 'codex');
+  assert.equal(deliveriesSameRawCodex.deliveries.length, 0);
+});
+
+test('bridge-history.mjs panel_history emits zero RECORD_INVALID warnings with valid to_antigravity records in Codex and Claude ledgers', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = 'csrf-history-test';
+  const logFile = path.join(fixture.root, 'history-cli.jsonl');
+  const conversations = new Map([
+    ['ag-peer-1', { conversationId: 'ag-peer-1', annotations: { title: 'Peer AG' }, state: { runState: 'RUN_STATE_IDLE' } }],
+  ]);
+  const ls = await mockLsServer(t, { csrfToken, conversations });
+  const binary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: ls.lsAddress,
+    csrfToken,
+    binary,
+    env: { ...process.env, FAKE_ANTIGRAVITY_LOG_FILE: logFile, FAKE_ANTIGRAVITY_MODE: 'ok' },
+  });
+  t.after(() => host.close());
+
+  const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+  const codex = await codexDesktopFixture(t, fixture.cwd, { threadId: 'codex-owner-history' });
+  publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipe.pipePath, threadId: codex.threadId });
+
+  const codexContext = {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    platform: 'win32',
+    metadata: { 'openai/threadId': codex.threadId },
+    env: { CODEX_APP_TOOLS_PIPE_PATH: codex.pipe.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  };
+  const claudeContext = {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    parentPid: process.pid,
+    processProbe: claude.processProbe,
+    platform: 'win32',
+    env: { CLAUDE_CODE_MESSAGING_SOCKET: claude.pipe.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  };
+
+  // Codex sends to Claude AND to Antigravity (both land in Codex owner ledger)
+  await executeBridgeTool('send', { app: 'claude', target_id: claude.sessionId, message: 'Codex to Claude', message_id: 'hist-c2cl' }, codexContext);
+  await executeBridgeTool('send', { app: 'antigravity', target_id: 'ag-peer-1', message: 'Codex to Antigravity', message_id: 'hist-c2ag' }, codexContext);
+
+  // Claude sends to Codex AND to Antigravity (both land in Claude peer ledger)
+  await executeBridgeTool('send', { app: 'codex', target_id: codex.threadId, message: 'Claude to Codex', message_id: 'hist-cl2c' }, claudeContext);
+  await executeBridgeTool('send', { app: 'antigravity', target_id: 'ag-peer-1', message: 'Claude to Antigravity', message_id: 'hist-cl2ag' }, claudeContext);
+
+  const history = await executeBridgeTool('panel_history', { session_id: claude.sessionId }, codexContext);
+  assert.deepEqual(history.warnings, [], 'to_antigravity records must not trigger RECORD_INVALID warnings');
+  assert.deepEqual(history.messages.map(m => m.id).sort(), ['hist-c2cl', 'hist-cl2c']);
+
+  const directHistory = await getBridgeConversation({
+    stateDir: fixture.stateDir,
+    ownerThreadId: codex.threadId,
+    sessionId: claude.sessionId,
+  });
+  assert.deepEqual(directHistory.warnings, []);
+});
+
+test('bridge_doctor covers all 4 Antigravity readiness matrices', async t => {
+  // 1. Claude/Codex caller with NO Antigravity configured -> ready: true, no failing Antigravity checks
+  {
+    const fixture = await nativeFixture(t);
+    const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+    const codex = await codexDesktopFixture(t, fixture.cwd, { threadId: 'codex-doc-1' });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipe.pipePath, threadId: codex.threadId });
+
+    const claudeDoctor = await executeBridgeTool('bridge_doctor', {}, {
+      stateDir: fixture.stateDir,
+      registryDir: claude.registryDir,
+      parentPid: process.pid,
+      processProbe: claude.processProbe,
+      platform: 'win32',
+      env: { CLAUDE_CODE_MESSAGING_SOCKET: claude.pipe.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    });
+    assert.equal(claudeDoctor.application, 'claude');
+    assert.equal(claudeDoctor.ready, true);
+    assert.equal(claudeDoctor.checks.some(c => c.name.startsWith('antigravity_')), false);
+
+    const codexDoctor = await executeBridgeTool('bridge_doctor', {}, {
+      stateDir: fixture.stateDir,
+      registryDir: claude.registryDir,
+      processProbe: claude.processProbe,
+      platform: 'win32',
+      metadata: { 'openai/threadId': codex.threadId },
+      env: { CODEX_APP_TOOLS_PIPE_PATH: codex.pipe.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    });
+    assert.equal(codexDoctor.application, 'codex');
+    assert.equal(codexDoctor.ready, true);
+    assert.equal(codexDoctor.checks.some(c => c.name.startsWith('antigravity_')), false);
+  }
+
+  // 2. Antigravity caller with Antigravity reachable + Claude inbox ready (Codex absent) -> ready: true
+  {
+    const fixture = await nativeFixture(t);
+    const csrfToken = 'csrf-doc-2';
+    const ls = await mockLsServer(t, { csrfToken, conversations: new Map() });
+    const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+
+    const doc = await executeBridgeTool('bridge_doctor', {}, {
+      stateDir: fixture.stateDir,
+      registryDir: claude.registryDir,
+      processProbe: claude.processProbe,
+      platform: 'win32',
+      metadata: { 'com.google.antigravity/conversationId': 'ag-doc-2' },
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: ls.lsAddress,
+        ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+        MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: process.execPath,
+        MULTI_AGENT_BRIDGE_DAEMON: 'off',
+      },
+    });
+    assert.equal(doc.application, 'antigravity');
+    assert.equal(doc.ready, true);
+    assert.equal(doc.checks.find(c => c.name === 'antigravity_host')?.status, 'pass');
+    assert.equal(doc.checks.find(c => c.name === 'antigravity_binary')?.status, 'pass');
+    assert.equal(doc.checks.find(c => c.name === 'claude_inbox')?.status, 'pass');
+  }
+
+  // 3. Antigravity caller with Antigravity reachable + Codex ready (Claude absent) -> ready: true
+  {
+    const fixture = await nativeFixture(t);
+    const csrfToken = 'csrf-doc-3';
+    const ls = await mockLsServer(t, { csrfToken, conversations: new Map() });
+    const emptyRegistry = path.join(fixture.root, 'empty-claude-reg');
+    fs.mkdirSync(emptyRegistry, { recursive: true });
+    const codex = await codexDesktopFixture(t, fixture.cwd, { threadId: 'codex-doc-3' });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipe.pipePath, threadId: codex.threadId });
+
+    const doc = await executeBridgeTool('bridge_doctor', {}, {
+      stateDir: fixture.stateDir,
+      registryDir: emptyRegistry,
+      platform: 'win32',
+      metadata: { 'com.google.antigravity/conversationId': 'ag-doc-3' },
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: ls.lsAddress,
+        ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+        MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: process.execPath,
+        MULTI_AGENT_BRIDGE_DAEMON: 'off',
+      },
+    });
+    assert.equal(doc.application, 'antigravity');
+    assert.equal(doc.ready, true);
+    assert.equal(doc.checks.find(c => c.name === 'antigravity_host')?.status, 'pass');
+    assert.equal(doc.checks.find(c => c.name === 'codex_context')?.status, 'pass');
+  }
+
+  // 4. Antigravity caller when LS unreachable -> ready: false with actionable diagnosis
+  {
+    const fixture = await nativeFixture(t);
+    const deadLs = await mockLsServer(t, { csrfToken: 'tok', conversations: new Map() });
+    const deadAddress = deadLs.lsAddress;
+    await deadLs.close();
+    const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+
+    const doc = await executeBridgeTool('bridge_doctor', {}, {
+      stateDir: fixture.stateDir,
+      registryDir: claude.registryDir,
+      processProbe: claude.processProbe,
+      platform: 'win32',
+      metadata: { 'com.google.antigravity/conversationId': 'ag-doc-4' },
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: deadAddress,
+        ANTIGRAVITY_CSRF_TOKEN: 'tok',
+        MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: process.execPath,
+        MULTI_AGENT_BRIDGE_DAEMON: 'off',
+      },
+    });
+    assert.equal(doc.application, 'antigravity');
+    assert.equal(doc.ready, false);
+    assert.equal(doc.checks.find(c => c.name === 'antigravity_host')?.status, 'fail');
+    assert.ok(doc.diagnosis);
+    assert.equal(doc.diagnosis.reason, 'route_unavailable');
+    assert.ok(doc.diagnosis.next_action.length > 10);
+  }
+});
+
+test('runMcpServer enforces v2.0.0 identity, unified tool list, and claude_mod_inbox rejects Antigravity caller metadata', async t => {
+  const fixture = await nativeFixture(t);
+  const client = await createInMemoryMcpClient(t, {
+    env: { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    clientInfo: { name: 'claude-code', version: '2.1.335' },
+  });
+
+  assert.equal(client.initReply.result.serverInfo.name, 'multi-agent-bridge');
+  assert.equal(client.initReply.result.serverInfo.version, '2.0.0');
+
+  const listed = await client.request('tools/list');
+  const names = listed.result.tools.map(tool => tool.name);
+  assert.ok(names.includes('list_conversations'));
+  assert.ok(names.includes('send'));
+  assert.ok(names.includes('list_deliveries'));
+  assert.ok(names.includes('bridge_doctor'));
+  assert.ok(names.includes('claude_mod_inbox'));
+
+  // claude_mod_inbox rejects Antigravity caller metadata with access_denied
+  const denied = await client.request('tools/call', {
+    name: 'claude_mod_inbox',
+    arguments: { action: 'take', session_id: crypto.randomUUID(), instance: crypto.randomUUID() },
+    _meta: { 'com.google.antigravity/conversationId': 'ag-spoof-1' },
+  });
+  assert.equal(denied.result.isError, true);
+  assert.equal(denied.result._meta['multi-agent-bridge/outcome'].outcome.reason, 'access_denied');
+  assert.match(denied.result.content[0].text, /Antigravity callers cannot claim a Claude receiver/i);
+
+  // Schema rejects limit: 0 / limit: 101 at MCP validation boundary too
+  const badLimit = await client.request('tools/call', {
+    name: 'list_conversations',
+    arguments: { app: 'antigravity', limit: 101 },
+  });
+  assert.equal(badLimit.result.isError, true);
+  assert.equal(badLimit.result._meta['multi-agent-bridge/outcome'].outcome.reason, 'invalid_argument');
+});
