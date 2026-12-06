@@ -34,7 +34,9 @@ function startMcp(t, env = {}, { parentProxy = false, server = serverPath } = {}
     CLAUDE_CODEX_BRIDGE_STATE_DIR: path.join(temp, 'state'), CLAUDE_CODEX_BRIDGE_REGISTRY_DIR: path.join(temp, 'registry'),
     CLAUDE_CONFIG_DIR: path.join(temp, 'claude'), CODEX_HOME: path.join(temp, 'codex') };
   for (const name of ['CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_APP_TOOLS_PIPE_PATH', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN',
-    'CLAUDE_CODEX_BRIDGE_SSH_HOST', 'CLAUDE_CODEX_BRIDGE_CODEX_BIN']) delete childEnv[name];
+    'CLAUDE_CODEX_BRIDGE_SSH_HOST', 'CLAUDE_CODEX_BRIDGE_CODEX_BIN',
+    'ANTIGRAVITY_LS_ADDRESS', 'ANTIGRAVITY_CSRF_TOKEN', 'ANTIGRAVITY_CONVERSATION_ID', 'ANTIGRAVITY_PROJECT_ID',
+    'CLAUDE_CODEX_BRIDGE_ANTIGRAVITY_BIN', 'CLAUDE_CODEX_BRIDGE_ANTIGRAVITY_HOST', 'CLAUDE_CODEX_BRIDGE_CLIENT']) delete childEnv[name];
   Object.assign(childEnv, env);
   const args = parentProxy
     ? ['-e', 'const {spawn}=require("node:child_process"); const child=spawn(process.execPath,[process.argv[1]],{stdio:"inherit",windowsHide:true}); child.on("exit",code=>process.exit(code??1));', server]
@@ -233,6 +235,8 @@ test('MCP structured results match advertised schemas and expose identical text 
       title: 'Codex', status: 'idle', cwd: 'C:/project', host_id: 'local', source })), warnings: [] },
     send_to_claude: { delivery: publicDelivery({ ...record, receipt: { status: 'queued', method: 'claude_mod', acknowledged: true } }) },
     send_to_codex: { delivery: publicDelivery({ ...record, route: { from: route.to, to: route.from }, direction: 'to_codex' }) },
+    list_antigravity_conversations: { conversations: [{ conversation_id: 'ag-1', title: 'Antigravity', status: 'idle', project_id: 'proj-1', updated_at: '2026-01-01T00:00:00Z' }], warnings: [] },
+    send_to_antigravity: { delivery: publicDelivery({ ...record, route: { from: route.to, to: { kind: 'antigravity', id: 'ag-1' } }, direction: 'to_antigravity' }) },
     list_deliveries: { application: 'codex', sender_id: 'source', deliveries: [publicDelivery(record)] },
     bridge_doctor: { application: 'unknown', ready: false, checks: [{ name: 'caller', status: 'fail', detail: 'No verified sender.' }], plugin_version: 'test' },
     bridge_panel: { owner_thread_id: 'source', application: 'codex', sessions: [
@@ -252,6 +256,7 @@ test('MCP structured results match advertised schemas and expose identical text 
   for (const tool of TOOLS) {
     const args = tool.name === 'send_to_claude' ? { session_id: 'recipient', message: 'Text.' }
       : tool.name === 'send_to_codex' ? { thread_id: 'source', message: 'Text.' }
+      : tool.name === 'send_to_antigravity' ? { conversation_id: 'ag-1', message: 'Text.' }
       : tool.name === 'panel_send' ? { session_id: 'recipient', message: 'Text.', message_id: 'manual-one' }
       : tool.name === 'panel_retry_notice' ? { session_id: 'recipient', message_id: 'manual-one' }
       : tool.name === 'panel_history' ? { session_id: 'recipient' } : {};
@@ -550,13 +555,13 @@ test('MCP advertises direct, addressed messages without pair-management tools or
   assert.equal(initialized.result.serverInfo.icons[0].mimeType, 'image/svg+xml');
   const listed = await client.rpc('tools/list');
   assert.deepEqual(listed.result.tools.map(tool => tool.name).sort(), [
-    'bridge_doctor', 'bridge_panel', 'list_claude_sessions', 'list_codex_threads', 'list_deliveries', 'panel_history', 'panel_retry_notice', 'panel_send', 'send_to_claude', 'send_to_codex',
+    'bridge_doctor', 'bridge_panel', 'list_antigravity_conversations', 'list_claude_sessions', 'list_codex_threads', 'list_deliveries', 'panel_history', 'panel_retry_notice', 'panel_send', 'send_to_antigravity', 'send_to_claude', 'send_to_codex',
   ]);
   for (const tool of listed.result.tools) {
     assert.ok(tool.title.trim());
     assert.equal(tool.outputSchema.type, 'object');
     assert.equal(tool.outputSchema.additionalProperties, false);
-    const sending = ['send_to_claude', 'send_to_codex', 'panel_send', 'panel_retry_notice'].includes(tool.name);
+    const sending = ['send_to_claude', 'send_to_codex', 'send_to_antigravity', 'panel_send', 'panel_retry_notice'].includes(tool.name);
     assert.equal(tool.annotations.readOnlyHint, !sending && tool.name !== 'bridge_doctor');
     assert.equal(tool.annotations.destructiveHint, sending);
     assert.equal(tool.annotations.openWorldHint, false);

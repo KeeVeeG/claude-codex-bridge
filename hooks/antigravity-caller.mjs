@@ -1,0 +1,105 @@
+#!/usr/bin/env node
+// Antigravity hook script (SessionStart, PreInvocation, PreToolUse) that records
+// the active conversation identity into the shared bridge caller correlation store.
+// Fails open silently and always emits `{}` on stdout so it never blocks user work.
+import { isMainModule } from '../lib/entry-point.mjs';
+import { defaultStateDir } from '../lib/store.mjs';
+import { hashAntigravityArgs, recordAntigravityCaller } from '../lib/antigravity-caller.mjs';
+
+const MAX_STDIN_BYTES = 256 * 1024;
+
+function readBoundedStream(stream, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let done = false;
+    const finish = (error, value) => {
+      if (done) return;
+      done = true;
+      if (error) reject(error);
+      else resolve(value);
+    };
+    stream.on('data', chunk => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+      total += buf.length;
+      if (total > maxBytes) {
+        finish(new Error('Hook stdin payload exceeded size limit.'));
+        stream.destroy?.();
+        return;
+      }
+      chunks.push(buf);
+    });
+    stream.on('error', error => finish(error));
+    stream.on('end', () => {
+      try {
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, total));
+        finish(null, text);
+      } catch (error) {
+        finish(error);
+      }
+    });
+  });
+}
+
+function parseArgs(rawArgs) {
+  if (rawArgs === undefined || rawArgs === null) return undefined;
+  if (typeof rawArgs === 'string') {
+    if (!rawArgs.trim()) return undefined;
+    try { return JSON.parse(rawArgs); } catch { return undefined; }
+  }
+  if (typeof rawArgs === 'object') return rawArgs;
+  return undefined;
+}
+
+export async function runAntigravityCallerHook({
+  stdin = process.stdin,
+  stdout = process.stdout,
+  env = process.env,
+  now = Date.now(),
+} = {}) {
+  try {
+    const raw = await readBoundedStream(stdin, MAX_STDIN_BYTES);
+    if (raw.trim()) {
+      const payload = JSON.parse(raw);
+      if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+        const conversationId = payload.conversationId ?? payload.conversation_id;
+        if (typeof conversationId === 'string' && conversationId.trim()) {
+          const event = payload.hookEventName ?? payload.hook_event_name ?? payload.event ?? 'PreInvocation';
+          const cwd = typeof payload.cwd === 'string' ? payload.cwd : undefined;
+          const toolCall = (payload.toolCall && typeof payload.toolCall === 'object' && !Array.isArray(payload.toolCall))
+            ? payload.toolCall
+            : (payload.tool_call && typeof payload.tool_call === 'object' && !Array.isArray(payload.tool_call))
+              ? payload.tool_call
+              : undefined;
+          const toolCallId = toolCall?.id ?? payload.toolCallId ?? payload.tool_call_id ?? payload.toolUseId ?? payload.tool_use_id;
+          const toolName = toolCall?.name ?? payload.toolName ?? payload.tool_name;
+          const rawArgs = toolCall?.args ?? toolCall?.arguments ?? payload.toolInput ?? payload.tool_input;
+          const parsedArgs = parseArgs(rawArgs);
+          const argsHash = parsedArgs !== undefined ? hashAntigravityArgs(parsedArgs) : undefined;
+          const stateDir = defaultStateDir({ env });
+          recordAntigravityCaller({
+            stateDir,
+            conversationId,
+            toolCallId: typeof toolCallId === 'string' ? toolCallId : undefined,
+            toolName: typeof toolName === 'string' ? toolName : undefined,
+            argsHash,
+            cwd,
+            event: typeof event === 'string' ? event : 'PreInvocation',
+            now,
+          });
+        }
+      }
+    }
+  } catch {
+    // Fail open silently: never interfere with Antigravity sessions or permission policies.
+  }
+  try {
+    stdout.write('{}\n');
+  } catch {
+    // Ignore stdout write errors on closed pipes.
+  }
+}
+
+if (isMainModule(import.meta.url)) {
+  await runAntigravityCallerHook();
+}

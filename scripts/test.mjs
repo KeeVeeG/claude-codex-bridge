@@ -13,7 +13,11 @@ if (!tests.length) throw new Error('No tests found in test/.');
 // every file concurrently can exhaust their bounded lock-acquisition deadline.
 // Running inside a Claude Code or Codex session must not lend its runtime identity to the fixtures.
 const env = { ...process.env, CLAUDE_CODEX_BRIDGE_DAEMON: 'off' };
-for (const name of ['CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CODEX_APP_TOOLS_PIPE_PATH', 'CODEX_THREAD_ID']) delete env[name];
+for (const name of [
+  'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CODEX_APP_TOOLS_PIPE_PATH', 'CODEX_THREAD_ID',
+  'ANTIGRAVITY_LS_ADDRESS', 'ANTIGRAVITY_CSRF_TOKEN', 'ANTIGRAVITY_CONVERSATION_ID', 'ANTIGRAVITY_PROJECT_ID',
+  'CLAUDE_CODEX_BRIDGE_ANTIGRAVITY_BIN', 'CLAUDE_CODEX_BRIDGE_ANTIGRAVITY_HOST', 'CLAUDE_CODEX_BRIDGE_CLIENT',
+]) delete env[name];
 const result = spawnSync(process.execPath, ['--test', '--test-concurrency=1', ...tests], { cwd: root, stdio: 'inherit', windowsHide: true, env });
 if (result.error) throw result.error;
 process.exitCode = result.status ?? 1;

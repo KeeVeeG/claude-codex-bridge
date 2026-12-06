@@ -5,8 +5,12 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const RUNTIME_IDENTITY_ENV_VARS = ['CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN',
-  'CODEX_APP_TOOLS_PIPE_PATH', 'CODEX_THREAD_ID'];
+const RUNTIME_IDENTITY_ENV_VARS = [
+  'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN',
+  'CODEX_APP_TOOLS_PIPE_PATH', 'CODEX_THREAD_ID',
+  'ANTIGRAVITY_LS_ADDRESS', 'ANTIGRAVITY_CSRF_TOKEN', 'ANTIGRAVITY_CONVERSATION_ID', 'ANTIGRAVITY_PROJECT_ID',
+  'CLAUDE_CODEX_BRIDGE_ANTIGRAVITY_BIN', 'CLAUDE_CODEX_BRIDGE_ANTIGRAVITY_HOST', 'CLAUDE_CODEX_BRIDGE_CLIENT',
+];
 
 // Keep every test process off the real Codex daemon. Always force it (an inherited
 // value such as "on" must not win); only an explicitly injected fake command bypasses it.
