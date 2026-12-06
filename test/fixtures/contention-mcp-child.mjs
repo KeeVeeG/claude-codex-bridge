@@ -49,7 +49,7 @@ await runMcpServer({ deadlineMs, async executor(name, args, context) {
   try {
     return await executeBridgeTool(name, args, context);
   } finally {
-    if (name === 'send_to_claude' || name === 'panel_send') {
+    if (name === 'send' || name === 'send_to_claude' || name === 'panel_send') {
       process.send({ event: 'settled', aborted: context.signal.aborted,
         stop: context.signal.reason?.code, remainingMs: remainingMs(context.signal) });
     }

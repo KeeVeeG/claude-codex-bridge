@@ -22,7 +22,7 @@ const terminalMeta = threadId => ({ 'x-codex-turn-metadata': JSON.stringify({ th
 async function terminalSetup(t, extra = {}) {
   const threadId = randomUUID();
   const setup = await fakeDaemon(t, { threads: [{ id: threadId, originator: 'codex-tui', name: 'My terminal' }], ...extra });
-  const context = { env: { CLAUDE_CODEX_BRIDGE_STATE_DIR: setup.stateDir }, stateDir: setup.stateDir,
+  const context = { env: { MULTI_AGENT_BRIDGE_STATE_DIR: setup.stateDir }, stateDir: setup.stateDir,
     daemon: setup.daemon, metadata: terminalMeta(threadId) };
   return { ...setup, threadId, context };
 }
@@ -50,7 +50,7 @@ test('a Desktop-created conversation resumed in terminal and a new unknown conve
 test('a terminal caller remains identified when the daemon is down and ignores the startup thread ID', async t => {
   const down = await fakeDaemon(t, { unreachable: true });
   const threadId = randomUUID();
-  const status = await executeBridgeTool('list_deliveries', {}, { env: { CLAUDE_CODEX_BRIDGE_STATE_DIR: down.stateDir, CODEX_THREAD_ID: 'stale-startup-id' },
+  const status = await executeBridgeTool('list_deliveries', {}, { env: { MULTI_AGENT_BRIDGE_STATE_DIR: down.stateDir, CODEX_THREAD_ID: 'stale-startup-id' },
     stateDir: down.stateDir, daemon: down.daemon, metadata: terminalMeta(threadId) });
   assert.equal(status.sender_id, threadId);
   assert.deepEqual(down.requests(), []);
@@ -113,7 +113,7 @@ async function claudeCallerSetup(t, scenario, { entrypoint = 'cli', socketPath }
     JSON.stringify({ peerToken: '1'.repeat(32), [keyStartField]: processStart, pidDomain: record.pidDomain }));
   const processProbe = async pid => pid === process.pid ? { start: processStart } : { missing: true };
   // The Codex route under test is local. Claude identity and sockets still use the actual OS.
-  const context = { platform: 'win32', processProbe, env: { CLAUDE_CODEX_BRIDGE_STATE_DIR: daemon.stateDir, CLAUDE_CODEX_BRIDGE_REGISTRY_DIR: registryDir },
+  const context = { platform: 'win32', processProbe, env: { MULTI_AGENT_BRIDGE_STATE_DIR: daemon.stateDir, MULTI_AGENT_BRIDGE_REGISTRY_DIR: registryDir },
     stateDir: daemon.stateDir, registryDir, parentPid: process.pid, daemon: daemon.daemon };
   return { ...daemon, registryDir, record, context };
 }
@@ -121,7 +121,7 @@ async function claudeCallerSetup(t, scenario, { entrypoint = 'cli', socketPath }
 claudeTest('Claude sends to a terminal Codex session with the peer envelope, with no Desktop registered at all', async t => {
   const termId = randomUUID();
   const setup = await claudeCallerSetup(t, { threads: [{ id: termId, originator: 'codex-tui' }] });
-  const result = await executeBridgeTool('send_to_codex', { thread_id: termId, message: 'Review please.', message_id: 'm-1' }, setup.context);
+  const result = await executeBridgeTool('send', { app: 'codex', target_id: termId, message: 'Review please.', message_id: 'm-1' }, setup.context);
   assert.equal(result.delivery.status, 'submitted');
   assert.equal(storedDelivery(setup.stateDir, result.delivery).receipt.method, 'turn/start');
   const start = setup.requests().find(entry => entry.method === 'turn/start');
@@ -133,7 +133,7 @@ claudeTest('Claude sends to a terminal Codex session with the peer envelope, wit
 
 claudeTest('an exact ID the daemon does not claim still goes to the Desktop path as before', async t => {
   const setup = await claudeCallerSetup(t, { threads: [{ id: 'other', originator: 'codex-tui' }] });
-  await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: 'older-desktop-task', message: 'hi', message_id: 'm-2' }, setup.context),
+  await assert.rejects(() => executeBridgeTool('send', { app: 'codex', target_id: 'older-desktop-task', message: 'hi', message_id: 'm-2' }, setup.context),
     /No Codex Desktop registration is in this bridge’s state directory/);
   assert.equal(setup.requests().some(entry => entry.method === 'turn/start'), false);
   assert.ok(setup.requests().some(entry => entry.method === 'thread/read' && entry.params.threadId === 'older-desktop-task'),
@@ -142,7 +142,7 @@ claudeTest('an exact ID the daemon does not claim still goes to the Desktop path
 
 claudeTest('with the daemon down an ID takes the Desktop path and terminal support never starts anything', async t => {
   const setup = await claudeCallerSetup(t, { unreachable: true });
-  await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: 'any', message: 'hi', message_id: 'm-3' }, setup.context),
+  await assert.rejects(() => executeBridgeTool('send', { app: 'codex', target_id: 'any', message: 'hi', message_id: 'm-3' }, setup.context),
     /No Codex Desktop registration is in this bridge’s state directory/);
 });
 
@@ -152,9 +152,9 @@ claudeTest('a lost active-chat receipt stays uncertain on replay and never queue
   const desktop = await desktopApp(t, setup, [{ id: termId, title: 'Also listed in Desktop' }]);
   const queue = await fakeQueue(t);
   setup.context.queue = queue.queue;
-  await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: termId, message: 'x', message_id: 'm-4' }, setup.context),
+  await assert.rejects(() => executeBridgeTool('send', { app: 'codex', target_id: termId, message: 'x', message_id: 'm-4' }, setup.context),
     error => error.deliveryUnknown === true);
-  await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: termId, message: 'x', message_id: 'm-4' }, setup.context),
+  await assert.rejects(() => executeBridgeTool('send', { app: 'codex', target_id: termId, message: 'x', message_id: 'm-4' }, setup.context),
     /uncertain delivery/);
   assert.equal(countOf(setup, 'turn/start'), 1);
   assert.equal(countOf(setup, 'thread/queue/add'), 0);
@@ -167,9 +167,9 @@ claudeTest('a lost active-chat receipt stays uncertain on replay and never queue
 claudeTest('an ordinary send to a busy terminal session is submitted once with its message ID', async t => {
   const termId = randomUUID();
   const setup = await claudeCallerSetup(t, { threads: [{ id: termId, originator: 'codex-tui', status: { type: 'active' } }] });
-  const args = { thread_id: termId, message: 'x', message_id: 'm-5' };
-  assert.equal((await executeBridgeTool('send_to_codex', args, setup.context)).outcome.reason, 'submitted');
-  assert.equal((await executeBridgeTool('send_to_codex', args, setup.context)).outcome.reason, 'already_submitted');
+  const args = { app: 'codex', target_id: termId, message: 'x', message_id: 'm-5' };
+  assert.equal((await executeBridgeTool('send', args, setup.context)).outcome.reason, 'submitted');
+  assert.equal((await executeBridgeTool('send', args, setup.context)).outcome.reason, 'already_submitted');
   const submissions = setup.requests().filter(row => row.method === 'turn/start');
   assert.deepEqual(submissions.map(row => [row.params.threadId, row.params.clientUserMessageId]), [[termId, args.message_id]]);
   assert.equal(setup.requests().some(row => row.method === 'thread/turns/list'), false);
@@ -179,11 +179,11 @@ claudeTest('repeating a submitted message_id sends nothing new, and the same ID 
   const first = randomUUID();
   const second = randomUUID();
   const setup = await claudeCallerSetup(t, { threads: [{ id: first, originator: 'codex-tui' }, { id: second, originator: 'codex-tui' }] });
-  await executeBridgeTool('send_to_codex', { thread_id: first, message: 'one', message_id: 'dup' }, setup.context);
-  const again = await executeBridgeTool('send_to_codex', { thread_id: first, message: 'one', message_id: 'dup' }, setup.context);
+  await executeBridgeTool('send', { app: 'codex', target_id: first, message: 'one', message_id: 'dup' }, setup.context);
+  const again = await executeBridgeTool('send', { app: 'codex', target_id: first, message: 'one', message_id: 'dup' }, setup.context);
   assert.equal(Object.hasOwn(again, 'retransmitted'), false);
   assert.equal(setup.requests().filter(entry => entry.method === 'turn/start').length, 1);
-  await executeBridgeTool('send_to_codex', { thread_id: second, message: 'one', message_id: 'dup' }, setup.context);
+  await executeBridgeTool('send', { app: 'codex', target_id: second, message: 'one', message_id: 'dup' }, setup.context);
   assert.equal(setup.requests().filter(entry => entry.method === 'turn/start').length, 2);
 });
 
@@ -192,7 +192,7 @@ claudeTest('a pre-aborted send contacts no daemon and records no message', async
   const setup = await claudeCallerSetup(t, { threads: [{ id: termId, originator: 'codex-tui' }] });
   const controller = new AbortController();
   controller.abort();
-  await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: termId, message: 'x', message_id: 'm-abort' },
+  await assert.rejects(() => executeBridgeTool('send', { app: 'codex', target_id: termId, message: 'x', message_id: 'm-abort' },
     { ...setup.context, signal: controller.signal }), error => error.name === 'AbortError');
   assert.deepEqual(setup.requests(), []);
   const status = await executeBridgeTool('list_deliveries', {}, setup.context);
@@ -223,7 +223,7 @@ async function desktopApp(t, setup, threads, { dropSend = false, beforeListReply
 claudeTest('a loaded Desktop-created conversation is sent through its daemon transport regardless of originator', async t => {
   const setup = await claudeCallerSetup(t, { threads: [{ id: 'desk-a', originator: 'Codex Desktop' }, { id: 'term-a', originator: 'codex-tui' }] });
   const desktop = await desktopApp(t, setup, [{ id: 'desk-a', title: 'Desktop A' }]);
-  const result = await executeBridgeTool('send_to_codex', { thread_id: 'desk-a', message: 'hi', message_id: 'm-desk' }, setup.context);
+  const result = await executeBridgeTool('send', { app: 'codex', target_id: 'desk-a', message: 'hi', message_id: 'm-desk' }, setup.context);
   assert.equal(result.delivery.status, 'submitted');
   assert.deepEqual(desktop.sent(), []);
   assert.ok(setup.requests().some(entry => entry.method === 'thread/read' && entry.params.threadId === 'desk-a'));
@@ -234,7 +234,7 @@ claudeTest('explicit Desktop delivery skips daemon routing and accepts a long me
   const setup = await claudeCallerSetup(t, { threads: [{ id: 'cli-created', originator: 'codex-tui', status: { type: 'notLoaded' } }] });
   const desktop = await desktopApp(t, setup, [{ id: 'cli-created', title: 'Now open in Desktop' }]);
   const queue = await fakeQueue(t);
-  const result = await executeBridgeTool('send_to_codex', { thread_id: 'cli-created', transport: 'desktop', message: 'x'.repeat(17000), message_id: 'desktop-long' },
+  const result = await executeBridgeTool('send', { app: 'codex', target_id: 'cli-created', transport: 'desktop', message: 'x'.repeat(17000), message_id: 'desktop-long' },
     { ...setup.context, queue: queue.queue });
   assert.equal(result.delivery.status, 'submitted');
   assert.deepEqual(desktop.sent().map(params => params.arguments.threadId), ['cli-created']);
@@ -249,10 +249,10 @@ claudeTest('an uncertain Desktop send is never resent through terminal transport
   const desktop = await desktopApp(t, setup, [{ id: threadId, title: 'Shared target' }], { dropSend: true });
   const queue = await fakeQueue(t);
   const context = { ...setup.context, queue: queue.queue };
-  await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: threadId, transport: 'desktop', message: 'hello', message_id: 'desktop-uncertain' }, context),
+  await assert.rejects(() => executeBridgeTool('send', { app: 'codex', target_id: threadId, transport: 'desktop', message: 'hello', message_id: 'desktop-uncertain' }, context),
     error => error.deliveryUnknown === true);
   assert.deepEqual(setup.requests(), [], 'Desktop delivery must not probe or send through the daemon');
-  await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: threadId, transport: 'terminal', message: 'hello', message_id: 'desktop-uncertain' }, context),
+  await assert.rejects(() => executeBridgeTool('send', { app: 'codex', target_id: threadId, transport: 'terminal', message: 'hello', message_id: 'desktop-uncertain' }, context),
     /uncertain delivery/);
   assert.equal(desktop.sent().length, 1);
   assert.deepEqual(queue.queueCalls(), []);
@@ -264,7 +264,7 @@ claudeTest('an uncertain Desktop send is never resent through terminal transport
 for (const [entrypoint, client] of [['cli', 'Claude Code CLI'], ['claude-vscode', 'Claude Code VS Code']]) claudeTest(`a ${entrypoint} Claude sender is named as ${client} in a Desktop Codex notice`, async t => {
   const setup = await claudeCallerSetup(t, { threads: [] }, { entrypoint });
   const desktop = await desktopApp(t, setup, [{ id: 'desk-a', title: 'Desktop A' }]);
-  await executeBridgeTool('send_to_codex', { thread_id: 'desk-a', message: 'hi', message_id: 'm-label' }, setup.context);
+  await executeBridgeTool('send', { app: 'codex', target_id: 'desk-a', message: 'hi', message_id: 'm-label' }, setup.context);
   assert.match(desktop.sent()[0].arguments.prompt, new RegExp(`^\\[From ${client} session "[0-9a-f-]+"; bridge message "m-label"\\]`));
 });
 
@@ -276,18 +276,18 @@ claudeTest('listing preserves Desktop entries on overlap and includes daemon-onl
   const daemon = { ...setup.daemon, get command() { order.push('daemon opened'); return setup.daemon.command; } };
   await desktopApp(t, setup, [{ id: 'desk-a', title: 'Desktop A' }, { id: 'shared', title: 'Shared in Desktop' }],
     { beforeListReply: () => order.push('Desktop answered') });
-  const result = await executeBridgeTool('list_codex_threads', {}, { ...setup.context, daemon });
+  const result = await executeBridgeTool('list_conversations', { app: 'codex' }, { ...setup.context, daemon });
   assert.deepEqual(order, ['daemon opened', 'Desktop answered'], 'the daemon query starts without waiting for Desktop (O03)');
   assert.deepEqual(result.warnings, []);
-  assert.deepEqual(result.threads.map(chat => [chat.thread_id, chat.source]), [['desk-a', 'desktop'], ['shared', 'desktop'], ['term-b', 'terminal'], ['resumed-desktop', 'terminal']]);
-  assert.equal(result.threads.find(chat => chat.thread_id === 'shared').title, 'Shared in Desktop');
+  assert.deepEqual(result.conversations.map(chat => [chat.id, chat.source]), [['desk-a', 'desktop'], ['shared', 'desktop'], ['term-b', 'terminal'], ['resumed-desktop', 'terminal']]);
+  assert.equal(result.conversations.find(chat => chat.id === 'shared').title, 'Shared in Desktop');
 });
 
 claudeTest('a running daemon that does not answer the routing check refuses the send instead of guessing Desktop', async t => {
   const setup = await claudeCallerSetup(t, { threads: [{ id: 'term-a', originator: 'codex-tui' }], silent: 'thread/read' });
   const desktop = await desktopApp(t, setup, [{ id: 'desk-a', title: 'Desktop A' }]);
   const context = { ...setup.context, daemon: { ...setup.daemon, timeoutMs: 1500 } };
-  await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: 'term-a', message: 'hi', message_id: 'm-wedged' }, context),
+  await assert.rejects(() => executeBridgeTool('send', { app: 'codex', target_id: 'term-a', message: 'hi', message_id: 'm-wedged' }, context),
     /did not answer|timed out/i);
   assert.deepEqual(desktop.sent(), []);
   const status = await executeBridgeTool('list_deliveries', {}, setup.context);
@@ -307,7 +307,7 @@ claudeTest('a terminal Codex caller can send to a Claude session and the notice 
   await new Promise(resolve => server.listen(claude.record.messagingSocketPath, resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
   const context = { ...claude.context, metadata: terminalMeta(codexThread) };
-  const result = await executeBridgeTool('send_to_claude', { session_id: claude.record.sessionId, message: 'Hello from terminal.', message_id: 'm-6', include_message: false }, context);
+  const result = await executeBridgeTool('send', { app: 'claude', target_id: claude.record.sessionId, message: 'Hello from terminal.', message_id: 'm-6', include_message: false }, context);
   assert.equal(result.delivery.status, 'submitted');
   await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(Object.hasOwn(result.delivery, 'message'), false);
@@ -338,8 +338,8 @@ claudeTest('a terminal Codex send reaches the verified Claude mod inbox without 
       assert.equal(inbox.settle(item.id, true), true);
       return item.text;
     });
-    const submitted = executeBridgeTool('send_to_claude', {
-      session_id: claude.record.sessionId, message, message_id: messageId,
+    const submitted = executeBridgeTool('send', {
+      app: 'claude', target_id: claude.record.sessionId, message, message_id: messageId,
     }, context).then(({ delivery }) => {
       assert.equal(delivery.status, 'submitted');
       assert.equal(delivery.message_id, messageId);
@@ -359,23 +359,23 @@ claudeTest('a terminal Codex send reaches the verified Claude mod inbox without 
 
 claudeTest('listing returns terminal chats with a warning when Desktop is not registered', async t => {
   const setup = await claudeCallerSetup(t, { threads: [{ id: 'term-a', originator: 'codex-tui', name: 'Terminal A' }, { id: 'desk-a', originator: 'Codex Desktop' }] });
-  const result = await executeBridgeTool('list_codex_threads', {}, setup.context);
-  assert.deepEqual(result.threads.map(chat => [chat.thread_id, chat.source]), [['term-a', 'terminal'], ['desk-a', 'terminal']]);
+  const result = await executeBridgeTool('list_conversations', { app: 'codex' }, setup.context);
+  assert.deepEqual(result.conversations.map(chat => [chat.id, chat.source]), [['term-a', 'terminal'], ['desk-a', 'terminal']]);
   assert.equal(result.warnings.length, 1);
   assert.match(result.warnings[0], /Codex Desktop unavailable/);
 });
 
 claudeTest('listing fails with both reasons when neither source is available', async t => {
   const setup = await claudeCallerSetup(t, { unreachable: true });
-  await assert.rejects(() => executeBridgeTool('list_codex_threads', {}, setup.context),
+  await assert.rejects(() => executeBridgeTool('list_conversations', { app: 'codex' }, setup.context),
     /Codex Desktop unavailable.*Codex terminal sessions unavailable/s);
 });
 
 claudeTest('listing with Desktop up and no daemon running returns Desktop chats without a terminal warning', async t => {
   const setup = await claudeCallerSetup(t, { unreachable: true });
   await desktopApp(t, setup, [{ id: 'desk-only', title: 'Desktop chat' }]);
-  const result = await executeBridgeTool('list_codex_threads', {}, setup.context);
-  assert.deepEqual(result.threads.map(chat => [chat.thread_id, chat.source]), [['desk-only', 'desktop']]);
+  const result = await executeBridgeTool('list_conversations', { app: 'codex' }, setup.context);
+  assert.deepEqual(result.conversations.map(chat => [chat.id, chat.source]), [['desk-only', 'desktop']]);
   assert.deepEqual(result.warnings, []);
 });
 
@@ -521,7 +521,7 @@ claudeTest('bridge_doctor reports a codex.cmd shim as a warning instead of throw
   const shim = path.join(setup.root, 'codex.cmd');
   fs.writeFileSync(shim, '');
   const report = await executeBridgeTool('bridge_doctor', {}, { ...setup.context, daemon: undefined,
-    env: { ...setup.context.env, CLAUDE_CODEX_BRIDGE_CODEX_BIN: shim, CLAUDE_CODEX_BRIDGE_DAEMON: '' } });
+    env: { ...setup.context.env, MULTI_AGENT_BRIDGE_CODEX_BIN: shim, MULTI_AGENT_BRIDGE_DAEMON: '' } });
   const check = report.checks.find(item => item.name === 'codex_daemon');
   assert.equal(check.status, 'warning');
   assert.match(check.detail, /native Codex [.]exe/);
@@ -539,7 +539,7 @@ claudeTest('an abort after the turn/start write is recorded uncertain', async t 
   const termId = randomUUID();
   const setup = await claudeCallerSetup(t, { threads: [{ id: termId, originator: 'codex-tui' }], silent: 'turn/start' });
   const controller = new AbortController();
-  const sending = executeBridgeTool('send_to_codex', { thread_id: termId, message: 'x', message_id: 'm-abort-late' },
+  const sending = executeBridgeTool('send', { app: 'codex', target_id: termId, message: 'x', message_id: 'm-abort-late' },
     { ...setup.context, signal: controller.signal });
   const outcome = sending.then(() => null, error => error);
   for (let waited = 0; waited < 5000 && !setup.requests().some(entry => entry.method === 'turn/start'); waited += 25) {
@@ -563,7 +563,7 @@ async function queueSetup(t, mode) {
 
 claudeTest('explicit terminal delivery reaches a notLoaded session through codex queue with the peer envelope', async t => {
   const setup = await queueSetup(t, 'ok');
-  const result = await executeBridgeTool('send_to_codex', { thread_id: setup.termId, transport: 'terminal', message: 'Review please.', message_id: 'q-1' }, setup.context);
+  const result = await executeBridgeTool('send', { app: 'codex', target_id: setup.termId, transport: 'terminal', message: 'Review please.', message_id: 'q-1' }, setup.context);
   assert.equal(result.delivery.status, 'submitted');
   assert.equal(storedDelivery(setup.stateDir, result.delivery).receipt.method, 'queue');
   assert.ok(storedDelivery(setup.stateDir, result.delivery).receipt.queue_id);
@@ -578,9 +578,9 @@ claudeTest('explicit terminal delivery reaches a notLoaded session through codex
 
 claudeTest('a queue failure with uncertain outcome is recorded uncertain and never sent twice', async t => {
   const setup = await queueSetup(t, 'fail');
-  await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: setup.termId, transport: 'terminal', message: 'x', message_id: 'q-2' }, setup.context),
+  await assert.rejects(() => executeBridgeTool('send', { app: 'codex', target_id: setup.termId, transport: 'terminal', message: 'x', message_id: 'q-2' }, setup.context),
     error => error.deliveryUnknown === true);
-  await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: setup.termId, transport: 'terminal', message: 'x', message_id: 'q-2' }, setup.context),
+  await assert.rejects(() => executeBridgeTool('send', { app: 'codex', target_id: setup.termId, transport: 'terminal', message: 'x', message_id: 'q-2' }, setup.context),
     /uncertain delivery/);
   assert.equal(setup.queueCalls().length, 1);
   const status = await executeBridgeTool('list_deliveries', {}, setup.context);
@@ -591,13 +591,13 @@ claudeTest('an aborted queue send is recorded uncertain and never sent twice', a
   const setup = await queueSetup(t, 'hang');
   const controller = new AbortController();
   const context = { ...setup.context, signal: controller.signal };
-  const outcome = assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: setup.termId, transport: 'terminal', message: 'x', message_id: 'q-3' }, context),
+  const outcome = assert.rejects(() => executeBridgeTool('send', { app: 'codex', target_id: setup.termId, transport: 'terminal', message: 'x', message_id: 'q-3' }, context),
     error => error.deliveryUnknown === true);
   for (let i = 0; i < 200 && setup.queueCalls().length === 0; i++) await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal(setup.queueCalls().length, 1);
   controller.abort();
   await outcome;
-  await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: setup.termId, transport: 'terminal', message: 'x', message_id: 'q-3' }, setup.context),
+  await assert.rejects(() => executeBridgeTool('send', { app: 'codex', target_id: setup.termId, transport: 'terminal', message: 'x', message_id: 'q-3' }, setup.context),
     /uncertain delivery/);
   assert.equal(setup.queueCalls().length, 1);
   const status = await executeBridgeTool('list_deliveries', {}, setup.context);
@@ -606,7 +606,7 @@ claudeTest('an aborted queue send is recorded uncertain and never sent twice', a
 
 claudeTest('a queue send Codex rejects as unknown is recorded failed', async t => {
   const setup = await queueSetup(t, 'notfound');
-  await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: setup.termId, transport: 'terminal', message: 'x', message_id: 'q-4' }, setup.context),
+  await assert.rejects(() => executeBridgeTool('send', { app: 'codex', target_id: setup.termId, transport: 'terminal', message: 'x', message_id: 'q-4' }, setup.context),
     error => !error.deliveryUnknown && /thread store/.test(error.message));
   const status = await executeBridgeTool('list_deliveries', {}, setup.context);
   assert.equal(status.deliveries.find(message => message.message_id === 'q-4').status, 'failed');
@@ -614,7 +614,7 @@ claudeTest('a queue send Codex rejects as unknown is recorded failed', async t =
 
 claudeTest('a message the queue route cannot carry is refused before its message_id is reserved', async t => {
   const setup = await queueSetup(t, 'ok');
-  const send = (message, message_id) => executeBridgeTool('send_to_codex', { thread_id: setup.termId, transport: 'terminal', message, message_id }, setup.context);
+  const send = (message, message_id) => executeBridgeTool('send', { app: 'codex', target_id: setup.termId, transport: 'terminal', message, message_id }, setup.context);
   const overhead = codexPeerContent({ fromKind: 'claude', fromId: setup.record.sessionId, bridgeMessageId: 'q-edge', body: '' }).length;
   for (const [body, excess] of [['x'.repeat(16000 - overhead + 1), 1], ['x'.repeat(15990), overhead - 10]]) {
     await assert.rejects(() => send(body, 'q-edge'), error => {
@@ -641,7 +641,7 @@ claudeTest('auto routing refuses an unloaded conversation before reserving a mes
   const setup = await queueSetup(t, 'ok');
   const desktop = await desktopApp(t, setup, [{ id: setup.termId, title: 'Listed in Desktop too' }]);
   for (const transport of [undefined, 'auto']) {
-    await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: setup.termId, transport, message: 'hi', message_id: 'ambiguous' }, setup.context),
+    await assert.rejects(() => executeBridgeTool('send', { app: 'codex', target_id: setup.termId, transport, message: 'hi', message_id: 'ambiguous' }, setup.context),
       // The refusal asks the user instead of inviting a guess from the listing's source (V01).
       error => error.outcome.reason === 'invalid_argument' &&
         /Ask the user whether it is open in Codex Desktop \(transport desktop\) or Codex CLI \(transport terminal\); a listing’s source does not show this\./.test(error.message));
@@ -650,7 +650,7 @@ claudeTest('auto routing refuses an unloaded conversation before reserving a mes
   assert.deepEqual(setup.queueCalls(), []);
   assert.equal(writesOf(setup), 0);
   assert.deepEqual((await executeBridgeTool('list_deliveries', {}, setup.context)).deliveries, []);
-  const sent = await executeBridgeTool('send_to_codex', { thread_id: setup.termId, transport: 'terminal', message: 'changed text', message_id: 'ambiguous' }, setup.context);
+  const sent = await executeBridgeTool('send', { app: 'codex', target_id: setup.termId, transport: 'terminal', message: 'changed text', message_id: 'ambiguous' }, setup.context);
   assert.equal(sent.delivery.status, 'submitted', 'the refused message ID must remain reusable');
 });
 
@@ -659,7 +659,7 @@ claudeTest('explicit terminal delivery queues a Desktop-created conversation by 
   const setup = await claudeCallerSetup(t, { threads: [{ id: threadId, originator: 'Codex Desktop', status: { type: 'notLoaded' } }] });
   const desktop = await desktopApp(t, setup, [{ id: threadId, title: 'Historical Desktop entry' }]);
   const queue = await fakeQueue(t);
-  const result = await executeBridgeTool('send_to_codex', { thread_id: threadId, transport: 'terminal', message: 'hello', message_id: 'resumed-queue' },
+  const result = await executeBridgeTool('send', { app: 'codex', target_id: threadId, transport: 'terminal', message: 'hello', message_id: 'resumed-queue' },
     { ...setup.context, queue: queue.queue });
   assert.equal(storedDelivery(setup.stateDir, result.delivery).receipt.method, 'queue');
   assert.equal(queue.queueCalls().length, 1);
@@ -673,7 +673,7 @@ claudeTest('R4C07: auto routing never switches to queue when a loaded session un
     statusByRead: [{ type: 'idle' }, { type: 'notLoaded' }, { type: 'idle' }] }] });
   const desktop = await desktopApp(t, setup, [{ id: threadId, title: 'Desktop candidate' }]);
   const queue = await fakeQueue(t);
-  await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: threadId, message: 'hello', message_id: 'unloaded-race' },
+  await assert.rejects(() => executeBridgeTool('send', { app: 'codex', target_id: threadId, message: 'hello', message_id: 'unloaded-race' },
     { ...setup.context, queue: queue.queue }), error => /left the daemon/.test(error.message) && error.outcome.retry === 'new_id' && /new message_id/.test(error.message));
   assert.equal(setup.requests().filter(entry => entry.method === 'thread/read').length, 2);
   assert.equal(writesOf(setup), 0);
@@ -681,16 +681,16 @@ claudeTest('R4C07: auto routing never switches to queue when a loaded session un
   assert.deepEqual(desktop.sent(), []);
   const status = await executeBridgeTool('list_deliveries', {}, setup.context);
   assert.equal(status.deliveries.find(message => message.message_id === 'unloaded-race').status, 'failed');
-  const explicit = { thread_id: threadId, message: 'hello', transport: 'desktop' };
-  await assert.rejects(executeBridgeTool('send_to_codex', { ...explicit, message_id: 'unloaded-race', retry_failed: true }, setup.context),
+  const explicit = { app: 'codex', target_id: threadId, message: 'hello', transport: 'desktop' };
+  await assert.rejects(executeBridgeTool('send', { ...explicit, message_id: 'unloaded-race', retry_failed: true }, setup.context),
     error => error.outcome.retry === 'new_id' && /confirm|ask/i.test(error.message));
   assert.equal(desktop.sent().length, 0);
   // The daemon holds the session again (later reads are idle): the same auto transport with the flag still may not reuse the ID (R4C07).
-  await assert.rejects(executeBridgeTool('send_to_codex', { thread_id: threadId, message: 'hello', message_id: 'unloaded-race', retry_failed: true }, { ...setup.context, queue: queue.queue }),
+  await assert.rejects(executeBridgeTool('send', { app: 'codex', target_id: threadId, message: 'hello', message_id: 'unloaded-race', retry_failed: true }, { ...setup.context, queue: queue.queue }),
     error => error.outcome.retry === 'new_id' && error.outcome.reason === 'target_unavailable' && /confirm|ask/i.test(error.message));
   assert.equal(writesOf(setup), 0);
   assert.deepEqual(queue.queueCalls(), []); assert.equal(desktop.sent().length, 0);
-  const sent = await executeBridgeTool('send_to_codex', { ...explicit, message_id: 'confirmed-desktop' }, setup.context);
+  const sent = await executeBridgeTool('send', { ...explicit, message_id: 'confirmed-desktop' }, setup.context);
   assert.equal(sent.outcome.delivered, true); assert.equal(desktop.sent().length, 1);
 });
 
@@ -698,7 +698,7 @@ claudeTest('explicit terminal delivery still queues when the daemon stops betwee
   const threadId = randomUUID();
   const setup = await claudeCallerSetup(t, { threads: [{ id: threadId, originator: 'codex-tui' }], reachableConnections: 1, exitAfterFirst: 'thread/read' });
   const queue = await fakeQueue(t);
-  const result = await executeBridgeTool('send_to_codex', { thread_id: threadId, transport: 'terminal', message: 'hello', message_id: 'q03' },
+  const result = await executeBridgeTool('send', { app: 'codex', target_id: threadId, transport: 'terminal', message: 'hello', message_id: 'q03' },
     { ...setup.context, queue: queue.queue });
   assert.equal(result.delivery.status, 'submitted');
   assert.equal(storedDelivery(setup.stateDir, result.delivery).receipt.method, 'queue');
@@ -709,7 +709,7 @@ claudeTest('explicit terminal delivery still queues when the daemon stops betwee
 claudeTest('a send to a loaded terminal session reuses its routing connection and still rereads the thread (O02)', async t => {
   const threadId = randomUUID();
   const setup = await claudeCallerSetup(t, { threads: [{ id: threadId, originator: 'codex-tui' }] });
-  const result = await executeBridgeTool('send_to_codex', { thread_id: threadId, message: 'hello', message_id: 'o02' }, setup.context);
+  const result = await executeBridgeTool('send', { app: 'codex', target_id: threadId, message: 'hello', message_id: 'o02' }, setup.context);
   assert.equal(result.delivery.status, 'submitted');
   const methods = setup.requests().map(entry => entry.method);
   assert.equal(methods.filter(method => method === 'initialize').length, 1, 'one proxy connection for routing and sending');
@@ -720,7 +720,7 @@ claudeTest('a send to a loaded terminal session reuses its routing connection an
 claudeTest('a routing connection lost before the send is replaced by a fresh one before anything is written (O02)', async t => {
   const threadId = randomUUID();
   const setup = await claudeCallerSetup(t, { threads: [{ id: threadId, originator: 'codex-tui' }], exitAfterFirst: 'thread/read' });
-  const result = await executeBridgeTool('send_to_codex', { thread_id: threadId, message: 'hello', message_id: 'o02-lost' }, setup.context);
+  const result = await executeBridgeTool('send', { app: 'codex', target_id: threadId, message: 'hello', message_id: 'o02-lost' }, setup.context);
   assert.equal(result.delivery.status, 'submitted');
   const methods = setup.requests().map(entry => entry.method);
   assert.equal(methods.filter(method => method === 'initialize').length, 2);
@@ -732,7 +732,7 @@ claudeTest('explicit terminal delivery uses queue when the daemon is unavailable
   const setup = await claudeCallerSetup(t, { unreachable: true });
   const desktop = await desktopApp(t, setup, [{ id: threadId, title: 'Desktop candidate' }]);
   const queue = await fakeQueue(t);
-  const result = await executeBridgeTool('send_to_codex', { thread_id: threadId, transport: 'terminal', message: 'hello', message_id: 'offline-queue' },
+  const result = await executeBridgeTool('send', { app: 'codex', target_id: threadId, transport: 'terminal', message: 'hello', message_id: 'offline-queue' },
     { ...setup.context, queue: queue.queue });
   assert.equal(storedDelivery(setup.stateDir, result.delivery).receipt.method, 'queue');
   assert.equal(queue.queueCalls().length, 1);
@@ -745,8 +745,8 @@ claudeTest('UUID casing cannot bypass message deduplication when explicit termin
   const setup = await claudeCallerSetup(t, { unreachable: true });
   const queue = await fakeQueue(t);
   const context = { ...setup.context, queue: queue.queue };
-  const send = selectedId => executeBridgeTool('send_to_codex', {
-    thread_id: selectedId, transport: 'terminal', message: 'hello', message_id: 'queue-case-dedup',
+  const send = selectedId => executeBridgeTool('send', {
+    app: 'codex', target_id: selectedId, transport: 'terminal', message: 'hello', message_id: 'queue-case-dedup',
   }, context);
   const first = await send(threadId.toUpperCase());
   assert.equal(first.delivery.status, 'submitted');
@@ -763,7 +763,7 @@ claudeTest('explicit terminal delivery with an unavailable daemon refuses a titl
   const setup = await claudeCallerSetup(t, { unreachable: true });
   const desktop = await desktopApp(t, setup, [{ id: 'same-name', title: 'Shared conversation name' }]);
   const queue = await fakeQueue(t);
-  await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: 'Shared conversation name', transport: 'terminal', message: 'hello', message_id: 'queue-title' },
+  await assert.rejects(() => executeBridgeTool('send', { app: 'codex', target_id: 'Shared conversation name', transport: 'terminal', message: 'hello', message_id: 'queue-title' },
     { ...setup.context, queue: queue.queue }), /UUID|exact.*ID/i);
   assert.deepEqual(queue.queueCalls(), []);
   assert.deepEqual(desktop.sent(), []);
@@ -772,7 +772,7 @@ claudeTest('explicit terminal delivery with an unavailable daemon refuses a titl
 
 claudeTest('an invalid explicit transport is rejected without reserving a message or making a routing request', async t => {
   const setup = await claudeCallerSetup(t, { threads: [] });
-  await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: 'other', transport: 'anything', message: 'hello', message_id: 'bad-transport' }, setup.context),
+  await assert.rejects(() => executeBridgeTool('send', { app: 'codex', target_id: 'other', transport: 'anything', message: 'hello', message_id: 'bad-transport' }, setup.context),
     /transport/i);
   assert.deepEqual(setup.requests(), []);
   assert.deepEqual((await executeBridgeTool('list_deliveries', {}, setup.context)).deliveries, []);
@@ -782,7 +782,7 @@ claudeTest('an over-long message to a session on the daemon route is delivered, 
   const termId = randomUUID();
   const setup = await claudeCallerSetup(t, { threads: [{ id: termId, originator: 'codex-tui' }] });
   const queue = await fakeQueue(t, { mode: 'ok' });
-  const result = await executeBridgeTool('send_to_codex', { thread_id: termId, message: 'x'.repeat(40000), message_id: 'q-long' },
+  const result = await executeBridgeTool('send', { app: 'codex', target_id: termId, message: 'x'.repeat(40000), message_id: 'q-long' },
     { ...setup.context, queue: queue.queue });
   assert.equal(result.delivery.status, 'submitted');
   assert.equal(storedDelivery(setup.stateDir, result.delivery).receipt.method, 'turn/start');
@@ -794,7 +794,7 @@ claudeTest('a loaded idle daemon thread still goes through the daemon and makes 
   const termId = randomUUID();
   const setup = await claudeCallerSetup(t, { threads: [{ id: termId, originator: 'codex-tui' }] });
   const queue = await fakeQueue(t, { mode: 'ok' });
-  const result = await executeBridgeTool('send_to_codex', { thread_id: termId, message: 'hi', message_id: 'q-5' },
+  const result = await executeBridgeTool('send', { app: 'codex', target_id: termId, message: 'hi', message_id: 'q-5' },
     { ...setup.context, queue: queue.queue });
   assert.equal(storedDelivery(setup.stateDir, result.delivery).receipt.method, 'turn/start');
   assert.equal(queue.queueCalls().length, 0);
@@ -804,10 +804,10 @@ test('shouldReportTerminalUnavailable hides only a missing executable or a stopp
   assert.equal(shouldReportTerminalUnavailable(new DaemonUnavailableError(NOT_RUNNING_MESSAGE), true), false);
   assert.equal(shouldReportTerminalUnavailable(new DaemonUnavailableError(NOT_RUNNING_MESSAGE), false), true);
   assert.equal(shouldReportTerminalUnavailable(new DaemonUnavailableError('The Codex daemon is not reachable (other). The bridge never starts the daemon.'), true), true);
-  const missing = new DaemonUnavailableError('The Codex executable was not found. Install the Codex CLI, or set CLAUDE_CODEX_BRIDGE_CODEX_BIN to the path of codex.exe.');
+  const missing = new DaemonUnavailableError('The Codex executable was not found. Install the Codex CLI, or set MULTI_AGENT_BRIDGE_CODEX_BIN to the path of codex.exe.');
   assert.equal(shouldReportTerminalUnavailable(missing, true), false);
   assert.equal(shouldReportTerminalUnavailable(missing, false), true);
-  assert.equal(shouldReportTerminalUnavailable(new DaemonUnavailableError('Codex terminal support is disabled by CLAUDE_CODEX_BRIDGE_DAEMON=off.'), true), true);
+  assert.equal(shouldReportTerminalUnavailable(new DaemonUnavailableError('Codex terminal support is disabled by MULTI_AGENT_BRIDGE_DAEMON=off.'), true), true);
   assert.equal(shouldReportTerminalUnavailable(new Error('The Codex executable was not found.'), true), true);
 });
 
@@ -815,7 +815,7 @@ claudeTest('a systemError terminal session is refused and never queued', async t
   const termId = randomUUID();
   const setup = await claudeCallerSetup(t, { threads: [{ id: termId, originator: 'codex-tui', status: { type: 'systemError' } }] });
   const queue = await fakeQueue(t, { mode: 'ok' });
-  await assert.rejects(() => executeBridgeTool('send_to_codex', { thread_id: termId, message: 'x', message_id: 'q-6' },
+  await assert.rejects(() => executeBridgeTool('send', { app: 'codex', target_id: termId, message: 'x', message_id: 'q-6' },
     { ...setup.context, queue: queue.queue }), error => /system error/.test(error.message) && !/not loaded/.test(error.message));
   assert.equal(queue.queueCalls().length, 0);
   const status = await executeBridgeTool('list_deliveries', {}, setup.context);
@@ -824,9 +824,9 @@ claudeTest('a systemError terminal session is refused and never queued', async t
 
 claudeTest('listing with no Desktop and no Codex executable reports both reasons', async t => {
   const setup = await claudeCallerSetup(t, { threads: [] });
-  const env = { ...setup.context.env, CLAUDE_CODEX_BRIDGE_DAEMON: '', CLAUDE_CODEX_BRIDGE_CODEX_BIN: '', PATH: '' };
+  const env = { ...setup.context.env, MULTI_AGENT_BRIDGE_DAEMON: '', MULTI_AGENT_BRIDGE_CODEX_BIN: '', PATH: '' };
   const { daemon, ...rest } = setup.context;
-  await assert.rejects(() => executeBridgeTool('list_codex_threads', {}, { ...rest, env }),
+  await assert.rejects(() => executeBridgeTool('list_conversations', { app: 'codex' }, { ...rest, env }),
     /Codex Desktop unavailable.*Codex terminal sessions unavailable: The Codex executable was not found/s);
 });
 
@@ -834,7 +834,7 @@ claudeTest('DR02: an observed daemon access denial ends both automatic and expli
   const s = await claudeCallerSetup(t, { unreachable: true, unreachableStderr: 'Access is denied. (os error 5)' });
   const target = randomUUID(), queue = await fakeQueue(t), desktop = await desktopApp(t, s, [{ id: target }]);
   for (const transport of ['auto', 'terminal']) {
-    await assert.rejects(executeBridgeTool('send_to_codex', { transport, thread_id: target, message: 'fixture' }, { ...s.context, queue: queue.queue }), { reason: 'access_denied' });
+    await assert.rejects(executeBridgeTool('send', { app: 'codex', transport, target_id: target, message: 'fixture' }, { ...s.context, queue: queue.queue }), { reason: 'access_denied' });
   }
   assert.equal(queue.queueCalls().length, 0); assert.equal(desktop.sent().length, 0);
   assert.deepEqual((await executeBridgeTool('list_deliveries', {}, s.context)).deliveries, []);
@@ -842,9 +842,9 @@ claudeTest('DR02: an observed daemon access denial ends both automatic and expli
 
 claudeTest('DR01: discovery includes disjoint local Desktop catalogs and a send cannot select the wrong app', async t => {
   const s = await claudeCallerSetup(t, { threads: [] }), older = await desktopApp(t, s, [{ id: 'older' }]), newer = await desktopApp(t, s, [{ id: 'newer' }]);
-  const catalog = await executeBridgeTool('list_codex_threads', {}, s.context);
-  assert.deepEqual(catalog.threads.map(row => row.thread_id).sort(), ['newer', 'older']);
-  await executeBridgeTool('send_to_codex', { transport: 'desktop', thread_id: 'older', message: 'fixture' }, s.context);
+  const catalog = await executeBridgeTool('list_conversations', { app: 'codex' }, s.context);
+  assert.deepEqual(catalog.conversations.map(row => row.id).sort(), ['newer', 'older']);
+  await executeBridgeTool('send', { app: 'codex', transport: 'desktop', target_id: 'older', message: 'fixture' }, s.context);
   assert.equal(newer.sent().length, 0); assert.equal(older.sent().length, 1);
 });
 
@@ -854,7 +854,7 @@ for (const closeFrame of [undefined, [0x88, 0]]) claudeTest(`SP04: a clean pre-w
     const s = await claudeCallerSetup(t, { threads: [{ id: target, status: { type: 'active' } }],
       crash: { method: 'thread/read', at: [2, 3], closeFrame } });
     const queue = await fakeQueue(t);
-    const send = executeBridgeTool('send_to_codex', { thread_id: target, transport, message: 'fixture' }, { ...s.context, queue: queue.queue });
+    const send = executeBridgeTool('send', { app: 'codex', target_id: target, transport, message: 'fixture' }, { ...s.context, queue: queue.queue });
     if (transport === 'terminal') assert.equal((await send).outcome.reason, 'submitted');
     else await assert.rejects(send);
     assert.equal(queue.queueCalls().length, transport === 'terminal' ? 1 : 0);
@@ -883,7 +883,7 @@ for (const stallReconnect of [false, true]) {
         return false;
       });
     });
-    await assert.rejects(executeBridgeTool('send_to_codex', { thread_id: target, transport: 'terminal', message: 'fixture' }, context),
+    await assert.rejects(executeBridgeTool('send', { app: 'codex', target_id: target, transport: 'terminal', message: 'fixture' }, context),
       e => e.outcome?.reason === 'route_unverified' && e.outcome.delivered === false && e.outcome.record?.status === 'failed');
     assert.equal(connections, 3);
     assert.equal(countOf(s, 'thread/read'), stallReconnect ? 3 : 4);
@@ -903,7 +903,7 @@ claudeTest('R3S04: a late final read followed by notLoaded never queues the mess
     if (events.some(e => e.type === 'text' && JSON.parse(e.text).result?.thread?.id === target) && ++answers === 2) tick += 15001;
     return events;
   });
-  await assert.rejects(executeBridgeTool('send_to_codex', { thread_id: target, transport: 'terminal', message: 'fixture' }, { ...s.context, queue: queue.queue }),
+  await assert.rejects(executeBridgeTool('send', { app: 'codex', target_id: target, transport: 'terminal', message: 'fixture' }, { ...s.context, queue: queue.queue }),
     e => e.outcome?.reason === 'route_unverified' && e.outcome.delivered === false);
   assert.equal(s.requests().filter(e => e.method === 'thread/read').length, 3);
   assert.equal(writesOf(s), 0); assert.equal(queue.queueCalls().length, 0);
@@ -916,7 +916,7 @@ for (const [label, crash] of [['a nonzero proxy exit', { exitCode: 3 }], ['an ab
   claudeTest(`R4C03: a kept proxy lost to ${label} before the final read gets one fresh read and delivers once`, async t => {
     const target = randomUUID(), queue = await fakeQueue(t);
     const s = await claudeCallerSetup(t, { threads: [{ id: target, originator: 'codex-tui' }], crash: { method: 'thread/read', at: [2], ...crash } });
-    const result = await executeBridgeTool('send_to_codex', { thread_id: target, message: 'fixture', message_id: 'r4c03' }, { ...s.context, queue: queue.queue });
+    const result = await executeBridgeTool('send', { app: 'codex', target_id: target, message: 'fixture', message_id: 'r4c03' }, { ...s.context, queue: queue.queue });
     assert.equal(result.outcome.reason, 'submitted');
     assert.equal(countOf(s, 'initialize'), 2, 'the routing proxy and one fresh proxy');
     assert.equal(countOf(s, 'thread/read'), 3); assert.equal(writesOf(s), 1); assert.equal(queue.queueCalls().length, 0);
@@ -925,7 +925,7 @@ for (const [label, crash] of [['a nonzero proxy exit', { exitCode: 3 }], ['an ab
 
 claudeTest('R4C03: the fresh read is one-time and typed: no second reconnect, no queue after an abnormal loss, none after denial', async t => {
   const target = randomUUID(), queue = await fakeQueue(t), threads = [{ id: target, originator: 'codex-tui' }];
-  const send = (s, extra = {}) => executeBridgeTool('send_to_codex', { thread_id: target, message: 'fixture', ...extra }, { ...s.context, queue: queue.queue });
+  const send = (s, extra = {}) => executeBridgeTool('send', { app: 'codex', target_id: target, message: 'fixture', ...extra }, { ...s.context, queue: queue.queue });
   const twice = await claudeCallerSetup(t, { threads, crash: { method: 'thread/read', at: [2, 3], exitCode: 3 } });
   await assert.rejects(send(twice), e => e.outcome?.reason === 'route_unavailable' && e.outcome.delivered === false);
   assert.equal(countOf(twice, 'thread/read'), 3, 'the fresh proxy\'s own loss is final'); assert.equal(writesOf(twice), 0);
@@ -948,13 +948,13 @@ claudeTest('R4C03: one abnormal exit then an overdue fresh read is unverified, w
     if (events.some(e => e.type === 'text' && JSON.parse(e.text).result?.thread?.id === target) && ++answers === 2) tick += 15_001;
     return events;
   });
-  await assert.rejects(executeBridgeTool('send_to_codex', { thread_id: target, transport: 'terminal', message: 'fixture' }, { ...s.context, queue: queue.queue }), { reason: 'route_unverified' });
+  await assert.rejects(executeBridgeTool('send', { app: 'codex', target_id: target, transport: 'terminal', message: 'fixture' }, { ...s.context, queue: queue.queue }), { reason: 'route_unverified' });
   assert.equal(countOf(s, 'initialize'), 2); assert.equal(writesOf(s), 0); assert.equal(queue.queueCalls().length, 0);
 });
 
 claudeTest('R4C03: malformed JSON on the kept proxy is an invalid reply, not a pre-answer exit', async t => {
   const target = randomUUID(), queue = await fakeQueue(t), s = await claudeCallerSetup(t, { threads: [{ id: target }], crash: { method: 'thread/read', at: [2], exitCode: 3, invalidReply: true } });
-  await assert.rejects(executeBridgeTool('send_to_codex', { thread_id: target, transport: 'terminal', message: 'fixture' }, { ...s.context, queue: queue.queue }), { reason: 'protocol_incompatible' });
+  await assert.rejects(executeBridgeTool('send', { app: 'codex', target_id: target, transport: 'terminal', message: 'fixture' }, { ...s.context, queue: queue.queue }), { reason: 'protocol_incompatible' });
   assert.equal(countOf(s, 'initialize'), 1); assert.equal(writesOf(s), 0); assert.equal(queue.queueCalls().length, 0);
 });
 
@@ -971,7 +971,7 @@ claudeTest('R4C04: the call budget ending during the final daemon proof is unver
   });
   const run = async (id, act) => {
     const call = startCall(); t.after(() => call.dispose()); reads = 0; during = () => act(call);
-    try { await executeBridgeTool('send_to_codex', { thread_id: target, message: 'fixture', message_id: id }, { ...s.context, queue: queue.queue, signal: call.signal }); }
+    try { await executeBridgeTool('send', { app: 'codex', target_id: target, message: 'fixture', message_id: id }, { ...s.context, queue: queue.queue, signal: call.signal }); }
     catch (error) { return [error.outcome?.reason, error.outcome?.retry, error.outcome?.delivered]; }
     return ['submitted'];
   };
@@ -985,17 +985,17 @@ claudeTest('R4C04: the call budget ending during the final daemon proof is unver
 claudeTest('SP05: size refusal after reservation requires a new ID for shortened text', async t => {
   const target = randomUUID(), s = await claudeCallerSetup(t, { threads: [{ id: target, statusByRead: [{ type: 'idle' }, { type: 'notLoaded' }] }] });
   const queue = await fakeQueue(t), context = { ...s.context, queue: queue.queue };
-  const args = { message_id: 'reserved-size', thread_id: target, transport: 'terminal', message: 'x'.repeat(16000) };
-  await assert.rejects(executeBridgeTool('send_to_codex', args, context), error => error.outcome.retry === 'new_id' && /new ID/.test(error.message));
-  await assert.rejects(executeBridgeTool('send_to_codex', { ...args, retry_failed: true }, context), error => error.outcome.retry === 'new_id');
+  const args = { app: 'codex', message_id: 'reserved-size', target_id: target, transport: 'terminal', message: 'x'.repeat(16000) };
+  await assert.rejects(executeBridgeTool('send', args, context), error => error.outcome.retry === 'new_id' && /new ID/.test(error.message));
+  await assert.rejects(executeBridgeTool('send', { ...args, retry_failed: true }, context), error => error.outcome.retry === 'new_id');
   assert.equal(queue.queueCalls().length, 0);
 });
 
 claudeTest('EC05/DR01: one failed Desktop listing stays visible beside another app\'s verified rows', async t => {
   const s = await claudeCallerSetup(t, { threads: [] });
   await desktopApp(t, s, [{ id: 'listed' }]); await desktopApp(t, s, [], { listFailed: true });
-  const result = await executeBridgeTool('list_codex_threads', {}, s.context);
-  assert.deepEqual(result.threads.map(row => row.thread_id), ['listed']);
+  const result = await executeBridgeTool('list_conversations', { app: 'codex' }, s.context);
+  assert.deepEqual(result.conversations.map(row => row.id), ['listed']);
   assert.ok(result.issues.some(issue => issue.source === 'desktop' && issue.reason === 'desktop_listing_failed'));
   assert.ok(result.warnings.some(text => /Desktop discovery requests failed/.test(text)) && !result.warnings.some(text => /removed|stale/i.test(text)));
 });
@@ -1003,7 +1003,7 @@ claudeTest('EC05/DR01: one failed Desktop listing stays visible beside another a
 claudeTest('DR01: merged Desktop catalogs keep one recent-thread limit and list pinned tasks separately', async t => {
   const s = await claudeCallerSetup(t, { threads: [] });
   await desktopApp(t, s, [{ id: 'recent-a' }], { pins: [{ id: 'pinned-a' }] }); await desktopApp(t, s, [{ id: 'recent-b' }]);
-  const rows = (await executeBridgeTool('list_codex_threads', { limit: 1 }, s.context)).threads.filter(row => row.source === 'desktop');
-  assert.equal(rows.filter(row => row.thread_id.startsWith('recent-')).length, 1);
-  assert.ok(rows.some(row => row.thread_id === 'pinned-a'));
+  const rows = (await executeBridgeTool('list_conversations', { app: 'codex', limit: 1 }, s.context)).conversations.filter(row => row.source === 'desktop');
+  assert.equal(rows.filter(row => row.id.startsWith('recent-')).length, 1);
+  assert.ok(rows.some(row => row.id === 'pinned-a'));
 });

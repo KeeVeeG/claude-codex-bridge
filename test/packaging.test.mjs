@@ -48,7 +48,7 @@ function isolatedEnv(directory) {
   return { ...env, PATH: [path.dirname(process.execPath), ...osBins].join(path.delimiter),
     USERPROFILE: directory, HOME: directory, LOCALAPPDATA: directory, APPDATA: directory,
     TMPDIR: directory, TEMP: directory, TMP: directory, CLAUDE_CONFIG_DIR: path.join(directory, 'claude'),
-    CODEX_HOME: path.join(directory, 'codex'), CLAUDE_CODEX_BRIDGE_DAEMON: 'off' };
+    CODEX_HOME: path.join(directory, 'codex'), MULTI_AGENT_BRIDGE_DAEMON: 'off' };
 }
 
 function unzipStored(buffer) {
@@ -71,8 +71,8 @@ function unzipStored(buffer) {
 
 test('canonical Agent Plugins metadata generates the checked-in native adapters and exact runtime subtree', () => {
   const bundle = checkManifests(root);
-  assert.equal(bundle.manifest.name, 'bridge-claude-codex');
-  assert.equal(bundle.packageJson.name, 'claude-codex-bridge');
+  assert.equal(bundle.manifest.name, 'multi-agent-bridge');
+  assert.equal(bundle.packageJson.name, 'multi-agent-bridge');
   assert.equal(bundle.manifest.$schema, PLUGIN_SCHEMA);
   assert.equal(bundle.mcp.$schema, MCP_SCHEMA);
   assert.equal(bundle.files['.codex-plugin/plugin.json'].name, bundle.manifest.name);
@@ -162,15 +162,21 @@ test('release ZIPs contain exactly the native or portable allowlist and reproduc
   const first = buildPackages({ sourceRoot: source, outputDir: path.join(directory, 'first') });
   const second = buildPackages({ sourceRoot: source, outputDir: path.join(directory, 'second') });
   assert.deepEqual(first.archives.map(filename => path.basename(filename)), [
-    `claude-codex-bridge-${first.version}.zip`,
-    `claude-codex-bridge-marketplace-${first.version}.zip`,
-    `claude-codex-bridge-portable-${first.version}.zip`,
+    `multi-agent-bridge-${first.version}.zip`,
+    `multi-agent-bridge-marketplace-${first.version}.zip`,
+    `multi-agent-bridge-portable-${first.version}.zip`,
   ]);
   for (let index = 0; index < first.archives.length; index++) {
     assert.deepEqual(fs.readFileSync(first.archives[index]), fs.readFileSync(second.archives[index]));
   }
   const native = unzipStored(fs.readFileSync(first.archives[0]));
+  assert.equal(first.entries, 56);
+  assert.equal(NATIVE_RUNTIME_FILES.length, 56);
   assert.deepEqual([...native.keys()].sort(), [...NATIVE_RUNTIME_FILES].sort());
+  for (const agFile of ['hooks/antigravity-caller.mjs', 'lib/antigravity-binary.mjs', 'lib/antigravity-caller.mjs',
+    'lib/antigravity-client.mjs', 'lib/antigravity-host.mjs', 'scripts/antigravity-host.mjs']) {
+    assert.ok(native.has(agFile), `native archive must include ${agFile}`);
+  }
   assert.equal(native.has('plugin.json'), false);
   assert.equal(native.has('mcp.json'), false);
   const { modules } = JSON.parse(native.get('hooks/hooks.json'));
@@ -179,9 +185,9 @@ test('release ZIPs contain exactly the native or portable allowlist and reproduc
   assert.deepEqual(JSON.parse(native.get('.codex-plugin/plugin.json')).hooks, { hooks: {} });
   assert.equal(JSON.parse(native.get('.claude-plugin/plugin.json')).userConfig.receiveCodexMessages.default, true);
   assert.equal(JSON.parse(native.get('config/plugin-source.json').toString()).version, first.version);
-  assert.equal(JSON.parse(native.get('config/plugin-source.json').toString()).name, 'bridge-claude-codex');
+  assert.equal(JSON.parse(native.get('config/plugin-source.json').toString()).name, 'multi-agent-bridge');
   const nativePackage = JSON.parse(native.get('package.json'));
-  assert.equal(nativePackage.name, 'claude-codex-bridge');
+  assert.equal(nativePackage.name, 'multi-agent-bridge');
   assert.equal(nativePackage.scripts, undefined, 'runtime does not advertise source-only commands');
   const marketplace = unzipStored(fs.readFileSync(first.archives[1]));
   assert.deepEqual([...marketplace.keys()].sort(), [
@@ -209,9 +215,10 @@ test('Claude MCP is plugin-only and forwards nonsecret context with supported en
   const claude = files['.claude-plugin/plugin.json'].mcpServers[PLUGIN_NAME];
   assert.deepEqual(claude.args, ['${CLAUDE_PLUGIN_ROOT}/scripts/mcp.mjs', `--plugin-version=${manifest.version}`]);
   assert.equal(claude.env_vars, undefined);
-  for (const name of ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODEX_BRIDGE_REGISTRY_DIR', 'CODEX_HOME',
-    'CLAUDE_CODEX_BRIDGE_CODEX_BIN', 'CLAUDE_CODEX_BRIDGE_DAEMON', 'CLAUDE_CODEX_BRIDGE_SSH_HOST',
-    'CLAUDE_CODEX_BRIDGE_STATE_DIR', 'CLAUDE_CODE_MESSAGING_SOCKET']) {
+  for (const name of ['CLAUDE_CONFIG_DIR', 'MULTI_AGENT_BRIDGE_REGISTRY_DIR', 'CODEX_HOME',
+    'MULTI_AGENT_BRIDGE_CODEX_BIN', 'MULTI_AGENT_BRIDGE_DAEMON', 'MULTI_AGENT_BRIDGE_SSH_HOST',
+    'MULTI_AGENT_BRIDGE_STATE_DIR', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST',
+    'CLAUDE_CODE_MESSAGING_SOCKET']) {
     assert.equal(claude.env[name], '${' + name + ':-}');
   }
   assert.doesNotMatch(JSON.stringify(claude), /TOKEN|PASSWORD|API_KEY/);
@@ -266,7 +273,7 @@ test('publication gates reject even an aligned native adapter with a private log
   const marker = 'synthetic-private';
   const logo = `C:\\${marker}\\logo.svg`;
   for (const [relative, value] of Object.entries({ ...adapters, 'config/plugin-source.json': manifest,
-    'config/mcp-source.json': mcp, 'package.json': { name: 'claude-codex-bridge', version: manifest.version } })) {
+    'config/mcp-source.json': mcp, 'package.json': { name: 'multi-agent-bridge', version: manifest.version } })) {
     const filename = path.join(source, relative);
     fs.mkdirSync(path.dirname(filename), { recursive: true });
     fs.writeFileSync(filename, json(value));
@@ -305,15 +312,15 @@ test('release gates reject private canonical env before writing or echoing it; l
   const marker = 'synthetic-private-marker';
   const adapter = path.join(source, '.claude-plugin/plugin.json');
   const before = fs.readFileSync(adapter);
-  server.env = { CLAUDE_CODEX_BRIDGE_STATE_DIR: path.join(directory, marker, 'state') };
+  server.env = { MULTI_AGENT_BRIDGE_STATE_DIR: path.join(directory, marker, 'state') };
   fs.writeFileSync(serverFile, json(mcp));
   const local = checkManifests(source, { checkNative: false, allowConfiguredSource: true });
   assert.deepEqual(local.mcp.mcpServers[PLUGIN_NAME].env, server.env);
   const prepared = prepareInstallation({ sourceRoot: source, homeDir: path.join(directory, 'profile'), env: {}, codex: false });
-  assert.equal(prepared.stateDir, server.env.CLAUDE_CODEX_BRIDGE_STATE_DIR);
+  assert.equal(prepared.stateDir, server.env.MULTI_AGENT_BRIDGE_STATE_DIR);
   for (const name of ['.codex-plugin/plugin.json', '.claude-plugin/plugin.json']) {
     const launch = JSON.parse(fs.readFileSync(path.join(prepared.destination, name))).mcpServers[PLUGIN_NAME];
-    assert.equal(launch.env.CLAUDE_CODEX_BRIDGE_STATE_DIR, prepared.stateDir);
+    assert.equal(launch.env.MULTI_AGENT_BRIDGE_STATE_DIR, prepared.stateDir);
   }
   const outputDir = path.join(directory, 'output');
   for (const action of [() => checkManifests(source), () => syncManifests(source), () => buildPackages({ sourceRoot: source, outputDir })]) {
@@ -337,7 +344,7 @@ test('release gates refuse env overrides in native source adapters without repla
     const filename = path.join(source, file);
     const before = fs.readFileSync(filename);
     const config = JSON.parse(before);
-    config.mcpServers[PLUGIN_NAME].env = { CLAUDE_CODEX_BRIDGE_SSH_HOST: 'synthetic-private-alias' };
+    config.mcpServers[PLUGIN_NAME].env = { MULTI_AGENT_BRIDGE_SSH_HOST: 'synthetic-private-alias' };
     const privateConfig = json(config);
     fs.writeFileSync(filename, privateConfig);
     const outputDir = path.join(directory, 'output');
@@ -421,8 +428,8 @@ test('portable archive expands PLUGIN_ROOT to a cached Unicode installation and 
   const replies = result.trim().split('\n').map(line => JSON.parse(line));
   assert.equal(replies.find(reply => reply.id === 1).result.serverInfo.version, built.version);
   assert.deepEqual(replies.find(reply => reply.id === 2).result.tools.map(tool => tool.name).sort(),
-    ['bridge_doctor', 'bridge_panel', 'list_claude_sessions', 'list_codex_threads', 'list_deliveries', 'panel_history', 'panel_retry_notice', 'panel_send', 'send_to_claude', 'send_to_codex']);
-  assert.equal(fs.existsSync(path.join(directory, '.local/share', 'claude-codex-bridge')), false, 'probe must not register a real app endpoint');
+    ['bridge_doctor', 'bridge_panel', 'list_conversations', 'list_deliveries', 'panel_history', 'panel_retry_notice', 'panel_send', 'send']);
+  assert.equal(fs.existsSync(path.join(directory, '.local/share', 'multi-agent-bridge')), false, 'probe must not register a real app endpoint');
 });
 
 function probeInitialize(command, args, { cwd, env }) {

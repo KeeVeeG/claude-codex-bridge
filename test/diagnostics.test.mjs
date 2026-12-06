@@ -57,7 +57,7 @@ test('doctor reports missing configuration without registering a host or creatin
 });
 
 test('R4O02: a pipe and startup task without per-call metadata or a verified Claude parent cannot identify the caller', windowsOnly, async t => {
-  const f = await claudeFixture(t), env = { CODEX_APP_TOOLS_PIPE_PATH: `\\\\.\\pipe\\fixture-${randomUUID()}`, CODEX_THREAD_ID: 'startup-only', CLAUDE_CODEX_BRIDGE_DAEMON: 'off' };
+  const f = await claudeFixture(t), env = { CODEX_APP_TOOLS_PIPE_PATH: `\\\\.\\pipe\\fixture-${randomUUID()}`, CODEX_THREAD_ID: 'startup-only', MULTI_AGENT_BRIDGE_DAEMON: 'off' };
   const context = { ...f, env, parentPid: 2147483647 };
   const report = await executeBridgeTool('bridge_doctor', {}, context), caller = report.checks.find(c => c.name === 'caller');
   assert.equal(caller.status, 'fail'); assert.match(caller.detail, /Codex task context/); assert.match(report.diagnosis.next_action, /conversation|task/);
@@ -67,7 +67,7 @@ test('R4O02: a pipe and startup task without per-call metadata or a verified Cla
 });
 
 // The generated Claude launcher passes each optional setting as `${NAME:-}`, so an unset socket arrives as exactly "".
-const claudeLauncher = JSON.parse(fs.readFileSync(new URL('../.claude-plugin/plugin.json', import.meta.url), 'utf8')).mcpServers['bridge-claude-codex'];
+const claudeLauncher = JSON.parse(fs.readFileSync(new URL('../.claude-plugin/plugin.json', import.meta.url), 'utf8')).mcpServers['multi-agent-bridge'];
 const launchedEnv = inherited => ({ ...inherited, ...Object.fromEntries(Object.entries(claudeLauncher.env)
   .map(([name, value]) => [name, value.replace(/\$\{(\w+):-([^}]*)\}/g, (_, key, fallback) => inherited[key] || fallback)])) });
 
@@ -75,7 +75,7 @@ test('R5G01: the generated launcher\'s empty optional socket is absence, with or
   const f = await claudeFixture(t);
   assert.equal(claudeLauncher.env.CLAUDE_CODE_MESSAGING_SOCKET, '${CLAUDE_CODE_MESSAGING_SOCKET:-}');
   for (const inherited of [{}, { CODEX_APP_TOOLS_PIPE_PATH: `\\\\.\\pipe\\fixture-${randomUUID()}`, CODEX_THREAD_ID: 'startup-only' }]) {
-    const env = launchedEnv({ ...inherited, CLAUDE_CODEX_BRIDGE_DAEMON: 'off' });
+    const env = launchedEnv({ ...inherited, MULTI_AGENT_BRIDGE_DAEMON: 'off' });
     assert.equal(env.CLAUDE_CODE_MESSAGING_SOCKET, '');
     const context = { stateDir: f.stateDir, registryDir: f.registryDir, processProbe: f.processProbe, parentPid: f.record.pid, env };
     assert.equal((await resolveClaudeCaller({ registryDir: f.registryDir, parentPid: f.record.pid, socketPath: '', probe: f.processProbe })).sessionId, f.record.sessionId);
@@ -99,7 +99,7 @@ test('R5G01: the generated launcher\'s empty optional socket is absence, with or
 });
 
 test('R4O03: an unsaved missing current pipe is not described as a saved earlier launch', windowsOnly, async t => {
-  const f = await nativeFixture(t), env = { CODEX_APP_TOOLS_PIPE_PATH: `\\\\.\\pipe\\fixture-${randomUUID()}`, CLAUDE_CODEX_BRIDGE_DAEMON: 'off' };
+  const f = await nativeFixture(t), env = { CODEX_APP_TOOLS_PIPE_PATH: `\\\\.\\pipe\\fixture-${randomUUID()}`, MULTI_AGENT_BRIDGE_DAEMON: 'off' };
   const report = await executeBridgeTool('bridge_doctor', {}, { env, stateDir: f.stateDir, registryDir: path.join(f.root, 'absent'), parentPid: 2147483647 });
   const detail = name => report.checks.find(c => c.name === name).detail;
   assert.match(detail('codex_registry'), /No Codex Desktop registration/);
@@ -347,14 +347,14 @@ test('cancelled bridge sends retain an uncertain ledger and reject same-ID retry
   const context = { env: { CODEX_APP_TOOLS_PIPE_PATH: '\\\\.\\pipe\\fixture-unused-codex' },
     metadata: { 'openai/threadId': 'sender-task' }, stateDir: fixture.stateDir, registryDir: fixture.registryDir, processProbe: fixture.processProbe,
     signal: controller.signal };
-  const args = { session_id: fixture.record.sessionId, message: 'possible delivery', message_id: 'cancelled-send' };
-  await assert.rejects(executeBridgeTool('send_to_claude', args, context), error => {
+  const args = { app: 'claude', target_id: fixture.record.sessionId, message: 'possible delivery', message_id: 'cancelled-send' };
+  await assert.rejects(executeBridgeTool('send', args, context), error => {
     assert.equal(error.outcome.delivered, 'unknown'); assert.equal(error.outcome.retry, 'inspect');
     return error.name === 'AbortError' && error.deliveryUnknown;
   });
   const ledger = getSession({ stateDir: fixture.stateDir, threadId: 'sender-task' });
   assert.equal(getMessages(ledger)[0].status, 'uncertain');
-  await assert.rejects(executeBridgeTool('send_to_claude', args, { ...context, signal: undefined }), /uncertain delivery/);
+  await assert.rejects(executeBridgeTool('send', args, { ...context, signal: undefined }), /uncertain delivery/);
   assert.equal(fixture.inbox.messages.filter(entry => entry.message.type === 'user').length, 1);
 });
 
@@ -362,7 +362,7 @@ test('pre-cancelled bridge execution does not reserve a message or register its 
   const fixture = await nativeFixture(t);
   const controller = new AbortController();
   controller.abort();
-  await assert.rejects(executeBridgeTool('send_to_claude', { session_id: 'unused', message: 'no send' }, {
+  await assert.rejects(executeBridgeTool('send', { app: 'claude', target_id: 'unused', message: 'no send' }, {
     env: { CODEX_APP_TOOLS_PIPE_PATH: '\\\\.\\pipe\\fixture-unused-codex' }, metadata: { 'openai/threadId': 'sender-task' },
     stateDir: fixture.stateDir, registryDir: path.join(fixture.root, 'absent'), signal: controller.signal,
   }), { name: 'AbortError' });
@@ -381,7 +381,7 @@ test('catalog cancellation never reports message delivery uncertainty', async t 
 
 function claudeCaller(fixture) {
   return { stateDir: fixture.stateDir, registryDir: fixture.registryDir, processProbe: fixture.processProbe, parentPid: process.pid,
-    env: { CLAUDE_CODE_MESSAGING_SOCKET: fixture.inbox.pipePath, CLAUDE_CODEX_BRIDGE_DAEMON: 'off' },
+    env: { CLAUDE_CODE_MESSAGING_SOCKET: fixture.inbox.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
     desktop: { catalogMs: 500, listMs: 400, budgetMs: 5000 } };
 }
 
@@ -399,7 +399,7 @@ test('a stalled Desktop is reported as stalled, not hidden behind endpoints of e
   publishCodexHost({ stateDir: fixture.stateDir, pipePath: earlier.pipePath, threadId: 'earlier-launch' });
   await earlier.close();
   const context = claudeCaller(fixture);
-  await assert.rejects(executeBridgeTool('list_codex_threads', { limit: 5 }, context), error => {
+  await assert.rejects(executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, context), error => {
     assert.match(error.message, /running but did not answer in time\. Retry the same call\. Also observed: [^.]*1 endpoint is not present\./);
     assert.doesNotMatch(error.message, /ENOENT|Last error|Open a Codex Desktop task|restart/);
     return true;
@@ -421,7 +421,7 @@ test('a stalled Desktop is reported as stalled, not hidden behind endpoints of e
 test('bridge_doctor from a Codex Desktop task registers its endpoint, as the recovery advice says', async t => {
   const fixture = await nativeFixture(t);
   const codex = await mockPipe(t, { framed: true });
-  const doctor = await executeBridgeTool('bridge_doctor', {}, { env: { CODEX_APP_TOOLS_PIPE_PATH: codex.pipePath, CLAUDE_CODEX_BRIDGE_DAEMON: 'off' },
+  const doctor = await executeBridgeTool('bridge_doctor', {}, { env: { CODEX_APP_TOOLS_PIPE_PATH: codex.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
     metadata: { 'openai/threadId': 'doctor-context' }, stateDir: fixture.stateDir, registryDir: path.join(fixture.root, 'absent') });
   assert.deepEqual(doctor.diagnosis, { reason: 'target_unavailable',
     next_action: 'Check the Peer address in /status from a Claude Code conversation you want to reach.' });
@@ -436,7 +436,7 @@ test('only endpoints of earlier launches point to opening Codex Desktop', window
   publishCodexHost({ stateDir: fixture.stateDir, pipePath: earlier.pipePath, threadId: 'earlier-launch' });
   await earlier.close();
   const context = claudeCaller(fixture);
-  await assert.rejects(executeBridgeTool('list_codex_threads', {}, context),
+  await assert.rejects(executeBridgeTool('list_conversations', { app: 'codex' }, context),
     /1 Codex Desktop endpoint is not present\. Open a Codex Desktop task with the bridge enabled/);
   const doctor = await executeBridgeTool('bridge_doctor', {}, context);
   assert.deepEqual(doctor.diagnosis, { reason: 'route_unavailable',
@@ -455,7 +455,7 @@ test('doctor diagnoses incompatible Desktop tools only when its caller needs the
   assert.deepEqual(outbound.diagnosis, { reason: 'protocol_incompatible',
     next_action: 'Check that Codex Desktop exposes the bridge’s supported app tools.' });
   const reverse = await executeBridgeTool('bridge_doctor', {}, { ...claudeCaller(fixture),
-    env: { CLAUDE_CODEX_BRIDGE_DAEMON: 'off' }, metadata: { 'openai/threadId': 'terminal-doctor' } });
+    env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' }, metadata: { 'openai/threadId': 'terminal-doctor' } });
   assert.equal(reverse.ready, false, 'legacy ready checks both sides');
   assert.equal(Object.hasOwn(reverse, 'diagnosis'), false);
   assert.equal(reverse.checks.find(check => check.name === 'codex_context').detail,
@@ -466,7 +466,7 @@ test('doctor diagnoses incompatible Desktop tools only when its caller needs the
 test('legacy doctor readiness stays false without the reverse route, but a one-way sender gets no repair', windowsOnly, async t => {
   const fixture = await claudeFixture(t);
   const context = { stateDir: fixture.stateDir, registryDir: fixture.registryDir, processProbe: fixture.processProbe,
-    metadata: { 'openai/threadId': 'terminal-doctor' }, env: { CLAUDE_CODEX_BRIDGE_DAEMON: 'off' } };
+    metadata: { 'openai/threadId': 'terminal-doctor' }, env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' } };
   const doctor = await executeBridgeTool('bridge_doctor', {}, context);
   assert.equal(doctor.ready, false);
   assert.equal(Object.hasOwn(doctor, 'diagnosis'), false);
@@ -487,7 +487,7 @@ test('doctor distinguishes an unsupported registered inbox key from a missing ad
   const key = path.join(fixture.registryDir, fs.readdirSync(fixture.registryDir).find(name => name.endsWith('.key')));
   fs.writeFileSync(key, JSON.stringify({ ...JSON.parse(fs.readFileSync(key, 'utf8')), peerToken: 'unsupported-fixture' }));
   const report = await executeBridgeTool('bridge_doctor', {}, { ...claudeCaller(fixture),
-    metadata: { 'openai/threadId': 'codex-fixture' }, env: { CLAUDE_CODEX_BRIDGE_DAEMON: 'off' } });
+    metadata: { 'openai/threadId': 'codex-fixture' }, env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' } });
   assert.deepEqual(report.diagnosis, { reason: 'target_unavailable', next_action: 'Update the bridge to a version that supports this Claude Code release.' });
   assert.equal(fixture.inbox.messages.length, 0);
 });
@@ -495,7 +495,7 @@ test('doctor distinguishes an unsupported registered inbox key from a missing ad
 test('doctor does not blame the reverse route when Claude inbox verification is inconclusive', windowsOnly, async t => {
   const fixture = await claudeFixture(t);
   const doctor = await executeBridgeTool('bridge_doctor', {}, { stateDir: fixture.stateDir, registryDir: fixture.registryDir,
-    metadata: { 'openai/threadId': 'terminal-doctor' }, env: { CLAUDE_CODEX_BRIDGE_DAEMON: 'off' },
+    metadata: { 'openai/threadId': 'terminal-doctor' }, env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
     processProbe: async () => { throw Object.assign(new Error('fixture timeout'), { transient: true }); } });
   assert.equal(doctor.ready, false);
   assert.deepEqual(doctor.issues.find(issue => issue.check === 'claude_inbox'),
@@ -515,14 +515,14 @@ test('a send reuses the context Desktop accepted earlier even while chat discove
   } });
   publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipePath, threadId: 'host-context' });
   const context = claudeCaller(fixture);
-  const listed = await executeBridgeTool('list_codex_threads', { limit: 5 }, context);
-  assert.deepEqual(listed.threads.map(chat => chat.thread_id), ['target-task']);
+  const listed = await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, context);
+  assert.deepEqual(listed.conversations.map(chat => chat.id), ['target-task']);
   stalled = true;
   // Diagnosing the stall must not cost the context that sends still work with.
-  await assert.rejects(executeBridgeTool('list_codex_threads', { limit: 5 }, context), /did not answer in time/);
+  await assert.rejects(executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, context), /did not answer in time/);
   assert.equal((await executeBridgeTool('bridge_doctor', {}, context)).checks
     .find(entry => entry.name === 'codex_context').status, 'warning');
-  const sent = await executeBridgeTool('send_to_codex', { thread_id: 'target-task', transport: 'desktop',
+  const sent = await executeBridgeTool('send', { app: 'codex', target_id: 'target-task', transport: 'desktop',
     message: 'Arrives while discovery stalls.' }, context);
   assert.equal(sent.delivery.status, 'submitted');
   const calls = codex.messages.filter(entry => entry.message.method === 'tools/call').map(entry => entry.message.params);
@@ -539,7 +539,7 @@ test('a Desktop that fails discovery without naming a cause is not reported as a
     socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'Codex app tool request failed' } }));
   } });
   publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipePath, threadId: 'saved-context' });
-  await assert.rejects(executeBridgeTool('list_codex_threads', {}, claudeCaller(fixture)), error => {
+  await assert.rejects(executeBridgeTool('list_conversations', { app: 'codex' }, claudeCaller(fixture)), error => {
     assert.match(error.message, /^Codex Desktop unavailable: Codex Desktop failed the discovery request\. Restart Codex Desktop, then retry the same call\./);
     assert.doesNotMatch(error.message, /did not accept the saved task context|app tool request failed/);
     assert.equal(error.reason, 'internal_error');
@@ -576,8 +576,8 @@ test('CA04: a Desktop without host-pinned sends can still return local discovery
     answer(socket, message.id, { success: true, contentItems: [{ type: 'inputText', text: '{"threads":[{"id":"local-id","kind":"codex"}]}' }] });
   } });
   publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipePath, threadId: 'saved' });
-  const context = claudeCaller(fixture), result = await executeBridgeTool('list_codex_threads', {}, context);
-  assert.deepEqual(result.threads.map(row => row.thread_id), ['local-id']);
+  const context = claudeCaller(fixture), result = await executeBridgeTool('list_conversations', { app: 'codex' }, context);
+  assert.deepEqual(result.conversations.map(row => row.id), ['local-id']);
   assert.ok(result.issues.some(issue => issue.source === 'desktop' && issue.reason === 'protocol_incompatible'));
-  await assert.rejects(executeBridgeTool('send_to_codex', { thread_id: 'local-id', transport: 'desktop', message: 'fixture' }, context), { reason: 'protocol_incompatible' });
+  await assert.rejects(executeBridgeTool('send', { app: 'codex', target_id: 'local-id', transport: 'desktop', message: 'fixture' }, context), { reason: 'protocol_incompatible' });
 });

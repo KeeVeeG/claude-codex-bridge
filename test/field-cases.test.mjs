@@ -23,7 +23,7 @@ const starts = { [process.pid]: windows ? '133700000000000000' : 'Thu Oct  8 02:
 const processProbe = async pid => starts[pid] ? { start: starts[pid] } : { missing: true };
 const listTool = { name: 'list_threads', namespace: 'codex_app', inputSchema: { type: 'object', properties: { limit: { type: 'integer' } } } };
 const codexCaller = { 'x-codex-turn-metadata': JSON.stringify({ thread_id: 'codex-caller' }) };
-const unusedPipe = () => windows ? `\\\\.\\pipe\\claude-codex-bridge-test-${randomUUID()}` : `/tmp/codex-claude-test-${randomUUID()}.sock`;
+const unusedPipe = () => windows ? `\\\\.\\pipe\\multi-agent-bridge-test-${randomUUID()}` : `/tmp/codex-claude-test-${randomUUID()}.sock`;
 
 /** A temporary Claude registry and bridge state beside a Codex daemon that is not running. */
 async function world(t) {
@@ -32,7 +32,7 @@ async function world(t) {
   fs.mkdirSync(registryDir);
   // The Codex route under test is local. Claude identity and sockets still use the actual OS.
   const context = { platform: 'win32', processProbe, registryDir, stateDir: daemon.stateDir, daemon: daemon.daemon, parentPid: process.pid,
-    env: { CLAUDE_CODEX_BRIDGE_STATE_DIR: daemon.stateDir, CLAUDE_CODEX_BRIDGE_REGISTRY_DIR: registryDir } };
+    env: { MULTI_AGENT_BRIDGE_STATE_DIR: daemon.stateDir, MULTI_AGENT_BRIDGE_REGISTRY_DIR: registryDir } };
   return { ...daemon, registryDir, context };
 }
 
@@ -74,7 +74,7 @@ async function earlierLaunch(t, stateDir) {
 }
 
 const sendCodex = (setup, id, context = setup.context) =>
-  executeBridgeTool('send_to_codex', { thread_id: 'live-task', message: 'hello', message_id: id }, context);
+  executeBridgeTool('send', { app: 'codex', target_id: 'live-task', message: 'hello', message_id: id }, context);
 
 test('F02: a registration from an earlier Desktop launch beside the current one neither slows nor blocks discovery and sends', native, async t => {
   const setup = await world(t);
@@ -85,8 +85,8 @@ test('F02: a registration from an earlier Desktop launch beside the current one 
   assert.deepEqual((await getCodexHosts({ stateDir: setup.stateDir })).map(host => host.threadId), ['earlier-context', 'live-context'],
     'the closed pipe is the newest saved record, as after the field restart');
   const started = performance.now();
-  const listed = await executeBridgeTool('list_codex_threads', {}, setup.context);
-  assert.deepEqual(listed.threads.map(chat => [chat.thread_id, chat.source]), [['live-task', 'desktop']]);
+  const listed = await executeBridgeTool('list_conversations', { app: 'codex' }, setup.context);
+  assert.deepEqual(listed.conversations.map(chat => [chat.id, chat.source]), [['live-task', 'desktop']]);
   assert.deepEqual(listed.warnings, []);
   const sent = await sendCodex(setup, 'f02-live');
   assert.equal(sent.delivery.status, 'submitted');
@@ -109,7 +109,7 @@ test('F02: with only an earlier launch, or no registration at all, discovery and
   const stale = /1 Codex Desktop endpoint is not present\. Open a Codex Desktop task with the bridge enabled; its bridge server registers the current endpoint when it starts\./;
   await assert.rejects(sendCodex(setup, 'f02-earlier'), error => error.outcome.reason === 'route_unavailable' &&
     stale.test(error.message) && !/ENOENT/.test(error.message) && !error.message.includes(earlier));
-  await assert.rejects(executeBridgeTool('list_codex_threads', {}, setup.context), error => stale.test(error.message));
+  await assert.rejects(executeBridgeTool('list_conversations', { app: 'codex' }, setup.context), error => stale.test(error.message));
   assert.ok(performance.now() - started < 5000, `took ${Math.round(performance.now() - started)} ms`);
   assert.deepEqual((await executeBridgeTool('list_deliveries', {}, setup.context)).deliveries, [], 'nothing was reserved');
 });
@@ -122,7 +122,7 @@ test('F03: one Claude conversation open in two windows; each window can list, se
   const live = await desktopApp(t, setup.stateDir, 'live-context');
   for (const parentPid of [process.pid, process.ppid]) {
     const context = { ...setup.context, parentPid };
-    assert.deepEqual((await executeBridgeTool('list_codex_threads', {}, context)).threads.map(chat => chat.thread_id), ['live-task']);
+    assert.deepEqual((await executeBridgeTool('list_conversations', { app: 'codex' }, context)).conversations.map(chat => chat.id), ['live-task']);
     const sent = await sendCodex(setup, `f03-${parentPid}`, context);
     assert.deepEqual([sent.delivery.status, sent.delivery.from.id], ['submitted', record.sessionId]);
     const report = await executeBridgeTool('bridge_doctor', {}, context);
@@ -140,8 +140,8 @@ test('a Desktop endpoint without a message tool never takes a send from a workin
   claudeWindow(setup, { socketPath: inbox.pipePath });
   const working = await desktopApp(t, setup.stateDir, 'working-context');
   const readOnly = await desktopApp(t, setup.stateDir, 'read-only-context', { tools: [listTool] });
-  const listed = await executeBridgeTool('list_codex_threads', {}, setup.context);
-  assert.deepEqual(listed.threads.map(chat => chat.thread_id), ['live-task']);
+  const listed = await executeBridgeTool('list_conversations', { app: 'codex' }, setup.context);
+  assert.deepEqual(listed.conversations.map(chat => chat.id), ['live-task']);
   assert.ok(listed.issues.some(issue => issue.source === 'desktop' && issue.reason === 'protocol_incompatible'), 'the read-only app is reported as unable to take a send (CA04)');
   const sendsBefore = readOnly.messages.length;
   assert.equal((await sendCodex(setup, 'x04')).delivery.status, 'submitted');
@@ -155,7 +155,7 @@ test('an unassigned or parked Claude process is not offered or addressable as a 
   const spare = await mockPipe(t), parked = await mockPipe(t);
   const inactive = [claudeWindow(setup, { socketPath: spare.pipePath, spare: true }),
     claudeWindow(setup, { pid: process.ppid, socketPath: parked.pipePath, parkedJobId: 'job-1' })];
-  assert.deepEqual(await executeBridgeTool('list_claude_sessions', {}, setup.context), { sessions: [] });
+  assert.deepEqual(await executeBridgeTool('list_conversations', { app: 'claude' }, setup.context), { app: 'claude', conversations: [], warnings: [] });
   for (const { record } of inactive) {
     await assert.rejects(resolveClaudeSession(record.sessionId, { registryDir: setup.registryDir, probe: processProbe }), error => error.reason === 'target_unavailable');
   }
@@ -166,7 +166,7 @@ test('a damaged Claude title, folder or status is shown as empty text, never as 
   const setup = await world(t);
   const inbox = await mockPipe(t);
   claudeWindow(setup, { socketPath: inbox.pipePath, name: 0, cwd: { path: 'x' }, status: 7 });
-  const [session] = (await executeBridgeTool('list_claude_sessions', {}, setup.context)).sessions;
+  const [session] = (await executeBridgeTool('list_conversations', { app: 'claude' }, setup.context)).conversations;
   assert.deepEqual([session.title, session.cwd, session.status], ['', '', 'unknown']);
 });
 
@@ -175,8 +175,8 @@ test('an unreadable Claude registration makes discovery report incompleteness in
   const inbox = await mockPipe(t);
   const { record } = claudeWindow(setup, { socketPath: inbox.pipePath });
   fs.writeFileSync(path.join(setup.registryDir, `${process.ppid}.json`), `{"pid":${process.ppid},"sessionId":"trunc`);
-  const listed = await executeBridgeTool('list_claude_sessions', {}, setup.context);
-  assert.deepEqual(listed.sessions.map(session => session.session_id), [record.sessionId]);
+  const listed = await executeBridgeTool('list_conversations', { app: 'claude' }, setup.context);
+  assert.deepEqual(listed.conversations.map(session => session.id), [record.sessionId]);
   assert.deepEqual(listed.issues, [{ source: 'claude', reason: 'state_unavailable' }]);
   fs.rmSync(path.join(setup.registryDir, `${process.pid}.json`));
   await assert.rejects(resolveClaudeSession(randomUUID(), { registryDir: setup.registryDir, probe: processProbe }),
@@ -219,7 +219,7 @@ test('a Claude registry that cannot be scanned fails with its cause and never wi
   const inbox = await mockPipe(t);
   const { record, keyFile } = claudeWindow(setup, { socketPath: inbox.pipePath });
   const context = { ...setup.context, metadata: codexCaller };
-  const send = id => executeBridgeTool('send_to_claude', { session_id: record.sessionId, message: 'hello', message_id: id }, context);
+  const send = id => executeBridgeTool('send', { app: 'claude', target_id: record.sessionId, message: 'hello', message_id: id }, context);
   const pathFree = text => !text.includes(setup.registryDir) && !text.includes(`${record.pid}.json`);
   // The field reproduction: the PID file disappears during the pre-write key read.
   const open = fs.openSync;
@@ -241,8 +241,8 @@ test('a Claude registry that cannot be scanned fails with its cause and never wi
     throw Object.assign(new Error(`${code}: scandir '${directory}'`), { code, syscall: 'scandir', path: directory });
   });
   await assert.rejects(send('c03-gone'), error => error.outcome.reason === 'target_unavailable' && pathFree(error.message));
-  const gone = await executeBridgeTool('list_claude_sessions', {}, setup.context);
-  assert.deepEqual(gone, { sessions: [], issues: [{ source: 'claude', reason: 'target_unavailable' }] });
+  const gone = await executeBridgeTool('list_conversations', { app: 'claude' }, setup.context);
+  assert.deepEqual(gone, { app: 'claude', conversations: [], warnings: [], issues: [{ source: 'claude', reason: 'target_unavailable' }] });
   code = 'EACCES';
   await assert.rejects(send('c03-denied'), error => error.outcome.reason === 'state_unavailable' &&
     /The Claude session registry could not be read\. Check access to its configured directory\./.test(error.message) && pathFree(error.message));
@@ -257,7 +257,7 @@ test('doctor and discovery scan the Claude registry once per call (P04)', native
   const report = await executeBridgeTool('bridge_doctor', {}, { ...setup.context, metadata: codexCaller });
   assert.deepEqual(['caller', 'claude_inbox'].map(name => report.checks.find(check => check.name === name).status), ['pass', 'pass']);
   assert.equal(scans(), 1, 'one scan serves every inbox check');
-  assert.equal((await executeBridgeTool('list_claude_sessions', {}, setup.context)).sessions.length, 1);
+  assert.equal((await executeBridgeTool('list_conversations', { app: 'claude' }, setup.context)).conversations.length, 1);
   assert.equal(scans(), 2);
 });
 
@@ -267,8 +267,8 @@ test('F02: a newer running Desktop with no chats does not hide the chats and the
   claudeWindow(setup, { socketPath: inbox.pipePath });
   const older = await desktopApp(t, setup.stateDir, 'older-context');
   const newer = await desktopApp(t, setup.stateDir, 'newer-context', { threads: [] });
-  const listed = await executeBridgeTool('list_codex_threads', {}, setup.context);
-  assert.deepEqual(listed.threads.map(chat => [chat.thread_id, chat.source]), [['live-task', 'desktop']]);
+  const listed = await executeBridgeTool('list_conversations', { app: 'codex' }, setup.context);
+  assert.deepEqual(listed.conversations.map(chat => [chat.id, chat.source]), [['live-task', 'desktop']]);
   // The fixture has no Codex daemon, so only the terminal source reports an issue.
   assert.deepEqual([listed.warnings, listed.issues.filter(issue => issue.source === 'desktop')], [[], []]);
   assert.equal((await sendCodex(setup, 'f02-older')).delivery.status, 'submitted');

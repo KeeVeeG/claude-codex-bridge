@@ -77,7 +77,7 @@ test('W09: compare the registered filesystem object, not case-folded marketplace
   fs.symlinkSync(prepared.destination, alias, process.platform === 'win32' ? 'junction' : 'dir');
   let location = alias, installed = 0;
   const options = { ...f.options, execute(app, args) {
-    if (args[1] === 'marketplace') return JSON.stringify([{ name: 'claude-codex-local', source: { source: 'directory', path: location } }]);
+    if (args[1] === 'marketplace') return JSON.stringify([{ name: 'multi-agent-local', source: { source: 'directory', path: location } }]);
     if (args[1] === 'install') installed++;
     return '[]';
   }, grantPermission() { return { added: false, rule: 'fixture' }; } };
@@ -147,8 +147,8 @@ test('subsequent installations never prune backup files with locally edited runt
 
 for (const failed of ['marketplace', 'plugin']) test(`rollback inspects a Claude ${failed} registration written just before a CLI error`, async t => {
   const f = fixture(t); let market = false, plugin = false;
-  const registered = { name: 'claude-codex-local', source: { source: 'directory', path: f.stage } };
-  const selector = `${PLUGIN_NAME}@claude-codex-local`;
+  const registered = { name: 'multi-agent-local', source: { source: 'directory', path: f.stage } };
+  const selector = `${PLUGIN_NAME}@multi-agent-local`;
   await assert.rejects(main(['--claude'], { ...f.options, execute(app, args) {
     if (args[0] === '--version') return '1';
     if (args[1] === 'marketplace') {

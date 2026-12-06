@@ -131,5 +131,5 @@ export async function sshActor(t, { alias = 'codex-test-host', platform = 'darwi
     ...(windows ? { procStartFt: processStart } : { procStart: processStart }) }));
   const processProbe = async pid => pid === process.pid ? { start: processStart } : { missing: true };
   return { ...setup, sessionId, context: { platform, registryDir, stateDir: setup.stateDir, parentPid: process.pid, processProbe,
-    env: { CLAUDE_CODE_MESSAGING_SOCKET: socketPath, ...(alias ? { CLAUDE_CODEX_BRIDGE_SSH_HOST: alias } : {}) } } };
+    env: { CLAUDE_CODE_MESSAGING_SOCKET: socketPath, ...(alias ? { MULTI_AGENT_BRIDGE_SSH_HOST: alias } : {}) } } };
 }

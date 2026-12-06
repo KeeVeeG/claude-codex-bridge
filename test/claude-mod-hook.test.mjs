@@ -7,7 +7,7 @@ function runtime({ enabled, entrypoint = 'cli', settings = {} } = {}) {
   const hooks = new Map(), timers = [], calls = [], prompts = [];
   const host = { id: 'first', item: {}, settings, hooks, calls, timers, prompts };
   const $ = {
-    plugin: { name: 'bridge-claude-codex' },
+    plugin: { name: 'multi-agent-bridge' },
     session: { id: async () => host.readId ? host.readId() : host.id },
     env: { get: async () => entrypoint },
     settings: { read: async ({ key, source }) => {
@@ -21,7 +21,7 @@ function runtime({ enabled, entrypoint = 'cli', settings = {} } = {}) {
     } },
     mcp: {
       connect: async name => {
-        assert.equal(name, 'bridge-claude-codex');
+        assert.equal(name, 'multi-agent-bridge');
         return { isConnected: true, server: 'own-bridge' };
       },
       call: async (server, tool, args) => {

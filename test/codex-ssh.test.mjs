@@ -218,8 +218,8 @@ for (const config of [{ dropTurn: true }, { rpcError: true }, { malformedTurn: t
     await reply({ id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25',
       capabilities: {}, clientInfo: { name: 'ssh-uncertainty-test', version: '1' } } });
     input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
-    const response = await reply({ id: 2, method: 'tools/call', params: { name: 'send_to_codex',
-      arguments: { thread_id: 'target-thread', message: 'hello' } } });
+    const response = await reply({ id: 2, method: 'tools/call', params: { name: 'send',
+      arguments: { app: 'codex', target_id: 'target-thread', message: 'hello' } } });
     assert.equal(response.result.isError, true);
     const visible = response.result.content.filter(item => item.type === 'text').map(item => item.text).join('\n');
     assert.equal(visible.split(uncertaintyNotice).length, 2);

@@ -80,7 +80,7 @@ test('ordinary bridge sends reach an idle and a working Claude CLI through its n
     await until(() => results > 0, 'the first turn to finish');
     const context = { env: {}, registryDir: path.join(config, 'sessions'), stateDir: path.join(root, 'state'),
       metadata: { threadId, 'x-codex-turn-metadata': JSON.stringify({ thread_id: threadId }) } };
-    const send = (message, id) => executeBridgeTool('send_to_claude', { session_id: sessionId, message, message_id: id }, context);
+    const send = (message, id) => executeBridgeTool('send', { app: 'claude', target_id: sessionId, message, message_id: id }, context);
     assert.equal((await send(idle, randomUUID())).delivery.status, 'submitted');
     await until(() => requests.some(batch => batch.some(text => text.includes(idle))), 'the idle handoff at the model');
     const id = randomUUID();

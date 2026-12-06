@@ -52,8 +52,8 @@ async function desktop(t, actor, mutationReply) {
     .map(({ message }) => message.params.arguments.threadId) };
 }
 
-const send = (context, messageId, transport = 'auto') => executeBridgeTool('send_to_codex', {
-  thread_id: target, message: 'Transport fixture input', message_id: messageId, transport,
+const send = (context, messageId, transport = 'auto') => executeBridgeTool('send', {
+  app: 'codex', target_id: target, message: 'Transport fixture input', message_id: messageId, transport,
 }, context);
 const mutations = requests => requests.filter(({ method }) => ['turn/start', 'thread/queue/add'].includes(method))
   .map(({ method, params }) => [method, params.threadId]);
@@ -184,7 +184,7 @@ test('X01: contradictory SSH reply with a null error cannot confirm a send', nat
   const caller = await actor(t), app = await desktop(t, caller);
   const peer = contradictoryTurn(null);
   const context = { ...caller.context, platform: 'darwin', sshSpawn: peer.spawnImpl,
-    env: { CLAUDE_CODEX_BRIDGE_SSH_HOST: 'fixture-ssh' } };
+    env: { MULTI_AGENT_BRIDGE_SSH_HOST: 'fixture-ssh' } };
   await settled(context, 'ssh-envelope', uncertain);
   assert.deepEqual(mutations(peer.requests), [['turn/start', target]]);
   assert.deepEqual(app.messages, []);
@@ -245,7 +245,7 @@ test('a verified SSH thread-not-found after the read is a definite failure, not 
   const caller = await actor(t), app = await desktop(t, caller);
   const peer = sshFixture({ unloadAfterRead: true });
   const context = { ...caller.context, platform: 'darwin', sshSpawn: peer.spawnImpl,
-    env: { CLAUDE_CODEX_BRIDGE_SSH_HOST: 'fixture-ssh' } };
+    env: { MULTI_AGENT_BRIDGE_SSH_HOST: 'fixture-ssh' } };
   await settled(context, 'ssh-missing', unavailable);
   assert.deepEqual(mutations(peer.requests), [['turn/start', target]]);
   assert.deepEqual(app.messages, []);

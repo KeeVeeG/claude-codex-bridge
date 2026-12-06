@@ -23,7 +23,7 @@ function deferred() {
 const request = (id, method, params) => ({ jsonrpc: '2.0', id, method, params });
 const notification = (method, params) => request(undefined, method, params);
 const tool = (id, name, args, extra) => request(id, 'tools/call', { name, arguments: args, ...extra });
-const send = id => tool(id, 'send_to_codex', { thread_id: 'fixture', message: String(id) });
+const send = id => tool(id, 'send', { app: 'codex', target_id: 'fixture', message: String(id) });
 
 function server(t, executor = () => assert.fail('unexpected executor call'), { holdOutput = false, env = { CLAUDE_CONFIG_DIR: path.join(os.tmpdir(), randomUUID()) } } = {}) {
   const input = new PassThrough();
@@ -141,7 +141,7 @@ test('a queued send expires at the production deadline even while the earlier se
   assert.equal(expired?.result.isError, true);
   const machine = { outcome: outcome('deadline') };
   assert.deepEqual(JSON.parse(expired.result.content[1].text), machine);
-  assert.deepEqual(expired.result._meta['bridge-claude-codex/outcome'], machine);
+  assert.deepEqual(expired.result._meta['multi-agent-bridge/outcome'], machine);
   assert.deepEqual(calls, ['held']);
   held.resolve();
   await client.response('held');
@@ -288,7 +288,7 @@ test('admission binds a queued parent-only Claude window, including a missing re
   register('A');
   const seen = [], started = deferred(), hold = deferred(); t.after(() => hold.resolve());
   const client = server(t, async (_, args, ctx) => { seen.push(ctx.callerSessionId); if (seen.length === 1) { started.resolve(); await hold.promise; } return {}; },
-    { env: { CLAUDE_CODEX_BRIDGE_REGISTRY_DIR: registry, CLAUDE_CODEX_BRIDGE_DAEMON: 'off' } });
+    { env: { MULTI_AGENT_BRIDGE_REGISTRY_DIR: registry, MULTI_AGENT_BRIDGE_DAEMON: 'off' } });
   await client.initialize(); client.write(send('held')); await started.promise;
   client.write(send('bound'), request('seen-a', 'ping')); await client.response('seen-a');
   fs.unlinkSync(file); client.write(send('missing'), request('seen-none', 'ping')); await client.response('seen-none');

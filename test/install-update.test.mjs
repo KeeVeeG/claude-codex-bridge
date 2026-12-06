@@ -215,7 +215,7 @@ test('IU06: the 1.1.0 release notes preserve the upgrade instructions for older 
 // on add. Claude copies each version it installs and lists the version and the copy; with inPlace it loads the stage
 // folder itself and also lists that folder and the version it finds there, as Claude Code does for a local-path marketplace.
 function clientFixture(t, codexMarket = 'personal') {
-  const f = fixture(t), market = 'claude-codex-local', selector = `${PLUGIN_NAME}@${market}`;
+  const f = fixture(t), market = 'multi-agent-local', selector = `${PLUGIN_NAME}@${market}`;
   const codexCache = path.join(f.homeDir, '.codex', 'plugins', 'cache', codexMarket, PLUGIN_NAME);
   const claudeCache = path.join(f.homeDir, '.claude', 'plugins', 'cache', market, PLUGIN_NAME);
   const c = { claude: null, refuse: false, onRefuse: null, inPlace: false };
@@ -457,7 +457,7 @@ test('R4C01: a redirected Claude marketplace cannot refresh from a different sou
   const f = clientFixture(t), older = await f.installOlder(); let updated, refreshes = 0;
   const options = { ...f.options, execute(app, args) {
     if (updated && app === 'claude') {
-      if (args[1] === 'marketplace' && args[2] === 'list') return JSON.stringify([{ name: 'claude-codex-local', source: { source: 'directory', path: path.join(f.homeDir, 'other-source') } }]);
+      if (args[1] === 'marketplace' && args[2] === 'list') return JSON.stringify([{ name: 'multi-agent-local', source: { source: 'directory', path: path.join(f.homeDir, 'other-source') } }]);
       if (args[1] === 'update') refreshes++;
     }
     return f.options.execute(app, args);

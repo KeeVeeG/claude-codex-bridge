@@ -64,7 +64,7 @@ async function claudeWindow(t) {
   const socketId = createHash('sha256').update(canonicalClaudeSocket(socket)).digest('hex');
   writeFileSync(path.join(registryDir, process.pid + '.' + socketId + '.key'), JSON.stringify({
     peerToken: randomBytes(16).toString('hex'), pidDomain, [windows ? 'procStartFt' : 'procStart']: start }));
-  const env = { ...process.env, CLAUDE_CODEX_BRIDGE_STATE_DIR: stateDir, CLAUDE_CODEX_BRIDGE_REGISTRY_DIR: registryDir };
+  const env = { ...process.env, MULTI_AGENT_BRIDGE_STATE_DIR: stateDir, MULTI_AGENT_BRIDGE_REGISTRY_DIR: registryDir };
   const receiver = await bridgeProcess({ ...env, CLAUDE_CODE_MESSAGING_SOCKET: socket }, 'claude-code');
   async function fromCodex(threadId, name, args) {
     const sender = await bridgeProcess(env, 'codex');
@@ -118,21 +118,21 @@ test('a busy mod delivers accepted messages after their Codex sender processes e
     await mod.start();
     await receiverReady(window, mod);
     const sends = ['first', 'second', 'late'].map(message => ({ threadId: randomUUID(),
-      args: { session_id: sessionId, message_id: randomUUID(), message } }));
+      args: { app: 'claude', target_id: sessionId, message_id: randomUUID(), message } }));
     for (const [index, { threadId, args }] of sends.slice(0, 2).entries()) {
-      const result = await fromCodex(threadId, 'send_to_claude', args);
+      const result = await fromCodex(threadId, 'send', args);
       assert.equal(result.outcome.reason, 'submitted');
       assert.equal(result.delivery.accepted_into_queue, true);
       if (index === 0) await until(() => prompts.length === 1, 'the first prompt to enter Claude');
     }
     const { threadId, args } = sends[1];
-    const replay = await fromCodex(threadId, 'send_to_claude', args);
+    const replay = await fromCodex(threadId, 'send', args);
     assert.equal(replay.outcome.reason, 'already_submitted');
     assert.equal(replay.delivery.accepted_into_queue, true);
     const history = await fromCodex(threadId, 'list_deliveries', { message_id: args.message_id });
     assert.equal(history.deliveries[0].accepted_into_queue, true);
     await sleep(67_000);
-    const late = await fromCodex(sends[2].threadId, 'send_to_claude', sends[2].args);
+    const late = await fromCodex(sends[2].threadId, 'send', sends[2].args);
     assert.equal(late.delivery.accepted_into_queue, true, 'the still-busy receiver can accept another sender');
     assert.equal(prompts.length, 1, 'the second message remained in the recipient queue');
     release();
@@ -164,15 +164,15 @@ test('an interrupted chat keeps its queue; an inbound hold then hands it to the 
     await mod.start();
     await receiverReady(window, mod);
     const sends = ['first', 'second', 'after the hand-off'].map(message => ({ threadId: randomUUID(),
-      args: { session_id: sessionId, message_id: randomUUID(), message } }));
+      args: { app: 'claude', target_id: sessionId, message_id: randomUUID(), message } }));
     for (const { threadId, args } of sends.slice(0, 2)) {
-      assert.equal((await fromCodex(threadId, 'send_to_claude', args)).delivery.accepted_into_queue, true);
+      assert.equal((await fromCodex(threadId, 'send', args)).delivery.accepted_into_queue, true);
     }
     await until(() => attempts.length === 1, 'the prompt Claude refused after Esc');
     policy = 'hold'; // The user tightens the policy while the message waits for their next input.
     await until(() => delivered().length === 2 && !existsSync(path.join(window.stateDir, 'claude-mod-inbox', process.pid + '.json')),
       'the hand-off', 30_000);
-    const third = await fromCodex(sends[2].threadId, 'send_to_claude', sends[2].args);
+    const third = await fromCodex(sends[2].threadId, 'send', sends[2].args);
     assert.equal(third.outcome.reason, 'submitted');
     assert.notEqual(third.delivery.accepted_into_queue, true);
     await until(() => delivered().length === 3, 'the direct native delivery');
@@ -193,7 +193,7 @@ test('a settings read failure after take preserves the unseen message when the n
   const window = await claudeWindow(t);
   const { native, receiver, fromCodex, sessionId } = window;
   const sends = ['A', 'B', 'C'].map(message => ({ threadId: randomUUID(),
-    args: { session_id: sessionId, message_id: randomUUID(), message } }));
+    args: { app: 'claude', target_id: sessionId, message_id: randomUUID(), message } }));
   let taken = false, failedCheck = false, submissions = 0, finishSending;
   const allQueued = new Promise(resolve => { finishSending = resolve; });
   const mod = modHost(window, {
@@ -213,7 +213,7 @@ test('a settings read failure after take preserves the unseen message when the n
     await mod.start();
     await receiverReady(window, mod);
     for (const { threadId, args } of sends) {
-      assert.equal((await fromCodex(threadId, 'send_to_claude', args)).delivery.accepted_into_queue, true);
+      assert.equal((await fromCodex(threadId, 'send', args)).delivery.accepted_into_queue, true);
     }
     finishSending();
     await until(() => deliveries().some(item => item.message.content.includes(sends[2].args.message_id)),

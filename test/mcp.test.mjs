@@ -30,13 +30,16 @@ const metadata = threadId => ({ 'x-codex-turn-metadata': { thread_id: threadId }
 
 function startMcp(t, env = {}, { parentProxy = false, server = serverPath } = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-mcp-child-'));
-  const childEnv = { ...process.env, CLAUDE_CODEX_BRIDGE_DAEMON: 'off',
-    CLAUDE_CODEX_BRIDGE_STATE_DIR: path.join(temp, 'state'), CLAUDE_CODEX_BRIDGE_REGISTRY_DIR: path.join(temp, 'registry'),
+  const childEnv = { ...process.env, MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    MULTI_AGENT_BRIDGE_STATE_DIR: path.join(temp, 'state'), MULTI_AGENT_BRIDGE_REGISTRY_DIR: path.join(temp, 'registry'),
     CLAUDE_CONFIG_DIR: path.join(temp, 'claude'), CODEX_HOME: path.join(temp, 'codex') };
   for (const name of ['CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_APP_TOOLS_PIPE_PATH', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN',
-    'CLAUDE_CODEX_BRIDGE_SSH_HOST', 'CLAUDE_CODEX_BRIDGE_CODEX_BIN',
+    'MULTI_AGENT_BRIDGE_SSH_HOST', 'MULTI_AGENT_BRIDGE_CODEX_BIN',
+    'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST', 'MULTI_AGENT_BRIDGE_CLIENT', 'MULTI_AGENT_BRIDGE_INSTALL_ROOT',
     'ANTIGRAVITY_LS_ADDRESS', 'ANTIGRAVITY_CSRF_TOKEN', 'ANTIGRAVITY_CONVERSATION_ID', 'ANTIGRAVITY_PROJECT_ID',
-    'CLAUDE_CODEX_BRIDGE_ANTIGRAVITY_BIN', 'CLAUDE_CODEX_BRIDGE_ANTIGRAVITY_HOST', 'CLAUDE_CODEX_BRIDGE_CLIENT']) delete childEnv[name];
+    'CLAUDE_CODEX_BRIDGE_STATE_DIR', 'CLAUDE_CODEX_BRIDGE_REGISTRY_DIR', 'CLAUDE_CODEX_BRIDGE_DAEMON', 'CLAUDE_CODEX_BRIDGE_SSH_HOST', 'CLAUDE_CODEX_BRIDGE_CODEX_BIN',
+    'CLAUDE_CODEX_BRIDGE_INSTALL_ROOT', 'CLAUDE_CODEX_BRIDGE_ANTIGRAVITY_BIN', 'CLAUDE_CODEX_BRIDGE_ANTIGRAVITY_HOST', 'CLAUDE_CODEX_BRIDGE_CLIENT',
+    'CODEX_CLAUDE_BRIDGE_STATE_DIR', 'CODEX_CLAUDE_BRIDGE_REGISTRY_DIR', 'CODEX_CLAUDE_BRIDGE_DAEMON', 'CODEX_CLAUDE_BRIDGE_SSH_HOST', 'CODEX_CLAUDE_BRIDGE_CODEX_BIN']) delete childEnv[name];
   Object.assign(childEnv, env);
   const args = parentProxy
     ? ['-e', 'const {spawn}=require("node:child_process"); const child=spawn(process.execPath,[process.argv[1]],{stdio:"inherit",windowsHide:true}); child.on("exit",code=>process.exit(code??1));', server]
@@ -152,9 +155,9 @@ function toolValue(response) {
 // A real-process listing must report the terminal daemon as disabled, proving the child never reached a real daemon.
 function toolValueWithoutDaemon(response) {
   const value = toolValue(response);
-  assert.ok(response.result.structuredContent.warnings.some(warning => /disabled by CLAUDE_CODEX_BRIDGE_DAEMON=off/.test(warning)),
+  assert.ok(response.result.structuredContent.warnings.some(warning => /disabled by MULTI_AGENT_BRIDGE_DAEMON=off/.test(warning)),
     JSON.stringify(response.result.structuredContent));
-  return value.threads;
+  return value.conversations;
 }
 
 function isToolFailure(response) {
@@ -228,15 +231,20 @@ test('MCP structured results match advertised schemas and expose identical text 
   const record = { id: 'message-one', route, direction: 'to_claude', message: 'Visible message.',
     createdAt: 1, updatedAt: 2, senderPid: 123, status: 'submitted', fingerprint: 'a'.repeat(64),
     receipt: { status: 'written', messageId: 'native-id', acknowledged: false } };
+  const listByApp = {
+    claude: { app: 'claude', conversations: ['claude-desktop', 'cli', 'sdk-cli', 'claude-vscode'].map((entrypoint, index) => ({ id: `recipient-${index}`,
+      app: 'claude', title: 'Claude', cwd: 'C:/project', status: 'idle', entrypoint })), warnings: [] },
+    codex: { app: 'codex', conversations: ['desktop', 'terminal'].map((source, index) => ({ id: `source-${index}`,
+      app: 'codex', title: 'Codex', status: 'idle', cwd: 'C:/project', host_id: 'local', source })), warnings: [] },
+    antigravity: { app: 'antigravity', conversations: [{ id: 'ag-1', app: 'antigravity', title: 'Antigravity', status: 'idle', cwd: '',
+      project_id: 'proj-1', updated_at: '2026-01-01T00:00:00Z' }], warnings: [] },
+  };
+  const sendByApp = {
+    claude: { delivery: publicDelivery({ ...record, receipt: { status: 'queued', method: 'claude_mod', acknowledged: true } }) },
+    codex: { delivery: publicDelivery({ ...record, route: { from: route.to, to: route.from }, direction: 'to_codex' }) },
+    antigravity: { delivery: publicDelivery({ ...record, route: { from: route.to, to: { kind: 'antigravity', id: 'ag-1' } }, direction: 'to_antigravity' }) },
+  };
   const values = {
-    list_claude_sessions: { sessions: ['claude-desktop', 'cli', 'sdk-cli', 'claude-vscode'].map((entrypoint, index) => ({ session_id: `recipient-${index}`,
-      title: 'Claude', cwd: 'C:/project', status: 'idle', entrypoint })) },
-    list_codex_threads: { threads: ['desktop', 'terminal'].map((source, index) => ({ thread_id: `source-${index}`,
-      title: 'Codex', status: 'idle', cwd: 'C:/project', host_id: 'local', source })), warnings: [] },
-    send_to_claude: { delivery: publicDelivery({ ...record, receipt: { status: 'queued', method: 'claude_mod', acknowledged: true } }) },
-    send_to_codex: { delivery: publicDelivery({ ...record, route: { from: route.to, to: route.from }, direction: 'to_codex' }) },
-    list_antigravity_conversations: { conversations: [{ conversation_id: 'ag-1', title: 'Antigravity', status: 'idle', project_id: 'proj-1', updated_at: '2026-01-01T00:00:00Z' }], warnings: [] },
-    send_to_antigravity: { delivery: publicDelivery({ ...record, route: { from: route.to, to: { kind: 'antigravity', id: 'ag-1' } }, direction: 'to_antigravity' }) },
     list_deliveries: { application: 'codex', sender_id: 'source', deliveries: [publicDelivery(record)] },
     bridge_doctor: { application: 'unknown', ready: false, checks: [{ name: 'caller', status: 'fail', detail: 'No verified sender.' }], plugin_version: 'test' },
     bridge_panel: { owner_thread_id: 'source', application: 'codex', sessions: [
@@ -251,58 +259,62 @@ test('MCP structured results match advertised schemas and expose identical text 
     panel_retry_notice: { delivery: publicDelivery({ ...record, manual: true }), manual: true, notice_status: 'failed', notice_retryable: true,
       notice_error: 'The owner notice was rejected before submission.' },
   };
-  const client = memoryMcp(t, async name => values[name]);
+  const client = memoryMcp(t, async (name, args) => name === 'list_conversations' ? listByApp[args.app]
+    : name === 'send' ? sendByApp[args.app] : values[name]);
   await initialize(client);
   for (const tool of TOOLS) {
-    const args = tool.name === 'send_to_claude' ? { session_id: 'recipient', message: 'Text.' }
-      : tool.name === 'send_to_codex' ? { thread_id: 'source', message: 'Text.' }
-      : tool.name === 'send_to_antigravity' ? { conversation_id: 'ag-1', message: 'Text.' }
-      : tool.name === 'panel_send' ? { session_id: 'recipient', message: 'Text.', message_id: 'manual-one' }
-      : tool.name === 'panel_retry_notice' ? { session_id: 'recipient', message_id: 'manual-one' }
-      : tool.name === 'panel_history' ? { session_id: 'recipient' } : {};
-    const response = await callTool(client, tool.name, args);
-    assert.deepEqual(toolValue(response), values[tool.name]);
-    assertSchema(response.result.structuredContent, tool.outputSchema, tool.name);
-    assert.deepEqual(response.result.structuredContent, values[tool.name]);
+    const cases = tool.name === 'list_conversations'
+      ? ['claude', 'codex', 'antigravity'].map(app => [{ app }, listByApp[app]])
+      : tool.name === 'send'
+        ? [['claude', 'recipient'], ['codex', 'source'], ['antigravity', 'ag-1']].map(([app, target_id]) => [{ app, target_id, message: 'Text.' }, sendByApp[app]])
+        : [[tool.name === 'panel_send' ? { session_id: 'recipient', message: 'Text.', message_id: 'manual-one' }
+          : tool.name === 'panel_retry_notice' ? { session_id: 'recipient', message_id: 'manual-one' }
+          : tool.name === 'panel_history' ? { session_id: 'recipient' } : {}, values[tool.name]]];
+    for (const [args, expected] of cases) {
+      const response = await callTool(client, tool.name, args);
+      assert.deepEqual(toolValue(response), expected);
+      assertSchema(response.result.structuredContent, tool.outputSchema, tool.name);
+      assert.deepEqual(response.result.structuredContent, expected);
+    }
   }
-  const warned = memoryMcp(t, async () => ({ ...values.list_codex_threads, warnings: ['x'] }));
+  const warned = memoryMcp(t, async () => ({ ...listByApp.codex, warnings: ['x'] }));
   await initialize(warned);
-  const warnedResponse = await callTool(warned, 'list_codex_threads', {});
+  const warnedResponse = await callTool(warned, 'list_conversations', { app: 'codex' });
   assert.deepEqual(warnedResponse.result.structuredContent.warnings, ['x']);
-  assert.deepEqual(toolValue(warnedResponse), { ...values.list_codex_threads, warnings: ['x'] });
-  assertSchema(warnedResponse.result.structuredContent, TOOLS.find(tool => tool.name === 'list_codex_threads').outputSchema, 'list_codex_threads');
+  assert.deepEqual(toolValue(warnedResponse), { ...listByApp.codex, warnings: ['x'] });
+  assertSchema(warnedResponse.result.structuredContent, TOOLS.find(tool => tool.name === 'list_conversations').outputSchema, 'list_conversations');
 });
 
-test('list_codex_threads warnings reach text-only and structured clients in the same object', async t => {
-  const threads = [{ thread_id: 'source', title: 'Codex', status: 'idle', cwd: '', host_id: 'local', source: 'desktop' }];
+test('list_conversations warnings reach text-only and structured clients in the same object', async t => {
+  const conversations = [{ id: 'source', app: 'codex', title: 'Codex', status: 'idle', cwd: '', host_id: 'local', source: 'desktop' }];
   for (const warnings of [[], ['Codex Desktop unavailable: no endpoint.']]) {
-    const client = memoryMcp(t, async () => ({ threads, warnings }));
+    const client = memoryMcp(t, async () => ({ app: 'codex', conversations, warnings }));
     await initialize(client);
-    const response = await callTool(client, 'list_codex_threads', {});
+    const response = await callTool(client, 'list_conversations', { app: 'codex' });
     assert.equal(response.result.content.length, 1);
-    assert.deepEqual(toolValue(response), { threads, warnings });
-    assert.deepEqual(response.result.structuredContent, { threads, warnings });
+    assert.deepEqual(toolValue(response), { app: 'codex', conversations, warnings });
+    assert.deepEqual(response.result.structuredContent, { app: 'codex', conversations, warnings });
   }
   const failing = memoryMcp(t, async () => { throw new Error('Codex Desktop unavailable: x'); });
   await initialize(failing);
-  const failure = (await callTool(failing, 'list_codex_threads', {})).result;
+  const failure = (await callTool(failing, 'list_conversations', { app: 'codex' })).result;
   assert.equal(failure.isError, true);
   // D03: the first block keeps the 1.0 text; a second carries only the outcome JSON, mirrored in _meta.
   assert.equal(failure.content.length, 2);
   assert.equal(failure.content[0].text, 'Codex Desktop unavailable: x');
   const machine = JSON.parse(failure.content[1].text);
   assert.deepEqual(machine, { outcome: { delivered: false, retry: 'after_fix', reason: 'internal_error' } });
-  assert.deepEqual(failure._meta['bridge-claude-codex/outcome'], machine);
+  assert.deepEqual(failure._meta['multi-agent-bridge/outcome'], machine);
 });
 
-test('list_claude_sessions output schema accepts terminal Claude Code sessions and rejects unknown entrypoints', () => {
-  const tool = TOOLS.find(item => item.name === 'list_claude_sessions');
-  const session = entrypoint => ({ session_id: 'terminal', title: 'Claude', cwd: 'C:/project', status: 'idle', entrypoint });
-  assertSchema({ sessions: [session('cli')] }, tool.outputSchema, 'terminal session');
-  assertSchema({ sessions: [session('sdk-cli')] }, tool.outputSchema, 'noninteractive terminal session');
-  assertSchema({ sessions: [session('claude-desktop')] }, tool.outputSchema, 'desktop session');
-  assertSchema({ sessions: [session('claude-desktop-3p')] }, tool.outputSchema, 'desktop session with a third-party provider');
-  assert.throws(() => assertSchema({ sessions: [session('unknown-cli')] }, tool.outputSchema, 'unknown entrypoint'));
+test('list_conversations output schema accepts terminal Claude Code sessions and rejects unknown entrypoints', () => {
+  const tool = TOOLS.find(item => item.name === 'list_conversations');
+  const session = entrypoint => ({ id: 'terminal', app: 'claude', title: 'Claude', cwd: 'C:/project', status: 'idle', entrypoint });
+  assertSchema({ app: 'claude', conversations: [session('cli')], warnings: [] }, tool.outputSchema, 'terminal session');
+  assertSchema({ app: 'claude', conversations: [session('sdk-cli')], warnings: [] }, tool.outputSchema, 'noninteractive terminal session');
+  assertSchema({ app: 'claude', conversations: [session('claude-desktop')], warnings: [] }, tool.outputSchema, 'desktop session');
+  assertSchema({ app: 'claude', conversations: [session('claude-desktop-3p')], warnings: [] }, tool.outputSchema, 'desktop session with a third-party provider');
+  assert.throws(() => assertSchema({ app: 'claude', conversations: [session('unknown-cli')], warnings: [] }, tool.outputSchema, 'unknown entrypoint'));
 });
 
 test('MCP forwards explicit Codex transport and rejects unsupported choices before execution', async t => {
@@ -314,11 +326,11 @@ test('MCP forwards explicit Codex transport and rejects unsupported choices befo
   });
   await initialize(client);
   for (const transport of ['auto', 'desktop', 'terminal', 'ssh']) {
-    const response = await callTool(client, 'send_to_codex', { thread_id: 'target', message: 'Text.', transport });
+    const response = await callTool(client, 'send', { app: 'codex', target_id: 'target', message: 'Text.', transport });
     assert.notEqual(response.result.isError, true);
   }
   for (const transport of ['queue', '', null, 1]) {
-    const response = await callTool(client, 'send_to_codex', { thread_id: 'target', message: 'Text.', transport });
+    const response = await callTool(client, 'send', { app: 'codex', target_id: 'target', message: 'Text.', transport });
     assert.equal(response.result.isError, true);
   }
   assert.deepEqual(calls.map(call => call.args.transport), ['auto', 'desktop', 'terminal', 'ssh']);
@@ -330,9 +342,9 @@ test('MCP compact receipts are opt-in and leave returned addresses, outcomes and
   const route = { from: { kind: 'codex', id: task }, to: { kind: 'claude', id: target } };
   recordMessage(session, { id: 'receipt', direction: 'to_claude', route, message: text });
   finishMessage(session, 'receipt', { status: 'submitted', route });
-  const peer = startMcp(t, { CLAUDE_CODEX_BRIDGE_STATE_DIR: f.stateDir }); await initialize(peer);
-  const args = { session_id: target, message_id: 'receipt', message: text };
-  const send = more => callTool(peer, 'send_to_claude', { ...args, ...more }, metadata(task));
+  const peer = startMcp(t, { MULTI_AGENT_BRIDGE_STATE_DIR: f.stateDir }); await initialize(peer);
+  const args = { app: 'claude', target_id: target, message_id: 'receipt', message: text };
+  const send = more => callTool(peer, 'send', { ...args, ...more }, metadata(task));
   const old = toolValue(await send({})); assert.equal(old.delivery.message, text);
   assert.deepEqual(toolValue(await send({ include_message: true })), old);
   const { message, ...fields } = old.delivery;
@@ -350,12 +362,12 @@ test('MCP compact receipts are opt-in and leave returned addresses, outcomes and
 test('MCP rejects unsupported input schema types before invoking the executor', async t => {
   const client = memoryMcp(t, async () => assert.fail('Unsupported schemas must not reach the executor'));
   await initialize(client);
-  const tool = TOOLS.find(item => item.name === 'list_codex_threads');
+  const tool = TOOLS.find(item => item.name === 'list_conversations');
   const original = tool.inputSchema.properties.limit;
   try {
     for (const type of ['array', 'number', 'unknown']) {
       tool.inputSchema.properties.limit = { type };
-      const response = await callTool(client, tool.name, { limit: [] });
+      const response = await callTool(client, tool.name, { app: 'codex', limit: [] });
       assert.equal(response.result.isError, true);
       assert.match(response.result.content[0].text, /unsupported schema type/);
     }
@@ -372,17 +384,17 @@ test('MCP rejects invalid and reserved message IDs before invoking the executor'
       direction: 'to_claude', message: args.message, createdAt: 1, status: 'submitted', fingerprint: 'a'.repeat(64) }) };
   });
   await initialize(client);
-  const tool = TOOLS.find(item => item.name === 'send_to_claude');
+  const tool = TOOLS.find(item => item.name === 'send');
   const specification = tool.inputSchema.properties.message_id;
   assert.equal(specification.pattern, '^[a-zA-Z0-9_-]{1,100}$');
   for (const message_id of ['', 'space in id', '../path', '日本語', 'a'.repeat(101),
     ...specification.not.enum]) {
-    const response = await callTool(client, tool.name, { session_id: 'recipient', message: 'Text.', message_id });
+    const response = await callTool(client, tool.name, { app: 'claude', target_id: 'recipient', message: 'Text.', message_id });
     assert.equal(response.result.isError, true, message_id);
     assert.equal(response.result.structuredContent, undefined);
   }
   for (const message_id of ['safe-id_123', 'a'.repeat(100)]) {
-    assert.notEqual((await callTool(client, tool.name, { session_id: 'recipient', message: 'Text.', message_id })).result.isError, true);
+    assert.notEqual((await callTool(client, tool.name, { app: 'claude', target_id: 'recipient', message: 'Text.', message_id })).result.isError, true);
   }
   assert.deepEqual(calls.map(call => call.message_id), ['safe-id_123', 'a'.repeat(100)]);
 });
@@ -396,15 +408,15 @@ test('queued MCP cancellation never calls executor and keeps numeric and string 
   t.after(() => release());
   const client = memoryMcp(t, async (name, args, context) => {
     calls.push({ name, args, signal: context.signal });
-    if (name === 'send_to_codex') { started(); await held; }
+    if (name === 'send' && args.app === 'codex') { started(); await held; }
     return {};
   });
   await initialize(client);
-  client.write({ id: 'held', method: 'tools/call', params: { name: 'send_to_codex',
-    arguments: { thread_id: 'recipient', message: 'Hold the send queue.' } } });
+  client.write({ id: 'held', method: 'tools/call', params: { name: 'send',
+    arguments: { app: 'codex', target_id: 'recipient', message: 'Hold the send queue.' } } });
   await firstStarted;
   for (const id of ['123', 123]) client.write({ id, method: 'tools/call', params: {
-    name: 'send_to_claude', arguments: { session_id: 'recipient', message: String(id) },
+    name: 'send', arguments: { app: 'claude', target_id: 'recipient', message: String(id) },
   } });
   client.notify('notifications/cancelled', { requestId: '123' });
   assert.deepEqual((await client.rpc('ping')).result, {}, 'ping must bypass the held operation');
@@ -412,7 +424,8 @@ test('queued MCP cancellation never calls executor and keeps numeric and string 
   release();
   await client.response(123);
   assert.equal(calls.length, 2, 'the cancelled queued send must never execute');
-  assert.equal(calls[1].name, 'send_to_claude');
+  assert.equal(calls[1].name, 'send');
+  assert.equal(calls[1].args.app, 'claude');
   assert.equal(calls[1].signal.aborted, false);
   assert.equal(client.messages.some(response => response.id === '123'), false, 'accepted cancellation has no response');
 });
@@ -422,16 +435,16 @@ test('running MCP cancellation aborts executor promptly and suppresses its respo
   let started;
   const firstStarted = new Promise(resolve => { started = resolve; });
   const client = memoryMcp(t, async (name, args, context) => {
-    if (name === 'send_to_codex') {
+    if (name === 'send' && args.app === 'codex') {
       signal = context.signal;
       started();
       await new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
     }
-    return { sessions: [] };
+    return { app: 'claude', conversations: [], warnings: [] };
   });
   await initialize(client);
   client.write({ id: 'running', method: 'tools/call', params: {
-    name: 'send_to_codex', arguments: { thread_id: 'recipient', message: 'Text.' },
+    name: 'send', arguments: { app: 'codex', target_id: 'recipient', message: 'Text.' },
   } });
   await firstStarted;
   assert.deepEqual((await client.rpc('ping')).result, {}, 'ping must respond while the executor is pending');
@@ -439,26 +452,26 @@ test('running MCP cancellation aborts executor promptly and suppresses its respo
   client.notify('notifications/cancelled', { requestId: 'running', reason: 'User cancelled.' });
   assert.deepEqual((await client.rpc('ping')).result, {});
   assert.equal(signal.aborted, true);
-  assert.deepEqual(toolValue(await callTool(client, 'list_claude_sessions')), { sessions: [] });
+  assert.deepEqual(toolValue(await callTool(client, 'list_conversations', { app: 'claude' })), { app: 'claude', conversations: [], warnings: [] });
   assert.equal(client.messages.some(response => response.id === 'running'), false);
 });
 
 test('unknown, malformed, completed, and initialization cancellations do not cancel later requests', async t => {
   const signals = [];
-  const client = memoryMcp(t, async (name, args, context) => { signals.push(context.signal); return { sessions: [] }; });
+  const client = memoryMcp(t, async (name, args, context) => { signals.push(context.signal); return { app: 'claude', conversations: [], warnings: [] }; });
   client.write({ id: 'init', method: 'initialize', params: { protocolVersion: '2025-11-25' } });
   client.notify('notifications/cancelled', { requestId: 'init' });
   assert.equal((await client.response('init')).result.protocolVersion, '2025-11-25');
   client.notify('notifications/initialized');
   client.notify('notifications/cancelled', { requestId: 'future' });
-  client.write({ id: 'future', method: 'tools/call', params: { name: 'list_claude_sessions' } });
-  assert.deepEqual(toolValue(await client.response('future')), { sessions: [] });
+  client.write({ id: 'future', method: 'tools/call', params: { name: 'list_conversations', arguments: { app: 'claude' } } });
+  assert.deepEqual(toolValue(await client.response('future')), { app: 'claude', conversations: [], warnings: [] });
   client.notify('notifications/cancelled', { requestId: 'future' });
   client.notify('notifications/cancelled', { requestId: null });
   client.notify('notifications/cancelled', { requestId: {}, reason: 'Invalid ID.' });
   client.notify('notifications/cancelled', { requestId: 'reused', reason: 123 });
-  client.write({ id: 'reused', method: 'tools/call', params: { name: 'list_claude_sessions' } });
-  assert.deepEqual(toolValue(await client.response('reused')), { sessions: [] });
+  client.write({ id: 'reused', method: 'tools/call', params: { name: 'list_conversations', arguments: { app: 'claude' } } });
+  assert.deepEqual(toolValue(await client.response('reused')), { app: 'claude', conversations: [], warnings: [] });
   assert.ok(signals.every(signal => !signal.aborted));
 });
 
@@ -518,8 +531,8 @@ async function setupMcp(t, { envThreadId, entrypoint = 'claude-desktop', holdFir
   const { publishCodexHost } = await import('../lib/codex-host.mjs');
   publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipePath, threadId: 'known-host-context', pid: process.pid });
   const env = {
-    CLAUDE_CODEX_BRIDGE_STATE_DIR: fixture.stateDir,
-    CLAUDE_CODEX_BRIDGE_REGISTRY_DIR: registryDir,
+    MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+    MULTI_AGENT_BRIDGE_REGISTRY_DIR: registryDir,
     CODEX_APP_TOOLS_PIPE_PATH: codex.pipePath,
     CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude-config'),
     ...(envThreadId ? { CODEX_THREAD_ID: envThreadId } : {}),
@@ -533,7 +546,7 @@ async function setupMcp(t, { envThreadId, entrypoint = 'claude-desktop', holdFir
 }
 
 function claudeEnv(setup) {
-  return { CLAUDE_CODEX_BRIDGE_STATE_DIR: setup.stateDir, CLAUDE_CODEX_BRIDGE_REGISTRY_DIR: setup.registryDir };
+  return { MULTI_AGENT_BRIDGE_STATE_DIR: setup.stateDir, MULTI_AGENT_BRIDGE_REGISTRY_DIR: setup.registryDir };
 }
 
 function registerClaudeParent(setup, parentPid, socketPath, entrypoint = 'claude-desktop', procStart = nativeProcessStart(parentPid)) {
@@ -548,20 +561,20 @@ function registerClaudeParent(setup, parentPid, socketPath, entrypoint = 'claude
 
 test('MCP advertises direct, addressed messages without pair-management tools or routing tokens', async t => {
   const fixture = await nativeFixture(t);
-  const client = startMcp(t, { CLAUDE_CODEX_BRIDGE_STATE_DIR: fixture.stateDir });
+  const client = startMcp(t, { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir });
   const initialized = await initialize(client);
-  assert.equal(initialized.result.serverInfo.name, 'bridge-claude-codex');
-  assert.equal(initialized.result.serverInfo.title, 'Claude–Codex Bridge');
+  assert.equal(initialized.result.serverInfo.name, 'multi-agent-bridge');
+  assert.equal(initialized.result.serverInfo.title, 'Multi-Agent Bridge');
   assert.equal(initialized.result.serverInfo.icons[0].mimeType, 'image/svg+xml');
   const listed = await client.rpc('tools/list');
   assert.deepEqual(listed.result.tools.map(tool => tool.name).sort(), [
-    'bridge_doctor', 'bridge_panel', 'list_antigravity_conversations', 'list_claude_sessions', 'list_codex_threads', 'list_deliveries', 'panel_history', 'panel_retry_notice', 'panel_send', 'send_to_antigravity', 'send_to_claude', 'send_to_codex',
+    'bridge_doctor', 'bridge_panel', 'list_conversations', 'list_deliveries', 'panel_history', 'panel_retry_notice', 'panel_send', 'send',
   ]);
   for (const tool of listed.result.tools) {
     assert.ok(tool.title.trim());
     assert.equal(tool.outputSchema.type, 'object');
     assert.equal(tool.outputSchema.additionalProperties, false);
-    const sending = ['send_to_claude', 'send_to_codex', 'send_to_antigravity', 'panel_send', 'panel_retry_notice'].includes(tool.name);
+    const sending = ['send', 'panel_send', 'panel_retry_notice'].includes(tool.name);
     assert.equal(tool.annotations.readOnlyHint, !sending && tool.name !== 'bridge_doctor');
     assert.equal(tool.annotations.destructiveHint, sending);
     assert.equal(tool.annotations.openWorldHint, false);
@@ -576,30 +589,34 @@ test('MCP advertises direct, addressed messages without pair-management tools or
   assert.doesNotMatch(panelIconSvg, /currentColor/);
   assert.match(panelIconSvg, /#D97757/);
   assert.match(panelIconSvg, /#FFF9F1/);
-  const listSchema = listed.result.tools.find(tool => tool.name === 'list_codex_threads').inputSchema;
-  assert.equal(listSchema.properties.limit.maximum, 50);
+  const listSchema = listed.result.tools.find(tool => tool.name === 'list_conversations').inputSchema;
+  assert.equal(listSchema.properties.limit.maximum, 100);
+  assert.deepEqual(listSchema.properties.app.enum, ['claude', 'codex', 'antigravity']);
+  assert.deepEqual(listSchema.required, ['app']);
   assert.equal(listed.result.tools.find(tool => tool.name === 'list_deliveries').inputSchema.properties.limit.maximum, 100);
-  const oversizedList = await callTool(client, 'list_codex_threads', { limit: 51 });
-  assert.ok(isToolFailure(oversizedList));
-  assert.match(JSON.stringify(oversizedList), /limit must be an integer from 1 to 50/);
-  for (const toolName of ['send_to_claude', 'send_to_codex']) {
-    const schema = listed.result.tools.find(tool => tool.name === toolName).inputSchema;
-    const targetField = toolName === 'send_to_claude' ? 'session_id' : 'thread_id';
-    assert.deepEqual(Object.keys(schema.properties).sort(), ['include_message', 'message', 'message_id', 'retry_failed', targetField,
-      ...(toolName === 'send_to_codex' ? ['transport'] : [])].sort());
-    assert.deepEqual(schema.required.sort(), ['message', targetField].sort());
-    assert.ok(isToolFailure(await callTool(client, toolName, { message: 'Missing destination.' })));
+  const oversizedCodexList = await callTool(client, 'list_conversations', { app: 'codex', limit: 51 });
+  assert.ok(isToolFailure(oversizedCodexList));
+  assert.match(JSON.stringify(oversizedCodexList), /limit must be an integer from 1 to 50/);
+  const oversizedClaudeList = await callTool(client, 'list_conversations', { app: 'claude', limit: 101 });
+  assert.ok(isToolFailure(oversizedClaudeList));
+  assert.match(JSON.stringify(oversizedClaudeList), /limit must be an integer from 1 to 100/);
+  const sendSchema = listed.result.tools.find(tool => tool.name === 'send').inputSchema;
+  assert.deepEqual(Object.keys(sendSchema.properties).sort(), ['app', 'include_message', 'message', 'message_id', 'retry_failed', 'target_id', 'transport']);
+  assert.deepEqual(sendSchema.required.sort(), ['app', 'message', 'target_id']);
+  assert.ok(isToolFailure(await callTool(client, 'send', { app: 'claude', message: 'Missing destination.' })));
+  assert.ok(isToolFailure(await callTool(client, 'send', { target_id: 'chosen-target', message: 'Missing app.' })));
+  for (const app of ['claude', 'codex', 'antigravity']) {
     for (const field of ['files', 'connection', 'connection_token', 'request_id', 'timeout_seconds']) {
-      const response = await callTool(client, toolName, { message: 'Plain text only.', [targetField]: 'chosen-target',
+      const response = await callTool(client, 'send', { app, message: 'Plain text only.', target_id: 'chosen-target',
         [field]: field === 'files' ? [] : 'retired' });
       assert.ok(isToolFailure(response));
       assert.match(JSON.stringify(response), /Unknown argument/);
       assert.equal(JSON.stringify(response).includes(field), false, 'do not reflect caller-provided argument names');
     }
   }
-  assert.ok(isToolFailure(await callTool(client, 'ack_codex_request')));
-  assert.ok(isToolFailure(await callTool(client, 'connect_claude', { session_id: 'unused' })));
-  assert.ok(isToolFailure(await callTool(client, 'disconnect_bridge')));
+  for (const retired of ['list_claude_sessions', 'list_codex_threads', 'send_to_claude', 'send_to_codex', 'ack_codex_request', 'connect_claude', 'disconnect_bridge']) {
+    assert.ok(isToolFailure(await callTool(client, retired, {})));
+  }
   assert.deepEqual((await client.rpc('ping')).result, {});
   const diagnostics = toolValue(await callTool(client, 'bridge_doctor'));
   assert.equal(typeof diagnostics.ready, 'boolean');
@@ -625,7 +642,7 @@ test('a server started through a folder link keeps the code it started with when
     copyTree(fileURLToPath(new URL(`../${entry}`, import.meta.url)), path.join(root, entry));
   // A link in the launch path (macOS /tmp, a Windows junction) must not stop the server from starting.
   fs.symlinkSync(root, path.join(temp, 'link'), 'junction');
-  const client = startMcp(t, { CLAUDE_CODEX_BRIDGE_STATE_DIR: path.join(temp, 'state') }, { server: path.join(temp, 'link', 'scripts', 'mcp.mjs') });
+  const client = startMcp(t, { MULTI_AGENT_BRIDGE_STATE_DIR: path.join(temp, 'state') }, { server: path.join(temp, 'link', 'scripts', 'mcp.mjs') });
   await initialize(client);
   const manifest = path.join(root, 'plugin.json');
   const running = JSON.parse(fs.readFileSync(manifest, 'utf8')).version;
@@ -646,7 +663,7 @@ test('a server started through a folder link keeps the code it started with when
 test('a cached server checks its pinned installer stage and names the verified Codex CLI update action', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-stage-check-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(dir, 'config')); fs.writeFileSync(path.join(dir, 'config/plugin-source.json'), JSON.stringify({ version: '99.0.1' }));
-  const client = startMcp(t, { CLAUDE_CODEX_BRIDGE_INSTALL_ROOT: dir }); await initialize(client);
+  const client = startMcp(t, { MULTI_AGENT_BRIDGE_INSTALL_ROOT: dir }); await initialize(client);
   const doctor = toolValue(await callTool(client, 'bridge_doctor', {}, metadata('synthetic-terminal')));
   assert.equal(doctor.client, 'codex-terminal'); assert.match(doctor.checks.find(check => check.name === 'plugin_version').detail, /Restart this Codex CLI session/);
 });
@@ -654,7 +671,7 @@ test('a cached server checks its pinned installer stage and names the verified C
 test('a rejected direct Desktop caller receives doctor registration advice through MCP', async t => {
   const server = fileURLToPath(new URL('./fixtures/local-desktop-mcp.mjs', import.meta.url));
   const setup = await setupMcp(t, { rejectedContextIds: ['rejected-direct-context'], server });
-  const response = await callTool(setup.client, 'list_codex_threads', {}, metadata('rejected-direct-context'));
+  const response = await callTool(setup.client, 'list_conversations', { app: 'codex' }, metadata('rejected-direct-context'));
   assert.equal(response.result.isError, true);
   assert.match(response.result.content[0].text, /could not complete the app tool request\. Run bridge_doctor from an open Desktop task\./);
   assert.doesNotMatch(response.result.content[0].text, /call list_deliveries/);
@@ -667,7 +684,7 @@ test('Codex MCP startup refreshes a previous host after restart without a startu
   const { publishCodexHost, getCodexHost } = await import('../lib/codex-host.mjs');
   publishCodexHost({ stateDir: fixture.stateDir, pipePath: process.platform === 'win32' ? '\\\\.\\pipe\\previous-codex-app' : '/tmp/previous-codex-app.sock',
     threadId: 'previous-real-task', pid: 2_147_483_647 });
-  const client = startMcp(t, { CLAUDE_CODEX_BRIDGE_STATE_DIR: fixture.stateDir,
+  const client = startMcp(t, { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
     CODEX_APP_TOOLS_PIPE_PATH: livePipe.pipePath });
   await initialize(client);
   const host = getCodexHost({ stateDir: fixture.stateDir });
@@ -691,7 +708,7 @@ for (const defect of ['unwritable state', 'malformed host registry']) {
       fs.mkdirSync(stateDir);
       fs.writeFileSync(path.join(stateDir, 'codex-host.json'), '{bad json');
     }
-    const client = startMcp(t, { CLAUDE_CODEX_BRIDGE_STATE_DIR: stateDir, CODEX_APP_TOOLS_PIPE_PATH: pipe.pipePath,
+    const client = startMcp(t, { MULTI_AGENT_BRIDGE_STATE_DIR: stateDir, CODEX_APP_TOOLS_PIPE_PATH: pipe.pipePath,
       // No startup task in the malformed-registry case: even looking up an old context must not break init.
       ...(defect === 'unwritable state' ? { CODEX_THREAD_ID: 'fixture-task' } : {}) });
     await initialize(client);
@@ -712,8 +729,8 @@ test('Claude ignores inherited Codex routing variables and does not replace its 
   assert.equal(getCodexHost({ stateDir: setup.stateDir }).pipePath, setup.codex.pipePath);
   const status = toolValue(await callTool(peer, 'list_deliveries'));
   assert.equal(status.application, 'claude');
-  toolValue(await callTool(peer, 'send_to_codex', {
-    thread_id: 'codex-target-a', message: 'Claude remains the sender.', message_id: 'inherited-env-test',
+  toolValue(await callTool(peer, 'send', {
+    app: 'codex', target_id: 'codex-target-a', message: 'Claude remains the sender.', message_id: 'inherited-env-test',
   }));
   assert.equal(setup.notifications.length, 1);
   assert.equal(setup.notifications[0].arguments.threadId, 'codex-target-a');
@@ -732,13 +749,13 @@ const RECEIPT_NOTICE = 'Copy of your user’s outgoing message; context only, no
 for (const entrypoint of ['cli', 'sdk-cli']) test(`Claude and Codex ${entrypoint} can initiate independent addressed messages without a connection or reply`, windowsOnly, async t => {
   const setup = await setupMcp(t, { envThreadId: 'environment-fallback', entrypoint });
   const meta = metadata('origin-mcp-chat');
-  const listed = toolValue(await callTool(setup.client, 'list_claude_sessions'));
+  const listed = toolValue(await callTool(setup.client, 'list_conversations', { app: 'claude' }));
   assert.match(JSON.stringify(listed), new RegExp(setup.sessionId));
-  assert.equal(listed.sessions.find(session => session.session_id === setup.sessionId).entrypoint, entrypoint);
+  assert.equal(listed.conversations.find(session => session.id === setup.sessionId).entrypoint, entrypoint);
   assert.doesNotMatch(JSON.stringify(listed), new RegExp(setup.token));
   const plainMessage = 'For information: the first part is ready. No reply needed. 🦊\n{"branch":"feature/unicode","custom":{"revision":7}}';
-  toolValue(await callTool(setup.client, 'send_to_claude', { session_id: setup.sessionId, message: plainMessage, message_id: 'info-one' }, meta));
-  toolValue(await callTool(setup.client, 'send_to_claude', { session_id: setup.sessionId, message: 'More information without waiting for a reply.', message_id: 'info-two' }, meta));
+  toolValue(await callTool(setup.client, 'send', { app: 'claude', target_id: setup.sessionId, message: plainMessage, message_id: 'info-one' }, meta));
+  toolValue(await callTool(setup.client, 'send', { app: 'claude', target_id: setup.sessionId, message: 'More information without waiting for a reply.', message_id: 'info-two' }, meta));
   const deliveries = setup.claude.messages.filter(entry => entry.message.type === 'user');
   assert.equal(deliveries.length, 2);
   assert.ok(deliveries[0].message.message.content.includes(plainMessage));
@@ -748,8 +765,8 @@ for (const entrypoint of ['cli', 'sdk-cli']) test(`Claude and Codex ${entrypoint
   const peer = startMcp(t, { ...claudeEnv(setup), CLAUDE_CODE_SESSION_ID: staleSessionId });
   await initialize(peer);
   const independent = 'Independent Claude note.\n{"kind":"observation","custom":["α","β"]}';
-  toolValue(await callTool(peer, 'send_to_codex', { thread_id: 'origin-mcp-chat', message: independent, message_id: 'claude-info-one' }));
-  toolValue(await callTool(peer, 'send_to_codex', { thread_id: 'origin-mcp-chat', message: 'Another independent update.', message_id: 'claude-info-two' }));
+  toolValue(await callTool(peer, 'send', { app: 'codex', target_id: 'origin-mcp-chat', message: independent, message_id: 'claude-info-one' }));
+  toolValue(await callTool(peer, 'send', { app: 'codex', target_id: 'origin-mcp-chat', message: 'Another independent update.', message_id: 'claude-info-two' }));
   assert.equal(setup.notifications.length, 2);
   assert.ok(setup.notifications[0].arguments.prompt.includes(independent));
   assert.equal(setup.notifications[0].arguments.prompt,
@@ -782,7 +799,7 @@ test('R3C01/R4C09: unchanged launcher exposes the fixed fallback-title warning b
   fs.mkdirSync(path.join(project, id), { recursive: true });
   fs.writeFileSync(path.join(project, `${id}.jsonl`), JSON.stringify({ sessionId: id, type: 'custom-title', customTitle: 'Archived fixture', cwd: 'private-folder' }) + '\n');
   fs.writeFileSync(path.join(project, id, 'custom-title.json'), '{PRIVATE_DIAGNOSTIC');
-  const response = await callTool(s.client, 'bridge_panel', {}, metadata('fixture-owner')), full = response.result._meta['bridge-claude-codex/catalog'];
+  const response = await callTool(s.client, 'bridge_panel', {}, metadata('fixture-owner')), full = response.result._meta['multi-agent-bridge/catalog'];
   const expected = 'Some Claude custom title metadata was unreadable or unsafe; a fallback title is shown.';
   assert.ok(full.sessions.some(row => row.session_id === id)); assert.ok(full.warnings.includes(expected));
   for (const publicData of [toolValue(response), response.result.structuredContent]) {
@@ -792,8 +809,8 @@ test('R3C01/R4C09: unchanged launcher exposes the fixed fallback-title warning b
   for (let i = 0; i < 256; ++i) fs.mkdirSync(path.join(project, '..', `fixture-${i}`));
   const limited = await callTool(s.client, 'bridge_panel', {}, metadata('fixture-owner'));
   const scan = 'The catalog scan is incomplete. Continue discovery to search more archived Claude conversations.';
-  assert.ok(limited.result._meta['bridge-claude-codex/catalog'].next_cursor);
-  assert.ok(limited.result._meta['bridge-claude-codex/catalog'].warnings.includes(scan), 'the private continuation warning exists');
+  assert.ok(limited.result._meta['multi-agent-bridge/catalog'].next_cursor);
+  assert.ok(limited.result._meta['multi-agent-bridge/catalog'].warnings.includes(scan), 'the private continuation warning exists');
   for (const visible of [toolValue(limited), limited.result.structuredContent]) {
     assert.ok(visible.warnings.includes('Some Claude metadata was omitted because the scan limit was reached.'));
     assert.ok(!visible.warnings.includes(scan), 'the allowlist withholds a private warning from both public channels');
@@ -838,23 +855,23 @@ test('Claude can discover and address a Codex chat before receiving any bridge m
   const setup = await setupMcp(t);
   const peer = startMcp(t, claudeEnv(setup));
   await initialize(peer);
-  const chats = toolValueWithoutDaemon(await callTool(peer, 'list_codex_threads', { limit: 10 }));
+  const chats = toolValueWithoutDaemon(await callTool(peer, 'list_conversations', { app: 'codex', limit: 10 }));
   assert.match(JSON.stringify(chats), /Target Codex A/);
   assert.match(JSON.stringify(chats), /Target Codex B/);
   assert.ok(setup.catalogCalls.length > 0);
   assert.equal(setup.catalogCalls[0].threadId, 'known-host-context');
-  toolValueWithoutDaemon(await callTool(peer, 'list_codex_threads', { limit: 50 }));
+  toolValueWithoutDaemon(await callTool(peer, 'list_conversations', { app: 'codex', limit: 50 }));
   assert.equal(setup.notifications.length, 0, 'listing does not send messages');
   assert.equal(setup.claude.messages.length, 0);
-  toolValue(await callTool(peer, 'send_to_codex', { thread_id: 'codex-target-b', message: 'Claude started this conversation.', message_id: 'claude-first' }));
+  toolValue(await callTool(peer, 'send', { app: 'codex', target_id: 'codex-target-b', message: 'Claude started this conversation.', message_id: 'claude-first' }));
   assert.equal(setup.notifications.length, 1);
   assert.equal(setup.notifications[0].arguments.threadId, 'codex-target-b');
   const olderThreadId = 'codex-older-than-recent-list';
-  assert.ok(!chats.some(chat => chat.thread_id === olderThreadId));
-  toolValue(await callTool(peer, 'send_to_codex', { thread_id: olderThreadId,
+  assert.ok(!chats.some(chat => chat.id === olderThreadId));
+  toolValue(await callTool(peer, 'send', { app: 'codex', target_id: olderThreadId,
     message: 'An exact older task ID remains addressable.', message_id: 'claude-older' }));
   assert.equal(setup.notifications[1].arguments.threadId, olderThreadId);
-  toolValue(await callTool(setup.client, 'send_to_claude', { session_id: setup.sessionId, message: 'Codex responds to the sender.', message_id: 'codex-second' }, metadata('codex-target-b')));
+  toolValue(await callTool(setup.client, 'send', { app: 'claude', target_id: setup.sessionId, message: 'Codex responds to the sender.', message_id: 'codex-second' }, metadata('codex-target-b')));
   assert.equal(setup.claude.messages.filter(entry => entry.message.type === 'user').length, 1);
   const otherStatus = await callTool(setup.client, 'list_deliveries', {}, metadata('codex-target-a'));
   assert.doesNotMatch(JSON.stringify(otherStatus), /Claude started this conversation/);
@@ -868,10 +885,10 @@ test('Claude chooses an older live Codex host when the latest registered pipe di
     threadId: 'stopped-context', pid: 2_147_483_647 });
   const peer = startMcp(t, claudeEnv(setup));
   await initialize(peer);
-  const chats = toolValueWithoutDaemon(await callTool(peer, 'list_codex_threads', { limit: 2 }));
+  const chats = toolValueWithoutDaemon(await callTool(peer, 'list_conversations', { app: 'codex', limit: 2 }));
   assert.equal(chats.length, 2);
-  toolValue(await callTool(peer, 'send_to_codex', {
-    thread_id: 'codex-target-a', message: 'Fallback host receives this.', message_id: 'fallback-host',
+  toolValue(await callTool(peer, 'send', {
+    app: 'codex', target_id: 'codex-target-a', message: 'Fallback host receives this.', message_id: 'fallback-host',
   }));
   assert.equal(setup.notifications.length, 1);
 });
@@ -883,7 +900,7 @@ test('Claude chooses a retained Codex context when the latest task was removed',
     threadId: 'removed-context', pid: 2_147_483_647 });
   const peer = startMcp(t, claudeEnv(setup));
   await initialize(peer);
-  const chats = toolValueWithoutDaemon(await callTool(peer, 'list_codex_threads', { limit: 2 }));
+  const chats = toolValueWithoutDaemon(await callTool(peer, 'list_conversations', { app: 'codex', limit: 2 }));
   assert.equal(chats.length, 2);
   assert.ok(setup.catalogCalls.some(call => call.threadId === 'removed-context'));
   assert.ok(setup.catalogCalls.some(call => call.threadId === 'known-host-context'));
@@ -894,10 +911,10 @@ test('message IDs deduplicate concurrent submissions from separate MCP processes
   const meta = metadata('codex-target-a');
   const twin = startMcp(t, setup.env);
   await initialize(twin);
-  const outbound = { session_id: setup.sessionId, message: 'Send this only once.', message_id: 'same-outbound-id' };
+  const outbound = { app: 'claude', target_id: setup.sessionId, message: 'Send this only once.', message_id: 'same-outbound-id' };
   const outboundResults = await Promise.all([
-    callTool(setup.client, 'send_to_claude', outbound, meta),
-    callTool(twin, 'send_to_claude', outbound, meta),
+    callTool(setup.client, 'send', outbound, meta),
+    callTool(twin, 'send', outbound, meta),
   ]);
   assert.ok(outboundResults.some(response => !isToolFailure(response)));
   for (const response of outboundResults) {
@@ -905,13 +922,13 @@ test('message IDs deduplicate concurrent submissions from separate MCP processes
     else toolValue(response);
   }
   assert.equal(setup.claude.messages.filter(entry => entry.message.type === 'user').length, 1);
-  assert.ok(isToolFailure(await callTool(setup.client, 'send_to_claude', { ...outbound, message: 'Changed payload.' }, meta)));
+  assert.ok(isToolFailure(await callTool(setup.client, 'send', { ...outbound, message: 'Changed payload.' }, meta)));
   const peer = startMcp(t, claudeEnv(setup));
   const peerTwin = startMcp(t, claudeEnv(setup));
   await Promise.all([initialize(peer), initialize(peerTwin)]);
-  const inbound = { thread_id: 'codex-target-a', message: 'One independent observation.', message_id: 'same-inbound-id' };
+  const inbound = { app: 'codex', target_id: 'codex-target-a', message: 'One independent observation.', message_id: 'same-inbound-id' };
   const inboundResults = await Promise.all([
-    callTool(peer, 'send_to_codex', inbound), callTool(peerTwin, 'send_to_codex', inbound),
+    callTool(peer, 'send', inbound), callTool(peerTwin, 'send', inbound),
   ]);
   assert.ok(inboundResults.some(response => !isToolFailure(response)));
   for (const response of inboundResults) {
@@ -919,19 +936,19 @@ test('message IDs deduplicate concurrent submissions from separate MCP processes
     else toolValue(response);
   }
   assert.equal(setup.notifications.length, 1);
-  assert.ok(isToolFailure(await callTool(peer, 'send_to_codex', { ...inbound, message: 'Changed observation.' })));
+  assert.ok(isToolFailure(await callTool(peer, 'send', { ...inbound, message: 'Changed observation.' })));
 });
 
 test('a recorded failure cannot look successful when retried with the same message ID', windowsOnly, async t => {
   const setup = await setupMcp(t);
   const peer = startMcp(t, claudeEnv(setup));
   await initialize(peer);
-  const args = { thread_id: 'codex-target-a', message: 'An undelivered update.', message_id: 'failed-delivery' };
+  const args = { app: 'codex', target_id: 'codex-target-a', message: 'An undelivered update.', message_id: 'failed-delivery' };
   const ledger = createSession({ stateDir: setup.stateDir, threadId: `claude:${setup.sessionId}`, cwd: setup.stateDir });
-  const route = { from: { kind: 'claude', id: setup.sessionId }, to: { kind: 'codex', id: args.thread_id } };
+  const route = { from: { kind: 'claude', id: setup.sessionId }, to: { kind: 'codex', id: args.target_id } };
   recordMessage(ledger, { id: args.message_id, direction: 'to_codex', message: args.message, route });
   finishMessage(ledger, args.message_id, { status: 'failed', error: 'The native tool rejected the request.', route });
-  const repeated = await callTool(peer, 'send_to_codex', args);
+  const repeated = await callTool(peer, 'send', args);
   assert.equal(repeated.result.isError, true);
   const advice = repeated.result.content[0].text;
   assert.match(advice, /may have arrived/i);
@@ -940,7 +957,7 @@ test('a recorded failure cannot look successful when retried with the same messa
   const expected = { delivered: 'unknown', retry: 'inspect', reason: 'prior_failed',
     record: { message_id: args.message_id, status: 'failed' } };
   assert.deepEqual(JSON.parse(repeated.result.content[1].text).outcome, expected);
-  assert.deepEqual(repeated.result._meta['bridge-claude-codex/outcome'].outcome, expected);
+  assert.deepEqual(repeated.result._meta['multi-agent-bridge/outcome'].outcome, expected);
   assert.equal(setup.notifications.length, 0);
   const status = toolValue(await callTool(peer, 'list_deliveries'));
   assert.equal(status.deliveries.length, 1);
@@ -952,13 +969,13 @@ test('a crashed send reports uncertain delivery instead of a successful duplicat
   const peer = startMcp(t, claudeEnv(setup));
   await initialize(peer);
   const ledger = createSession({ stateDir: setup.stateDir, threadId: `claude:${setup.sessionId}`, cwd: setup.stateDir });
-  const args = { thread_id: 'codex-target-a', message: 'Possible message.', message_id: 'crashed-send' };
+  const args = { app: 'codex', target_id: 'codex-target-a', message: 'Possible message.', message_id: 'crashed-send' };
   recordMessage(ledger, { id: args.message_id, direction: 'to_codex', message: args.message,
-    route: { from: { kind: 'claude', id: setup.sessionId }, to: { kind: 'codex', id: args.thread_id } } });
+    route: { from: { kind: 'claude', id: setup.sessionId }, to: { kind: 'codex', id: args.target_id } } });
   updateSession(ledger, state => {
     Object.values(state.messages)[0].senderPid = 2_147_483_647;
   });
-  const response = await callTool(peer, 'send_to_codex', args);
+  const response = await callTool(peer, 'send', args);
   assert.ok(isToolFailure(response));
   assert.match(JSON.stringify(response), /uncertain delivery/);
   assert.equal(setup.notifications.length, 0);
@@ -969,17 +986,17 @@ test('a crashed send reports uncertain delivery instead of a successful duplicat
 test('shared-server Codex metadata isolates sibling tasks and rejects malformed identities', windowsOnly, async t => {
   const setup = await setupMcp(t, { envThreadId: 'owner-chat' });
   const meta = metadata('owner-chat');
-  toolValue(await callTool(setup.client, 'send_to_claude', { session_id: setup.sessionId, message: 'Private owner information.', message_id: 'owner-private' }, meta));
+  toolValue(await callTool(setup.client, 'send', { app: 'claude', target_id: setup.sessionId, message: 'Private owner information.', message_id: 'owner-private' }, meta));
   const otherMeta = { 'x-codex-turn-metadata': JSON.stringify({ thread_id: 'other-chat' }) };
-  toolValue(await callTool(setup.client, 'send_to_claude', { session_id: setup.sessionId, message: 'Independent sibling message.', message_id: 'sibling' }, otherMeta));
+  toolValue(await callTool(setup.client, 'send', { app: 'claude', target_id: setup.sessionId, message: 'Independent sibling message.', message_id: 'sibling' }, otherMeta));
   assert.doesNotMatch(JSON.stringify(await callTool(setup.client, 'list_deliveries', {}, otherMeta)), /Private owner information/);
   assert.doesNotMatch(JSON.stringify(await callTool(setup.client, 'list_deliveries', {}, meta)), /Independent sibling message/);
   // The startup task ID cannot identify a call from a shared MCP server.
   const missingIdentityStatus = await callTool(setup.client, 'list_deliveries');
   assert.ok(isToolFailure(missingIdentityStatus));
   assert.doesNotMatch(JSON.stringify(missingIdentityStatus), /Private owner information/);
-  assert.ok(isToolFailure(await callTool(setup.client, 'send_to_claude', {
-    session_id: setup.sessionId, message: 'Do not attribute this call to the startup task.',
+  assert.ok(isToolFailure(await callTool(setup.client, 'send', {
+    app: 'claude', target_id: setup.sessionId, message: 'Do not attribute this call to the startup task.',
   })));
   for (const invalid of [
     { ...meta, 'openai/threadId': 'other-chat' },
@@ -998,8 +1015,8 @@ test('a v0.1.0 pairing record cannot constrain direct sends or leak into new sta
   updateSession(ledger, state => { state.desktop = legacyDesktop; });
   recordMessage(ledger, { id: 'old-message', pairId: 'legacy-pair', direction: 'to_claude', message: 'Old private delivery.' });
 
-  toolValue(await callTool(setup.client, 'send_to_claude', {
-    session_id: setup.sessionId, message: 'New direct delivery.', message_id: 'new-message',
+  toolValue(await callTool(setup.client, 'send', {
+    app: 'claude', target_id: setup.sessionId, message: 'New direct delivery.', message_id: 'new-message',
   }, metadata(threadId)));
   const status = toolValue(await callTool(setup.client, 'list_deliveries', {}, metadata(threadId)));
   assert.equal(status.deliveries.length, 1);
@@ -1051,7 +1068,7 @@ test('native process proof distinguishes the simultaneous Claude Desktop and CLI
   }
   // Cover both native target proofs (resolve and pre-write) without a cross-product of deliveries.
   for (const [sessionId, threadId] of [[setup.sessionId, 'codex-target-a'], [sessionB, 'codex-target-b']]) {
-    identityToolValue(await callTool(setup.client, 'send_to_claude', { session_id: sessionId, message: 'Fixture native proof.' }, metadata(threadId)));
+    identityToolValue(await callTool(setup.client, 'send', { app: 'claude', target_id: sessionId, message: 'Fixture native proof.' }, metadata(threadId)));
   }
   assert.equal(setup.claude.messages.filter(entry => entry.message.type === 'user').length, 1);
   assert.equal(claudeB.messages.filter(entry => entry.message.type === 'user').length, 1);
@@ -1061,15 +1078,15 @@ test('two Codex tasks can address simultaneous Claude Desktop and CLI sessions w
   const { setup, peerA, peerB, claudeB, sessionB } = await setupIdentityMcp(t, 'fixture');
   for (const codexId of ['codex-target-a', 'codex-target-b']) {
     for (const claudeId of [setup.sessionId, sessionB]) {
-      identityToolValue(await callTool(setup.client, 'send_to_claude', {
-        session_id: claudeId, message: `From ${codexId} to ${claudeId}.`, message_id: 'same-per-target-id',
+      identityToolValue(await callTool(setup.client, 'send', {
+        app: 'claude', target_id: claudeId, message: `From ${codexId} to ${claudeId}.`, message_id: 'same-per-target-id',
       }, metadata(codexId)));
     }
   }
   for (const [peer, claudeId] of [[peerA, setup.sessionId], [peerB, sessionB]]) {
     for (const codexId of ['codex-target-a', 'codex-target-b']) {
-      identityToolValue(await callTool(peer, 'send_to_codex', {
-        thread_id: codexId, message: `From ${claudeId} to ${codexId}.`, message_id: 'same-per-target-id',
+      identityToolValue(await callTool(peer, 'send', {
+        app: 'codex', target_id: codexId, message: `From ${claudeId} to ${codexId}.`, message_id: 'same-per-target-id',
       }));
     }
   }
@@ -1107,7 +1124,7 @@ test('an unregistered parent cannot impersonate Claude by supplying its socket p
   const setup = await setupMcp(t);
   const impostor = startMcp(t, { ...claudeEnv(setup), CLAUDE_CODE_MESSAGING_SOCKET: setup.claude.pipePath }, { parentProxy: true });
   await initialize(impostor);
-  assert.ok(isToolFailure(await callTool(impostor, 'send_to_codex', { thread_id: 'codex-target-a', message: 'Forged parent.' })));
+  assert.ok(isToolFailure(await callTool(impostor, 'send', { app: 'codex', target_id: 'codex-target-a', message: 'Forged parent.' })));
   assert.ok(isToolFailure(await callTool(impostor, 'list_deliveries')));
   assert.equal(setup.notifications.length, 0);
 });
@@ -1121,7 +1138,7 @@ test('an in-flight send from one Claude session does not block another session w
   const sessionB = registerClaudeParent(setup, peerB.child.pid, claudeB.pipePath);
   await initialize(peerB);
 
-  const delayed = callTool(peerA, 'send_to_codex', { thread_id: 'codex-target-a',
+  const delayed = callTool(peerA, 'send', { app: 'codex', target_id: 'codex-target-a',
     message: 'Delayed message from Claude A.', message_id: 'shared-id' });
   delayed.catch(() => {});
   await Promise.race([
@@ -1129,7 +1146,7 @@ test('an in-flight send from one Claude session does not block another session w
     delayed.then(response => assert.fail(`First delivery should remain in flight: ${JSON.stringify(response)}`)),
   ]);
   t.after(() => setup.releaseFirstNotification());
-  toolValue(await callTool(peerB, 'send_to_codex', { thread_id: 'codex-target-a',
+  toolValue(await callTool(peerB, 'send', { app: 'codex', target_id: 'codex-target-a',
     message: 'Independent message from Claude B.', message_id: 'shared-id' }));
   assert.equal(setup.notifications.length, 2);
   assert.match(setup.notifications[0].arguments.prompt, new RegExp(setup.sessionId));
@@ -1161,8 +1178,8 @@ test('an unrelated abandoned state directory does not break Claude discovery or 
   const peer = startMcp(t, claudeEnv(setup));
   await initialize(peer);
   assert.deepEqual(toolValue(await callTool(peer, 'list_deliveries')).deliveries, []);
-  assert.match(JSON.stringify(toolValueWithoutDaemon(await callTool(peer, 'list_codex_threads'))), /Target Codex A/);
-  toolValue(await callTool(peer, 'send_to_codex', { thread_id: 'codex-target-a', message: 'Claude works despite unrelated incomplete state.', message_id: 'abandoned-directory-note' }));
+  assert.match(JSON.stringify(toolValueWithoutDaemon(await callTool(peer, 'list_conversations', { app: 'codex' }))), /Target Codex A/);
+  toolValue(await callTool(peer, 'send', { app: 'codex', target_id: 'codex-target-a', message: 'Claude works despite unrelated incomplete state.', message_id: 'abandoned-directory-note' }));
   assert.equal(setup.notifications.length, 1);
   assert.equal(setup.notifications[0].arguments.threadId, 'codex-target-a');
   const status = toolValue(await callTool(peer, 'list_deliveries'));

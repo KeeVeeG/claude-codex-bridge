@@ -345,7 +345,7 @@ test('only the Claude host sees the mod tool in MCP discovery; model calls and C
       assert.equal(replies.get(2).result.tools.some(t => t.name === 'claude_mod_inbox'), name === 'claude-code');
       for (const id of [3, 4]) {
         const reply = replies.get(id);
-        if (name === 'claude-code') assert.equal(reply.result._meta['bridge-claude-codex/outcome'].outcome.reason, 'access_denied');
+        if (name === 'claude-code') assert.equal(reply.result._meta['multi-agent-bridge/outcome'].outcome.reason, 'access_denied');
         else assert.equal(reply.error.code, -32602);
       }
     } finally { input.end(); await done; }

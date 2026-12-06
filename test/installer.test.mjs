@@ -27,7 +27,7 @@ function fixture(t) {
   return { homeDir, marketplacePath };
 }
 
-const previousFile = file => path.join(path.dirname(file), '.bridge-claude-codex-backups', path.basename(file) + '.previous');
+const previousFile = file => path.join(path.dirname(file), '.multi-agent-bridge-backups', path.basename(file) + '.previous');
 
 function installationOptions(homeDir) {
   return { homeDir, env: {}, log() {}, execute() { return '[]'; } };
@@ -295,7 +295,7 @@ test('both staged plugins share a profile state path despite different MSIX LOCA
   const { homeDir } = fixture(t);
   const sourceFile = path.join(root, '.claude-plugin/plugin.json');
   const sourceBefore = fs.readFileSync(sourceFile, 'utf8');
-  const expected = path.join(homeDir, '.local', 'share', 'claude-codex-bridge');
+  const expected = path.join(homeDir, '.local', 'share', 'multi-agent-bridge');
   const statePaths = [];
   for (const application of ['Codex', 'Claude']) {
     const localAppData = path.join(homeDir, 'Packages', application, 'LocalCache', 'Local');
@@ -304,10 +304,10 @@ test('both staged plugins share a profile state path despite different MSIX LOCA
     assert.ok(path.isAbsolute(prepared.stateDir));
     assert.ok(!prepared.stateDir.startsWith(localAppData));
     for (const manifestDirectory of ['.codex-plugin', '.claude-plugin']) {
-      statePaths.push(stagedServer(prepared.destination, manifestDirectory).env.CLAUDE_CODEX_BRIDGE_STATE_DIR);
+      statePaths.push(stagedServer(prepared.destination, manifestDirectory).env.MULTI_AGENT_BRIDGE_STATE_DIR);
     }
     const canonicalMcp = JSON.parse(fs.readFileSync(path.join(prepared.destination, 'config/mcp-source.json'), 'utf8'));
-    assert.equal(canonicalMcp.mcpServers[PLUGIN_NAME].env.CLAUDE_CODEX_BRIDGE_STATE_DIR, expected);
+    assert.equal(canonicalMcp.mcpServers[PLUGIN_NAME].env.MULTI_AGENT_BRIDGE_STATE_DIR, expected);
     assert.equal(fs.existsSync(path.join(prepared.destination, 'plugin.json')), false, 'native install must retain Codex env_vars forwarding');
     assert.equal(fs.existsSync(path.join(prepared.destination, 'mcp.json')), false);
     const aligned = checkManifests(prepared.destination, { allowConfiguredSource: true });
@@ -337,11 +337,11 @@ test('installer pins an explicit shared state override without changing portable
   const sourceBefore = fs.readFileSync(sourceFile, 'utf8');
   const override = path.join(homeDir, 'chosen-shared-state');
   const prepared = prepareInstallation({ sourceRoot: root, homeDir, codex: false, claude: true,
-    env: { CLAUDE_CODEX_BRIDGE_STATE_DIR: override, LOCALAPPDATA: path.join(homeDir, 'app-private') } });
+    env: { MULTI_AGENT_BRIDGE_STATE_DIR: override, LOCALAPPDATA: path.join(homeDir, 'app-private') } });
   const config = JSON.parse(fs.readFileSync(path.join(prepared.destination, '.claude-plugin/plugin.json'), 'utf8'));
   assert.equal(prepared.stateDir, override);
-  assert.equal(config.mcpServers[PLUGIN_NAME].env.CLAUDE_CODEX_BRIDGE_STATE_DIR, override);
-  assert.equal(stagedServer(prepared.destination, '.codex-plugin').env.CLAUDE_CODEX_BRIDGE_STATE_DIR, override);
+  assert.equal(config.mcpServers[PLUGIN_NAME].env.MULTI_AGENT_BRIDGE_STATE_DIR, override);
+  assert.equal(stagedServer(prepared.destination, '.codex-plugin').env.MULTI_AGENT_BRIDGE_STATE_DIR, override);
   assert.equal(fs.readFileSync(sourceFile, 'utf8'), sourceBefore);
 });
 
@@ -369,9 +369,9 @@ test('staged Claude and Codex configurations start the complete MCP catalog from
   assert.equal(codex.cwd, './');
   assert.ok(codex.args.every(value => !value.includes('${CLAUDE_PLUGIN_ROOT}')));
   assert.ok(claude.args.some(value => value.includes('${CLAUDE_PLUGIN_ROOT}')));
-  const expectedTools = ['bridge_doctor', 'bridge_panel', 'list_deliveries', 'panel_history', 'panel_retry_notice', 'panel_send', 'list_claude_sessions', 'list_codex_threads', 'send_to_claude', 'send_to_codex'];
+  const expectedTools = ['bridge_doctor', 'bridge_panel', 'list_conversations', 'list_deliveries', 'panel_history', 'panel_retry_notice', 'panel_send', 'send'];
   for (const [application, config] of [['Codex', codex], ['Claude', claude]]) {
-    assert.equal(config.env.CLAUDE_CODEX_BRIDGE_STATE_DIR, prepared.stateDir);
+    assert.equal(config.env.MULTI_AGENT_BRIDGE_STATE_DIR, prepared.stateDir);
     const env = { ...process.env, ...config.env, HOME: homeDir, USERPROFILE: homeDir, LOCALAPPDATA: path.join(homeDir, `${application} app cache`) };
     for (const key of ['CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_APP_TOOLS_PIPE_PATH',
       'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN']) delete env[key];
@@ -398,7 +398,7 @@ test('staging retries transient Windows sharing errors without losing the prepar
   const rename = fs.renameSync;
   let transientFailures = 0;
   fs.renameSync = (source, destination) => {
-    if (String(source).includes('.bridge-claude-codex.stage-') && transientFailures < 2) {
+    if (String(source).includes(`.${PLUGIN_NAME}.stage-`) && transientFailures < 2) {
       transientFailures++;
       const error = new Error('simulated scanner sharing violation');
       error.code = 'EPERM';
@@ -423,7 +423,7 @@ test('staging rollback survives a transient replacement move failure', windowsOn
   const rename = fs.renameSync;
   let transientFailures = 0;
   fs.renameSync = (source, destination) => {
-    if (String(source).includes('.bridge-claude-codex.stage-') && transientFailures < 1) {
+    if (String(source).includes(`.${PLUGIN_NAME}.stage-`) && transientFailures < 1) {
       transientFailures++;
       const error = new Error('simulated scanner sharing violation');
       error.code = 'EBUSY';
@@ -451,16 +451,16 @@ test('a native deployment can prepare a new installation without depending on th
   assert.equal(bundle.native, true);
   assert.equal(bundle.manifest.version, `${JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8')).version}+codex.${second.build}`);
   assert.equal(bundle.packageJson.version, bundle.manifest.version);
-  assert.equal(bundle.mcp.mcpServers[PLUGIN_NAME].env.CLAUDE_CODEX_BRIDGE_STATE_DIR, second.stateDir);
-  assert.equal(stagedServer(second.destination, '.codex-plugin').env.CLAUDE_CODEX_BRIDGE_STATE_DIR, second.stateDir);
-  assert.equal(stagedServer(second.destination, '.claude-plugin').env.CLAUDE_CODEX_BRIDGE_STATE_DIR, second.stateDir);
+  assert.equal(bundle.mcp.mcpServers[PLUGIN_NAME].env.MULTI_AGENT_BRIDGE_STATE_DIR, second.stateDir);
+  assert.equal(stagedServer(second.destination, '.codex-plugin').env.MULTI_AGENT_BRIDGE_STATE_DIR, second.stateDir);
+  assert.equal(stagedServer(second.destination, '.claude-plugin').env.MULTI_AGENT_BRIDGE_STATE_DIR, second.stateDir);
   assert.ok(stagedServer(second.destination, '.codex-plugin').env_vars.includes('CODEX_APP_TOOLS_PIPE_PATH'));
 });
 
-test('explicit Claude permission grant creates only the exact send_to_codex allow rule', t => {
+test('explicit Claude permission grant creates only the exact send allow rule', t => {
   const { homeDir } = fixture(t);
   const settingsFile = path.join(homeDir, '.claude', 'settings.json');
-  assert.equal(CLAUDE_SEND_PERMISSION, 'mcp__plugin_bridge-claude-codex_bridge-claude-codex__send_to_codex');
+  assert.equal(CLAUDE_SEND_PERMISSION, 'mcp__plugin_multi-agent-bridge_multi-agent-bridge__send');
   grantClaudeSendPermission({ homeDir, env: {} });
   assert.deepEqual(JSON.parse(fs.readFileSync(settingsFile, 'utf8')), {
     permissions: { allow: [CLAUDE_SEND_PERMISSION] },
@@ -526,7 +526,8 @@ test('Claude permission grant refuses exact deny or ask conflicts without removi
 
 test('Claude permission grant respects wildcard and whole-server deny or ask rules', async t => {
   for (const [name, field, rule] of [
-    ['wildcard deny', 'deny', 'mcp__*__send_to_codex'],
+    ['wildcard deny', 'deny', 'mcp__*__send'],
+    ['legacy wildcard deny', 'deny', 'mcp__*__send_to_codex'],
     ['wildcard ask', 'ask', `${CLAUDE_SEND_PERMISSION.slice(0, CLAUDE_SEND_PERMISSION.lastIndexOf('__'))}__*`],
     ['whole server deny', 'deny', CLAUDE_SEND_PERMISSION.slice(0, CLAUDE_SEND_PERMISSION.lastIndexOf('__'))],
   ]) {
@@ -587,7 +588,7 @@ test('Claude permission grant preserves a concurrent settings edit instead of re
   assert.ok(!fs.readdirSync(path.dirname(settingsFile)).some(name => name.includes('.tmp-')));
 });
 
-test('normal all-app and Claude-only installations grant exactly send_to_codex and preserve existing settings', async t => {
+test('normal all-app and Claude-only installations grant exactly send and preserve existing settings', async t => {
   for (const codex of [true, false]) {
     await t.test(codex ? 'all applications' : 'Claude only', sub => {
       const { homeDir } = fixture(sub);
@@ -639,7 +640,7 @@ test('Codex-only installation and preparation-only staging do not grant Claude p
   assert.ok(!fs.readdirSync(path.dirname(settingsFile)).some(name => name.startsWith('settings.json.backup-')));
 });
 
-test('failed Claude plugin installation does not grant send_to_codex permission', t => {
+test('failed Claude plugin installation does not grant send permission', t => {
   const { homeDir } = fixture(t);
   const prepared = prepareInstallation({ sourceRoot: root, homeDir, env: {}, codex: false, claude: true });
   assert.throws(() => installApplications(prepared, {

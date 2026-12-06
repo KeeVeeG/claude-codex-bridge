@@ -49,7 +49,7 @@ async function setup(t, { noticeFailure, onNotice } = {}) {
   fs.writeFileSync(keyPath, JSON.stringify({ peerToken: token, procStartFt: processStart, pidDomain }));
   const owner = 'manual-owner-task';
   const env = { CODEX_APP_TOOLS_PIPE_PATH: codex.pipePath, CODEX_THREAD_ID: 'untrusted-startup-thread',
-    CLAUDE_CODEX_BRIDGE_STATE_DIR: fixture.stateDir, CLAUDE_CODEX_BRIDGE_REGISTRY_DIR: registryDir };
+    MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir, MULTI_AGENT_BRIDGE_REGISTRY_DIR: registryDir };
   const starts = new Map([[process.pid, processStart]]);
   const processProbe = async pid => starts.has(pid) ? { start: starts.get(pid) } : { missing: true };
   const context = { env, processProbe, metadata: { 'x-codex-turn-metadata': { thread_id: owner } } };
@@ -218,11 +218,11 @@ test('read-only supplementary history isolates owner records and reports abandon
 
 test('manual and automatic messages cannot relabel or reuse one another sending origin', windowsOnly, async t => {
   const fixture = await setup(t);
-  await executeBridgeTool('send_to_claude', fixture.args, fixture.context);
+  await executeBridgeTool('send', { app: 'claude', target_id: fixture.args.session_id, message: fixture.args.message, message_id: fixture.args.message_id }, fixture.context);
   await assert.rejects(manualSend(fixture.args, fixture.context), /already used by an automatic send \(status: submitted\)\. Check that delivery with list_deliveries/);
   const manualArgs = { ...fixture.args, message_id: 'different-manual-id' };
   await manualSend(manualArgs, fixture.context);
-  await assert.rejects(executeBridgeTool('send_to_claude', manualArgs, fixture.context), /different sending origin/);
+  await assert.rejects(executeBridgeTool('send', { app: 'claude', target_id: manualArgs.session_id, message: manualArgs.message, message_id: manualArgs.message_id }, fixture.context), /different sending origin/);
   assert.equal(userFrames(fixture.claude).length, 2);
   assert.equal(fixture.notices.length, 1);
 });
@@ -569,8 +569,16 @@ test('72 maximum-size manual sends leave compact v1 notice claims and independen
 const legacyRoot = process.env.BRIDGE_TEST_106_ROOT;
 const exec = promisify(execFile);
 async function legacyManual(fixture, method = 'manualSend') {
+  const legacyEnv = {
+    ...fixture.context.env,
+    CLAUDE_CODEX_BRIDGE_STATE_DIR: fixture.context.env.MULTI_AGENT_BRIDGE_STATE_DIR,
+    CLAUDE_CODEX_BRIDGE_REGISTRY_DIR: fixture.context.env.MULTI_AGENT_BRIDGE_REGISTRY_DIR,
+    CLAUDE_CODEX_BRIDGE_DAEMON: 'off',
+  };
+  delete legacyEnv.MULTI_AGENT_BRIDGE_STATE_DIR;
+  delete legacyEnv.MULTI_AGENT_BRIDGE_REGISTRY_DIR;
   const input = { module: pathToFileURL(path.join(legacyRoot, 'lib', 'manual-service.mjs')).href, method,
-    args: fixture.args, env: fixture.context.env, metadata: fixture.context.metadata, processStart };
+    args: fixture.args, env: legacyEnv, metadata: fixture.context.metadata, processStart };
   const program = `const data = JSON.parse(process.argv[1]);
     const old = await import(data.module);
     const result = data.method === 'readManualRecords'

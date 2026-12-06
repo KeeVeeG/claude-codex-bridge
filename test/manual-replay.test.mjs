@@ -41,7 +41,7 @@ async function setup(t, { noticeFailure } = {}) {
   fs.writeFileSync(keyPath, JSON.stringify({ peerToken: token, procStartFt: procStart, pidDomain }));
   const owner = 'manual-owner-task';
   const env = { CODEX_APP_TOOLS_PIPE_PATH: codex.pipePath, CODEX_THREAD_ID: 'untrusted-startup-thread',
-    CLAUDE_CODEX_BRIDGE_STATE_DIR: fixture.stateDir, CLAUDE_CODEX_BRIDGE_REGISTRY_DIR: registryDir };
+    MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir, MULTI_AGENT_BRIDGE_REGISTRY_DIR: registryDir };
   const processProbe = async pid => pid === process.pid ? { start: procStart } : { missing: true };
   const context = { env, processProbe, metadata: { 'x-codex-turn-metadata': { thread_id: owner } } };
   const ids = { session_id: sessionId, message_id: 'manual-fixture-one' };

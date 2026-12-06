@@ -83,14 +83,14 @@ stream_max_retries = 0
   await until(async () => requests.length > 0 && await status() === 'idle', 'an idle thread');
 
   const context = { ...actor.context, sshSpawn: (exe, args, opts) => spawn(exe, ['-F', sshConfig, ...args], opts) };
-  const send = (message, messageId) => executeBridgeTool('send_to_codex', { thread_id: threadId, message, message_id: messageId }, context);
+  const send = (message, messageId) => executeBridgeTool('send', { app: 'codex', target_id: threadId, message, message_id: messageId }, context);
   holdModel();
   const idle = await send(idleText, randomUUID());
   assert.equal(idle.delivery.status, 'submitted');
   await until(() => requests.some(batch => batch.some(text => text.includes(idleText))), 'the idle message at the model');
   assert.equal(await status(), 'active');
-  const { threads } = await executeBridgeTool('list_codex_threads', {}, context);
-  assert.ok(threads.some(row => row.thread_id === threadId && row.host_id === 'ssh:bridge-mac' && row.status === 'active'));
+  const { conversations } = await executeBridgeTool('list_conversations', { app: 'codex' }, context);
+  assert.ok(conversations.some(row => row.id === threadId && row.host_id === 'ssh:bridge-mac' && row.status === 'active'));
 
   const busyId = randomUUID();
   const busy = await send(busyText, busyId);
@@ -129,6 +129,6 @@ stream_max_retries = 0
   assert.equal(replay.outcome.reason, 'already_submitted');
   assert.equal(replay.delivery.accepted_into_queue, true);
 
-  const wrongKey = { ...context, env: { ...context.env, CLAUDE_CODEX_BRIDGE_SSH_HOST: 'bridge-wrong-key' } };
-  await assert.rejects(executeBridgeTool('list_codex_threads', {}, wrongKey), /SSH|host key/i);
+  const wrongKey = { ...context, env: { ...context.env, MULTI_AGENT_BRIDGE_SSH_HOST: 'bridge-wrong-key' } };
+  await assert.rejects(executeBridgeTool('list_conversations', { app: 'codex' }, wrongKey), /SSH|host key/i);
 });

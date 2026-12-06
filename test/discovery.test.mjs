@@ -117,7 +117,7 @@ test('Codex host publication is atomic, survives publisher exit without an arbit
 
 test('Codex host publication keeps a live pipe whose name Windows folds beyond ASCII', windowsOnly, async t => {
   const setup = await nativeFixture(t);
-  const pipePath = `\\\\.\\pipe\\claude-codex-bridge-test-${randomUUID()}-Ä`;
+  const pipePath = `\\\\.\\pipe\\multi-agent-bridge-test-${randomUUID()}-Ä`;
   const server = net.createServer(socket => socket.destroy());
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(pipePath, resolve); });
   t.after(() => new Promise(resolve => server.close(resolve)));

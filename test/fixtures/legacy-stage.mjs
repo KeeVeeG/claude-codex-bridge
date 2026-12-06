@@ -13,3 +13,20 @@ export function legacyStage(home) {
   }
   return dir;
 }
+
+// Stamped files written by the released 1.x installer (bridge-claude-codex / claude-codex-bridge).
+export function legacyV1Stage(home) {
+  const name = 'bridge-claude-codex', dir = path.join(home, 'plugins', name);
+  const version = '1.0.6+codex.20000101000000000';
+  const manifest = { name, version };
+  for (const [relative, value] of Object.entries({
+    'package.json': { name: 'claude-codex-bridge', version },
+    'config/plugin-source.json': manifest,
+    '.claude-plugin/plugin.json': manifest,
+    '.codex-plugin/plugin.json': manifest,
+    '.claude-plugin/marketplace.json': { name: 'claude-codex-local', plugins: [{ name, source: './' }] },
+  })) {
+    const file = path.join(dir, relative); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value));
+  }
+  return dir;
+}

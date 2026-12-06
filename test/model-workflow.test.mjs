@@ -34,7 +34,7 @@ for (const large of [false, true]) test(`exact outgoing ID is scoped to the veri
 test('compact replay drops only the current sender echo; default, explicit true and ledger retain it', async t => {
   const { context, put } = fixture(t); const args = { session_id: 'recipient', message_id: 'checked', message: 'Exact body' };
   put(args.message_id, args.session_id, undefined, args.message);
-  const send = extra => executeBridgeTool('send_to_claude', { ...args, ...extra }, context);
+  const send = extra => executeBridgeTool('send', { app: 'claude', target_id: args.session_id, message: args.message, message_id: args.message_id, ...extra }, context);
   const normal = await send({}), explicit = await send({ include_message: true }), compact = await send({ include_message: false });
   assert.deepEqual(explicit, normal); assert.equal(normal.delivery.message, args.message);
   assert.deepEqual(normal.outcome.record, { message_id: 'checked', status: 'submitted' });

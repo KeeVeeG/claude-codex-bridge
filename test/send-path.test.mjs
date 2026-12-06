@@ -24,7 +24,7 @@ const DOMAIN = process.platform === 'win32' ? `win32:${os.hostname().toLowerCase
 const START_FIELD = process.platform === 'win32' ? 'procStartFt' : 'procStart';
 const hash = value => createHash('sha256').update(value).digest('hex');
 const missingSocket = () => process.platform === 'win32'
-  ? `\\\\.\\pipe\\claude-codex-bridge-test-${randomUUID()}` : `/tmp/codex-claude-test-${randomUUID()}.sock`;
+  ? `\\\\.\\pipe\\multi-agent-bridge-test-${randomUUID()}` : `/tmp/codex-claude-test-${randomUUID()}.sock`;
 
 async function rejection(promise) {
   try { await promise; } catch (error) { return error; }
@@ -61,10 +61,10 @@ async function codexToClaude(t, { inbox: inboxOptions } = {}) {
   };
   probe.calls = 0;
   const owner = `send-path-owner-${randomUUID()}`;
-  const context = { env: { CODEX_APP_TOOLS_PIPE_PATH: codex.pipePath, CLAUDE_CODEX_BRIDGE_DAEMON: 'off' },
+  const context = { env: { CODEX_APP_TOOLS_PIPE_PATH: codex.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
     metadata: { 'openai/threadId': owner }, stateDir: fixture.stateDir, registryDir, processProbe: probe };
-  const send = (args, extra = {}) => executeBridgeTool('send_to_claude',
-    { session_id: record.sessionId, message: 'Send-path fixture text', ...args }, { ...context, ...extra });
+  const send = (args, extra = {}) => executeBridgeTool('send',
+    { app: 'claude', target_id: record.sessionId, message: 'Send-path fixture text', ...args }, { ...context, ...extra });
   const userFrames = () => inbox.messages.filter(entry => entry.message.type === 'user');
   const ledgerFile = () => path.join(getSession({ stateDir: fixture.stateDir, threadId: owner }).dir, 'state.json');
   return { ...fixture, inbox, notices, registryDir, record, writeRecord, probe, owner, context, send, userFrames, ledgerFile };
@@ -265,7 +265,7 @@ test('a destination already known to have changed fails before another process c
   syncBuiltinESMExports();
   t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
   const sessionId = setup.record.sessionId;
-  const error = await rejection(setup.send({ message_id: 'fb05', session_id: sessionId }));
+  const error = await rejection(setup.send({ message_id: 'fb05', target_id: sessionId }));
   assert.equal(switched, true);
   assert.match(error.message, /destination changed before the message was written/);
   assert.deepEqual(error.outcome, { delivered: false, retry: 'after_fix', reason: 'target_changed', record: { message_id: 'fb05', status: 'failed' } });
@@ -275,10 +275,10 @@ test('a destination already known to have changed fails before another process c
 
 test('a window that switched conversations while the call waited never sends as the other one (A201)', nativeOnly, async t => {
   const setup = await codexToClaude(t);
-  const context = { env: { CLAUDE_CODE_MESSAGING_SOCKET: setup.record.messagingSocketPath, CLAUDE_CODEX_BRIDGE_DAEMON: 'off' },
+  const context = { env: { CLAUDE_CODE_MESSAGING_SOCKET: setup.record.messagingSocketPath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
     stateDir: setup.stateDir, registryDir: setup.registryDir, parentPid: process.pid, processProbe: setup.probe };
-  const args = { thread_id: randomUUID(), message: 'From the admitted conversation', message_id: 'a201' };
-  const error = await rejection(executeBridgeTool('send_to_codex', args, { ...context, callerSessionId: randomUUID() }));
+  const args = { app: 'codex', target_id: randomUUID(), message: 'From the admitted conversation', message_id: 'a201' };
+  const error = await rejection(executeBridgeTool('send', args, { ...context, callerSessionId: randomUUID() }));
   assert.match(error.message, /^Message not sent\. This Claude Code window switched to another conversation/);
   assert.deepEqual(error.outcome, { delivered: false, retry: 'after_fix', reason: 'caller_changed' });
   assert.equal(fs.existsSync(setup.stateDir) && fs.readdirSync(setup.stateDir).some(name => /^[a-f0-9]{64}$/.test(name)), false,
@@ -375,8 +375,8 @@ test('a panel send retries its durably unwritten failure with the identical ID (
 test('a malformed registration makes the Claude list explicitly partial', nativeOnly, async t => {
   const s = await codexToClaude(t);
   fs.writeFileSync(path.join(s.registryDir, (process.pid + 1) + '.json'), '{');
-  const result = await executeBridgeTool('list_claude_sessions', {}, s.context);
-  assert.equal(result.sessions.length, 1);
+  const result = await executeBridgeTool('list_conversations', { app: 'claude' }, s.context);
+  assert.equal(result.conversations.length, 1);
   assert.deepEqual(result.issues, [{ source: 'claude', reason: 'state_unavailable' }]);
 });
 
@@ -413,8 +413,8 @@ test('SP03/DR03/EC01: an inconclusive window outweighs a stale window for sends,
   writeClaudeRecord(s.registryDir, { ...base, pid: child.pid, statusUpdatedAt: 50 });
   const processProbe = async pid => { if (pid === child.pid) throw Object.assign(new Error('fixture query unavailable'), { transient: true }); return { start: process.platform === 'win32' ? '133700000000000001' : 'Thu Oct  8 02:03:05 2026' }; };
   await assert.rejects(s.send({ message_id: 'mixed' }, { processProbe }), { reason: 'target_unverified' });
-  const list = await executeBridgeTool('list_claude_sessions', {}, { ...s.context, processProbe });
-  assert.equal(list.sessions.length, 0); assert.ok(list.issues.some(issue => issue.reason === 'target_unverified'));
+  const list = await executeBridgeTool('list_conversations', { app: 'claude' }, { ...s.context, processProbe });
+  assert.equal(list.conversations.length, 0); assert.ok(list.issues.some(issue => issue.reason === 'target_unverified'));
   const doctor = await executeBridgeTool('bridge_doctor', {}, { ...s.context, processProbe });
   assert.ok(doctor.issues.some(issue => issue.reason === 'target_unverified')); assert.equal(s.userFrames().length, 0);
 });

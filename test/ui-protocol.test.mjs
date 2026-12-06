@@ -104,6 +104,6 @@ test('PR02: the launcher gives the model only live sessions; archived titles and
   // The new URI makes hosts fetch the 1.1 panel; a host that cached the 1.0 URI still reads the current file.
   for (const uri of ['ui://bridge/panel-v7.html', 'ui://bridge/panel-v6.html']) {
     const read = await client.rpc('resources/read', { uri });
-    assert.equal(read.result.contents[0].uri, uri); assert.match(read.result.contents[0].text, /bridge-claude-codex\/catalog/);
+    assert.equal(read.result.contents[0].uri, uri); assert.match(read.result.contents[0].text, /multi-agent-bridge\/catalog/);
   }
 });
