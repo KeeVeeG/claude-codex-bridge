@@ -21,7 +21,7 @@ async function callInbox($, run, args) {
     session_id: run.sessionId, instance: run.instance, ...args
   });
   if (reply.isError) {
-    let reason = reply._meta?.["bridge-claude-codex/outcome"]?.outcome?.reason;
+    let reason = reply._meta?.["multi-agent-bridge/outcome"]?.outcome?.reason;
     if (!reason && reply.content?.[1]?.type === "text") {
       try { reason = JSON.parse(reply.content[1].text).outcome?.reason; } catch { /* Older host diagnostics. */ }
     }
@@ -73,7 +73,7 @@ function policyHandOff(run) {
 }
 
 async function connectInbox($, run) {
-  const connection = await $.mcp.connect("bridge-claude-codex");
+  const connection = await $.mcp.connect("multi-agent-bridge");
   if (!connection.isConnected || run.stopped) return false;
   run.server = connection.server;
   run.reconnect = false;

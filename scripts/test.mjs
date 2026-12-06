@@ -11,13 +11,22 @@ const tests = fs.readdirSync(path.join(root, 'test'))
 if (!tests.length) throw new Error('No tests found in test/.');
 // The lock-recovery stress tests already run several child processes. Running
 // every file concurrently can exhaust their bounded lock-acquisition deadline.
-// Running inside a Claude Code or Codex session must not lend its runtime identity to the fixtures.
-const env = { ...process.env, CLAUDE_CODEX_BRIDGE_DAEMON: 'off' };
-for (const name of [
-  'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CODEX_APP_TOOLS_PIPE_PATH', 'CODEX_THREAD_ID',
-  'ANTIGRAVITY_LS_ADDRESS', 'ANTIGRAVITY_CSRF_TOKEN', 'ANTIGRAVITY_CONVERSATION_ID', 'ANTIGRAVITY_PROJECT_ID',
-  'CLAUDE_CODEX_BRIDGE_ANTIGRAVITY_BIN', 'CLAUDE_CODEX_BRIDGE_ANTIGRAVITY_HOST', 'CLAUDE_CODEX_BRIDGE_CLIENT',
-]) delete env[name];
+// Running inside a Claude Code, Codex, or Antigravity session must not lend its runtime identity to the fixtures.
+const env = { ...process.env };
+for (const name of Object.keys(env)) {
+  if (
+    name.startsWith('MULTI_AGENT_BRIDGE_') ||
+    name.startsWith('CLAUDE_CODEX_BRIDGE_') ||
+    name.startsWith('CODEX_CLAUDE_BRIDGE_') ||
+    name.startsWith('ANTIGRAVITY_') ||
+    name.startsWith('CLAUDE_CODE_MESSAGING_') ||
+    name === 'CODEX_APP_TOOLS_PIPE_PATH' ||
+    name === 'CODEX_THREAD_ID'
+  ) {
+    delete env[name];
+  }
+}
+env.MULTI_AGENT_BRIDGE_DAEMON = 'off';
 const result = spawnSync(process.execPath, ['--test', '--test-concurrency=1', ...tests], { cwd: root, stdio: 'inherit', windowsHide: true, env });
 if (result.error) throw result.error;
 process.exitCode = result.status ?? 1;

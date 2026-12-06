@@ -2,11 +2,38 @@
 // Antigravity hook script (SessionStart, PreInvocation, PreToolUse) that records
 // the active conversation identity into the shared bridge caller correlation store.
 // Fails open silently and always emits `{}` on stdout so it never blocks user work.
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { isMainModule } from '../lib/entry-point.mjs';
 import { defaultStateDir } from '../lib/store.mjs';
 import { hashAntigravityArgs, recordAntigravityCaller } from '../lib/antigravity-caller.mjs';
 
 const MAX_STDIN_BYTES = 256 * 1024;
+const MAX_CONFIG_BYTES = 65_536;
+const STAGED_MCP_CONFIG_URL = new URL('../config/mcp-source.json', import.meta.url);
+
+function readPinnedStateDir(configUrl = STAGED_MCP_CONFIG_URL) {
+  try {
+    const file = configUrl instanceof URL ? fileURLToPath(configUrl) : String(configUrl);
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_CONFIG_BYTES) return undefined;
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    const pinned = parsed?.mcpServers?.['multi-agent-bridge']?.env?.MULTI_AGENT_BRIDGE_STATE_DIR;
+    if (typeof pinned === 'string' && pinned.trim() && path.isAbsolute(pinned) && !pinned.includes('${')) {
+      return pinned;
+    }
+  } catch {
+    // Missing or unreadable staged config falls back to normal defaultStateDir resolution.
+  }
+  return undefined;
+}
+
+function resolveHookStateDir(env, configUrl) {
+  if (env.MULTI_AGENT_BRIDGE_STATE_DIR) return defaultStateDir({ env });
+  const pinned = readPinnedStateDir(configUrl);
+  return defaultStateDir({ env: pinned ? { ...env, MULTI_AGENT_BRIDGE_STATE_DIR: pinned } : env });
+}
 
 function readBoundedStream(stream, maxBytes) {
   return new Promise((resolve, reject) => {
@@ -56,6 +83,7 @@ export async function runAntigravityCallerHook({
   stdout = process.stdout,
   env = process.env,
   now = Date.now(),
+  configUrl = STAGED_MCP_CONFIG_URL,
 } = {}) {
   try {
     const raw = await readBoundedStream(stdin, MAX_STDIN_BYTES);
@@ -76,7 +104,7 @@ export async function runAntigravityCallerHook({
           const rawArgs = toolCall?.args ?? toolCall?.arguments ?? payload.toolInput ?? payload.tool_input;
           const parsedArgs = parseArgs(rawArgs);
           const argsHash = parsedArgs !== undefined ? hashAntigravityArgs(parsedArgs) : undefined;
-          const stateDir = defaultStateDir({ env });
+          const stateDir = resolveHookStateDir(env, configUrl);
           recordAntigravityCaller({
             stateDir,
             conversationId,

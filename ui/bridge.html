@@ -171,8 +171,8 @@
   <script type="module">
   const $ = id => document.getElementById(id);
   const demo = location.hash === '#demo';
-  const CATALOG = 'bridge-claude-codex/catalog';
-  const OUTCOME = 'bridge-claude-codex/outcome';
+  const CATALOG = 'multi-agent-bridge/catalog';
+  const OUTCOME = 'multi-agent-bridge/outcome';
   const LIMIT = 65536;
   const CATALOG_PAGES = 5;
   const KEEP_HISTORIES = 6;
@@ -1066,7 +1066,7 @@
     await refresh(); initialLoad = true;
   } else {
     try {
-      const result = await rpc('ui/initialize', { appInfo: { name: 'desktop-bridge-panel', version: '1.2.0' }, appCapabilities: {}, protocolVersion: '2026-01-26' });
+      const result = await rpc('ui/initialize', { appInfo: { name: 'desktop-bridge-panel', version: '2.0.0' }, appCapabilities: {}, protocolVersion: '2026-01-26' });
       theme(result.hostContext); hostComposer(result.hostContext); notify('ui/notifications/initialized', {});
       await refresh(false, await waitForInitialPanel());
       initialLoad = true;
