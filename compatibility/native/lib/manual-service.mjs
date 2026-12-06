@@ -403,7 +403,15 @@ async function doManualSend(args, context, attempts) {
     let sendError, primary;
     try {
       beforeWrite(signal);
-      const sent = await executeBridgeTool('send_to_claude', message ? args : { ...args, retry_failed: false }, { ...context, stateDir, manual: true });
+      const sendArgs = {
+        app: 'claude',
+        target_id: args.session_id,
+        message: args.message,
+        message_id: args.message_id,
+        include_message: false,
+        retry_failed: message ? args.retry_failed === true : false,
+      };
+      const sent = await executeBridgeTool('send', sendArgs, { ...context, stateDir, manual: true });
       submittedDelivery = sent.delivery;
       if (submittedDelivery?.status !== 'submitted') throw Object.assign(new Error('Manual Claude send returned an unsupported outcome.'), { deliveryUnknown: true });
       primary = sent.outcome ?? outcome('submitted');

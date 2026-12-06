@@ -164,6 +164,24 @@ function buildView(ledgerKey, owner, full, ownerLedger) {
         // JSON member order is not significant. Check the ledger key provisionally
         // when messages precede the header, then verify the exact owner at finish.
         (incomingOwner === undefined ? hash(`claude:${from.id}`) === ledgerKey : from.id === incomingOwner));
+    // Valid sends to Antigravity in the Codex owner's or Claude peer's ledger belong to a
+    // different peer app and must be skipped without reporting false RECORD_INVALID warnings.
+    const toAntigravity = record.direction === 'to_antigravity' && to.kind === 'antigravity' &&
+      Object.keys(record.route).length === 2 && Object.keys(from).length === 2 && Object.keys(to).length === 2 &&
+      typeof to.id === 'string' && to.id.trim().length > 0 && to.id.isWellFormed() && Buffer.byteLength(to.id) <= 512 && !/[\r\n\0]/.test(to.id) &&
+      (ownerLedger
+        ? from.kind === 'codex' && from.id === owner
+        : from.kind === 'claude' && typeof from.id === 'string' && sessionPattern.test(from.id) &&
+          (threadId !== undefined ? from.id === claude : (incomingOwner === undefined ? hash(`claude:${from.id}`) === ledgerKey : from.id === incomingOwner)));
+    if (toAntigravity) {
+      if (typeof record.id !== 'string' || !idPattern.test(record.id) ||
+          typeof record.message !== 'string' || Buffer.byteLength(record.message) > 65536 ||
+          !Number.isSafeInteger(record.createdAt) || record.createdAt < 0 || !statuses.has(record.status) ||
+          key !== 'route:' + routeHash(record.route) + ':' + record.id) {
+        damaged(key);
+      }
+      return;
+    }
     if (!toClaude && !toCodex) { if (full && key.startsWith('route:')) damaged(key); return; }
     if ((toClaude && (typeof to.id !== 'string' || !sessionPattern.test(to.id))) ||
         (toCodex && (typeof to.id !== 'string' || !to.id.trim() || Buffer.byteLength(to.id) > 512 || /[\r\n\0]/.test(to.id)))) {

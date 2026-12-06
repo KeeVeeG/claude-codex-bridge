@@ -59,7 +59,7 @@ function vendored(root, arch, { exists, realpath }) {
 
 export function resolveCodexExecutable({ env = process.env, exists = fs.existsSync, read = readShim, realpath = fs.realpathSync,
   arch = process.arch } = {}) {
-  const override = env.CLAUDE_CODEX_BRIDGE_CODEX_BIN;
+  const override = env.MULTI_AGENT_BRIDGE_CODEX_BIN;
   if (override) return exists(override) ? override : null;
   const directories = String(env.PATH ?? env.Path ?? env[Object.keys(env).find(key => key.toUpperCase() === 'PATH')] ?? '').split(path.delimiter).filter(Boolean);
   for (const directory of directories) {

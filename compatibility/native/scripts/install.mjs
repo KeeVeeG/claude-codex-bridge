@@ -13,15 +13,34 @@ import { validateSshHostAlias } from '../lib/codex-ssh.mjs';
 import { waitForSharingRetry } from '../lib/state-files.mjs';
 import { resolveCodexExecutable } from '../lib/codex-binary.mjs';
 import { codexHome } from '../lib/codex-settings.mjs';
-import { PLUGIN_NAME, COMMON_RUNTIME_FILES, NATIVE_RUNTIME_FILES, checkManifests, compatibilityFiles, runtimePackageJson } from './manifests.mjs';
+import { PLUGIN_NAME, COMMON_RUNTIME_FILES, NATIVE_RUNTIME_FILES, checkManifests, compatibilityFiles,
+  antigravityPluginFiles, antigravitySidecarConfig, runtimePackageJson } from './manifests.mjs';
 
 export { PLUGIN_NAME };
-const CLAUDE_MARKETPLACE = 'claude-codex-local';
-const LEGACY_PLUGIN = 'codex-claude-desktop-bridge';
-const LEGACY_LOCAL = 'codex-claude-desktop-local';
-const LEGACY_MARKETPLACE = 'keeveeg-desktop-bridge';
-const LEGACY_PREFIX = `mcp__plugin_${LEGACY_PLUGIN}_${LEGACY_PLUGIN}`;
+const CLAUDE_MARKETPLACE = 'multi-agent-local';
+const ANTIGRAVITY_SIDECAR_ID = 'multi-agent-bridge-host';
 const TOOL_PREFIX = `mcp__plugin_${PLUGIN_NAME}_${PLUGIN_NAME}`;
+const LEGACY_RELEASES = [
+  {
+    plugin: 'codex-claude-desktop-bridge',
+    packageName: 'codex-claude-desktop-bridge',
+    localMarketplace: 'codex-claude-desktop-local',
+    gitMarketplace: 'keeveeg-desktop-bridge',
+    repos: ['KeeVeeG/codex-claude-desktop-bridge'],
+    retireGitMarketplaceRepos: ['KeeVeeG/codex-claude-desktop-bridge'],
+    prefix: 'mcp__plugin_codex-claude-desktop-bridge_codex-claude-desktop-bridge',
+  },
+  {
+    plugin: 'bridge-claude-codex',
+    packageName: 'claude-codex-bridge',
+    localMarketplace: 'claude-codex-local',
+    gitMarketplace: 'keeveeg',
+    repos: ['KeeVeeG/claude-codex-bridge', 'KeeVeeG/multi-agent-bridge'],
+    retireGitMarketplaceRepos: ['KeeVeeG/claude-codex-bridge'],
+    prefix: 'mcp__plugin_bridge-claude-codex_bridge-claude-codex',
+  },
+];
+const LEGACY_SEND_PERMISSIONS = LEGACY_RELEASES.map(entry => `${entry.prefix}__send_to_codex`);
 
 function checkEnvironment(env) {
   const warnings = legacyEnvironmentWarnings(env);
@@ -29,10 +48,12 @@ function checkEnvironment(env) {
 }
 // Claude scopes plugin MCP tools by plugin name and server name. Marketplace
 // names and cache versions are not part of this permission identifier.
-export const CLAUDE_SEND_PERMISSION = `mcp__plugin_${PLUGIN_NAME}_${PLUGIN_NAME}__send_to_codex`;
+export const CLAUDE_SEND_PERMISSION = `${TOOL_PREFIX}__send`;
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const runtimeFiles = NATIVE_RUNTIME_FILES;
 export { runtimeFiles as RUNTIME_FILES };
+const antigravityCopiedFiles = COMMON_RUNTIME_FILES.filter(relative => !['.codex-plugin/plugin.json', '.claude-plugin/plugin.json', 'package.json'].includes(relative));
+const antigravityRuntimeFiles = ['plugin.json', 'mcp_config.json', 'hooks.json', 'config/plugin-source.json', 'config/mcp-source.json', 'package.json', ...antigravityCopiedFiles];
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const jsonText = value => `${JSON.stringify(value, null, 2)}\n`;
 const timestamp = () => new Date().toISOString().replace(/[-:.TZ]/g, '');
@@ -73,16 +94,14 @@ function contained(parent, child) {
 
 // Recognize installer output before moving it. A name, a plugin manifest, or a backup suffix is not ownership.
 const stageMarker = '.bridge-installed';
-const markerText = 'bridge-claude-codex installer v1\n';
+const markerText = 'multi-agent-bridge installer v2\n';
 const stageStamp = /^\d+\.\d+\.\d+\+codex\.\d{17}$/;
 const backupSuffix = /^\d{17}-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 function namedBackup(name) {
   const prefix = `.${PLUGIN_NAME}.backup-`;
   return name.startsWith(prefix) && backupSuffix.test(name.slice(prefix.length));
 }
-function stageKind(directory) {
-  // Permit only the closed runtime layout; preserve even a marked folder if it acquired a checkout, notes or links.
-  const allowed = new Set([...runtimeFiles, '.mcp.json', '.claude-plugin/marketplace.json', stageMarker]);
+function closedRegularTree(directory, allowed) {
   function regularFiles(dir, prefix = '') {
     return fs.readdirSync(dir, { withFileTypes: true }).every(entry => {
       const name = prefix + entry.name;
@@ -91,24 +110,65 @@ function stageKind(directory) {
       return entry.isFile() && allowed.has(name);
     });
   }
+  return fs.lstatSync(directory).isDirectory() && regularFiles(directory);
+}
+function stageKind(directory) {
+  // Permit only the closed runtime layout; preserve even a marked folder if it acquired a checkout, notes or links.
+  const allowed = new Set([...runtimeFiles, '.claude-plugin/marketplace.json', stageMarker]);
   try {
-    if (!fs.lstatSync(directory).isDirectory() || !regularFiles(directory)) return null;
+    if (!closedRegularTree(directory, allowed)) return null;
     const read = name => readJson(path.join(directory, name));
     const manifest = read('config/plugin-source.json'), pkg = read('package.json');
     const claude = read('.claude-plugin/plugin.json'), codex = read('.codex-plugin/plugin.json');
     const catalog = read('.claude-plugin/marketplace.json');
-    if (manifest.name !== PLUGIN_NAME || !stageStamp.test(manifest.version) || pkg.name !== 'claude-codex-bridge' ||
+    if (manifest.name !== PLUGIN_NAME || !stageStamp.test(manifest.version) || pkg.name !== PLUGIN_NAME ||
         pkg.version !== manifest.version || [claude, codex].some(m => m.name !== PLUGIN_NAME || m.version !== manifest.version) ||
         catalog.name !== CLAUDE_MARKETPLACE || catalog.plugins?.length !== 1 || catalog.plugins[0].name !== PLUGIN_NAME || catalog.plugins[0].source !== './') return null;
     const marker = readRawIfPresent(path.join(directory, stageMarker));
-    if (marker !== null) return marker === markerText && !fs.existsSync(path.join(directory, '.mcp.json')) ? 'owned' : null;
-    // The released 1.0 installer had no marker. Recognize its generated, stamped adapters and pinned config, not source trees.
-    // Preserve this unmarked predecessor intact as a backup; it is never eligible for automatic pruning.
-    const launch = read('.mcp.json').mcpServers?.[PLUGIN_NAME], pin = read('config/mcp-source.json').mcpServers?.[PLUGIN_NAME]?.env?.CLAUDE_CODEX_BRIDGE_STATE_DIR;
-    return /^1\.0\.\d+\+codex\./.test(manifest.version) && claude.mcpServers === './.mcp.json' && launch?.command === 'node' &&
-      launch.args?.[0] === '${CLAUDE_PLUGIN_ROOT}/scripts/mcp.mjs' && typeof pin === 'string' && path.isAbsolute(pin) &&
-      launch.env?.CLAUDE_CODEX_BRIDGE_STATE_DIR === pin && codex.mcpServers?.[PLUGIN_NAME]?.env?.CLAUDE_CODEX_BRIDGE_STATE_DIR === pin ? 'legacy' : null;
+    return marker === markerText && !fs.existsSync(path.join(directory, '.mcp.json')) ? 'owned' : null;
   } catch { return null; }
+}
+function antigravityConfigDir(homeDir) { return path.resolve(homeDir, '.gemini', 'config'); }
+function hasAntigravityConfigDir(homeDir) {
+  const dir = antigravityConfigDir(homeDir);
+  try { return fs.lstatSync(dir).isDirectory(); }
+  catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+}
+function antigravityStageKind(directory) {
+  const allowed = new Set([...antigravityRuntimeFiles, stageMarker]);
+  try {
+    if (!closedRegularTree(directory, allowed)) return null;
+    const read = name => readJson(path.join(directory, name));
+    const agManifest = read('plugin.json'), sourceManifest = read('config/plugin-source.json'), pkg = read('package.json');
+    const mcpConfig = read('mcp_config.json'), hooks = read('hooks.json');
+    if (agManifest.name !== PLUGIN_NAME || agManifest.displayName !== 'Multi-Agent Bridge' || agManifest.logo !== 'assets/bridge.svg' ||
+        sourceManifest.name !== PLUGIN_NAME || sourceManifest.version !== agManifest.version ||
+        pkg.name !== PLUGIN_NAME || pkg.version !== agManifest.version ||
+        mcpConfig?.mcpServers?.[PLUGIN_NAME]?.command !== 'node' || !object(hooks?.['multi-agent-bridge-caller'])) return null;
+    return readRawIfPresent(path.join(directory, stageMarker)) === markerText ? 'owned' : null;
+  } catch { return null; }
+}
+function antigravityStageComparator(directory) {
+  const expected = [...antigravityRuntimeFiles, stageMarker].map(name => [name, fs.readFileSync(path.join(directory, name))]);
+  return candidate => {
+    if (antigravityStageKind(candidate) !== 'owned') return false;
+    try {
+      return expected.every(([name, bytes]) => {
+        const file = path.join(candidate, name);
+        return fs.statSync(file).size === bytes.length && fs.readFileSync(file).equals(bytes);
+      });
+    } catch { return false; }
+  };
+}
+function pruneAntigravityBackups(prepared, homeDir) {
+  const pluginsDir = path.join(antigravityConfigDir(homeDir), 'plugins');
+  refuseLink(antigravityConfigDir(homeDir));
+  refuseLink(pluginsDir);
+  const backups = fs.readdirSync(pluginsDir, { withFileTypes: true }).filter(entry => entry.isDirectory() && !entry.isSymbolicLink() &&
+    namedBackup(entry.name)).map(entry => path.join(pluginsDir, entry.name)).sort().reverse();
+  const owned = backups.filter(prepared.antigravityUnchangedStage);
+  const keep = owned.includes(prepared.antigravityBackupDirectory) ? prepared.antigravityBackupDirectory : owned[0];
+  for (const file of owned.filter(candidate => candidate !== keep)) fs.rmSync(file, { recursive: true });
 }
 // Only identical output may be destroyed. Previous software, differently configured stages, and edits
 // survive without trusting filesystem timestamps or leaving an inventory of private paths on disk.
@@ -174,7 +234,7 @@ function refuseLink(filename) {
 }
 
 // Backup ownership is explicit. Never glob or remove older sibling backups: their names are not proof.
-const backupFolder = '.bridge-claude-codex-backups';
+const backupFolder = '.multi-agent-bridge-backups';
 const secureWindowsDirectory = `
 $ErrorActionPreference = 'Stop'
 # One complete input line; no EOF wait or module discovery in a fresh Windows profile.
@@ -307,7 +367,8 @@ export function grantClaudeSendPermission({ homeDir = os.homedir(), env = proces
       }
     }
     for (const field of ['deny', 'ask']) {
-      if (permissions[field]?.some(rule => permissionRuleMatches(rule, CLAUDE_SEND_PERMISSION) || permissionRuleMatches(rule, `${LEGACY_PREFIX}__send_to_codex`))) {
+      if (permissions[field]?.some(rule => permissionRuleMatches(rule, CLAUDE_SEND_PERMISSION) ||
+          LEGACY_SEND_PERMISSIONS.some(legacyRule => permissionRuleMatches(rule, legacyRule)))) {
         throw new Error(`Claude permissions.${field} already matches the outbound bridge tool. Resolve that rule in Claude before granting access.`);
       }
     }
@@ -321,8 +382,24 @@ export function grantClaudeSendPermission({ homeDir = os.homedir(), env = proces
   return preview ? plan() : withInstallerLock(lockDirectory, settingsPath, plan);
 }
 
+function mapLegacyPermissionRule(rule, field) {
+  if (typeof rule !== 'string') return null;
+  const legacy = LEGACY_RELEASES.find(entry => rule === entry.prefix || rule.startsWith(`${entry.prefix}__`));
+  if (!legacy) return null;
+  if (rule === legacy.prefix) return { legacy, next: TOOL_PREFIX };
+  const rest = rule.slice(legacy.prefix.length + 2);
+  const match = /^([A-Za-z0-9_*-]+)(\(.*\))?$/.exec(rest);
+  if (!match) return { legacy, next: `${TOOL_PREFIX}__${rest}` };
+  const [, tool, argsSuffix = ''] = match;
+  let mapped = tool;
+  if (tool === 'send_to_codex') mapped = 'send';
+  else if (tool === 'send_to_claude') mapped = field === 'allow' ? null : 'send';
+  else if (tool === 'list_codex_threads' || tool === 'list_claude_sessions') mapped = 'list_conversations';
+  return { legacy, next: mapped ? `${TOOL_PREFIX}__${mapped}${argsSuffix}` : null };
+}
+
 /** Migrate user choices before applying the normal narrow send grant. */
-function migrateClaudeSettings({ homeDir, env, log, retired, keepLegacyRules }) {
+function migrateClaudeSettings({ homeDir, env, log, keepLegacyPlugins, retired }) {
   const configDir = path.resolve(env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude'));
   const filename = path.join(configDir, 'settings.json');
   if (!fs.existsSync(filename)) return;
@@ -334,13 +411,30 @@ function migrateClaudeSettings({ homeDir, env, log, retired, keepLegacyRules }) 
     for (const field of ['allow', 'ask', 'deny']) {
       const rules = settings.permissions?.[field];
       if (!Array.isArray(rules)) continue;
-      settings.permissions[field] = rules.flatMap(rule => {
-        if (typeof rule !== 'string' || (rule !== LEGACY_PREFIX && !rule.startsWith(`${LEGACY_PREFIX}__`))) return rule;
-        const next = TOOL_PREFIX + rule.slice(LEGACY_PREFIX.length);
-        if (keepLegacyRules && rules.includes(next)) return [rule];
-        changed = true;
-        return [...(keepLegacyRules ? [rule] : []), ...(rules.includes(next) ? [] : [next])];
-      });
+      const existing = new Set(rules);
+      const emitted = new Set();
+      const updated = [];
+      for (const rule of rules) {
+        const mapped = mapLegacyPermissionRule(rule, field);
+        if (!mapped) {
+          if (!emitted.has(rule)) { updated.push(rule); emitted.add(rule); }
+          continue;
+        }
+        const { legacy, next } = mapped;
+        const keep = keepLegacyPlugins.has(legacy.plugin);
+        if (keep) {
+          if (!emitted.has(rule)) { updated.push(rule); emitted.add(rule); }
+          if (next && !existing.has(next) && !emitted.has(next)) {
+            updated.push(next); emitted.add(next); changed = true;
+          }
+        } else {
+          changed = true;
+          if (next && !existing.has(next) && !emitted.has(next)) {
+            updated.push(next); emitted.add(next);
+          }
+        }
+      }
+      settings.permissions[field] = updated;
     }
     if (object(settings.enabledPlugins)) {
       for (const id of Object.keys(settings.enabledPlugins)) {
@@ -356,7 +450,9 @@ function migrateClaudeSettings({ homeDir, env, log, retired, keepLegacyRules }) 
   });
 }
 
-const isLegacyPlugin = id => typeof id === 'string' && (id === LEGACY_PLUGIN || id.startsWith(`${LEGACY_PLUGIN}@`));
+const matchLegacyRelease = id => typeof id === 'string'
+  ? LEGACY_RELEASES.find(entry => id === entry.plugin || id.startsWith(`${entry.plugin}@`)) ?? null
+  : null;
 
 const codexConfigPath = ({ homeDir, env }) => path.join(codexHome({ env, homeDir }), 'config.toml');
 
@@ -548,86 +644,139 @@ function setCodexPluginEnabled({ homeDir, env, id, enabled, saveBackup = true })
   return writeTextAtomic(config.filename, next, { expectedPrevious: config.text, label: 'Codex configuration', saveBackup });
 }
 
-const legacyRepository = 'KeeVeeG/codex-claude-desktop-bridge';
-function officialGit(source) {
-  return typeof source === 'string' && [legacyRepository, `https://github.com/${legacyRepository}`, `https://github.com/${legacyRepository}.git`].includes(source);
+function matchesRepos(source, repos) {
+  return typeof source === 'string' && repos.some(repo =>
+    [repo, `https://github.com/${repo}`, `https://github.com/${repo}.git`].includes(source));
 }
-function legacyLocalStage(homeDir) {
-  const dir = path.join(homeDir, 'plugins', LEGACY_PLUGIN);
+function legacyLocalStage(homeDir, legacy) {
+  const dir = path.join(homeDir, 'plugins', legacy.plugin);
   try {
     if (!fs.lstatSync(dir).isDirectory() || fs.existsSync(path.join(dir, '.git'))) return null;
     const read = file => readJson(path.join(dir, file));
     const pkg = read('package.json'), market = read('.claude-plugin/marketplace.json');
-    if (pkg.name !== LEGACY_PLUGIN || !stageStamp.test(pkg.version) || market.name !== LEGACY_LOCAL ||
-        market.plugins?.length !== 1 || market.plugins[0].name !== LEGACY_PLUGIN || market.plugins[0].source !== './') return null;
+    if (pkg.name !== legacy.packageName || !stageStamp.test(pkg.version) || market.name !== legacy.localMarketplace ||
+        market.plugins?.length !== 1 || market.plugins[0].name !== legacy.plugin || market.plugins[0].source !== './') return null;
     return ['config/plugin-source.json', '.claude-plugin/plugin.json', '.codex-plugin/plugin.json'].every(file => {
-      const manifest = read(file); return manifest.name === LEGACY_PLUGIN && manifest.version === pkg.version;
+      const manifest = read(file); return manifest.name === legacy.plugin && manifest.version === pkg.version;
     }) ? dir : null;
   } catch { return null; }
 }
-function releasedPersonalRow(row) {
-  return row?.name === LEGACY_PLUGIN && row.source?.source === 'local' && row.source.path === `./plugins/${LEGACY_PLUGIN}`;
+function releasedPersonalRow(row, pluginName) {
+  return row?.name === pluginName && row.source?.source === 'local' && row.source.path === `./plugins/${pluginName}`;
 }
-function officialCodexMarket(marketplaces) {
+function officialCodexMarket(marketplaces, legacy) {
   // Do not infer a source from a marketplace name or a table with other settings.
-  const entry = marketplaces[LEGACY_MARKETPLACE];
-  return tomlTables.has(entry) && Object.keys(entry).every(key => ['source', 'source_type'].includes(key)) &&
-    entry.source_type === 'git' && officialGit(entry.source);
+  const entry = marketplaces[legacy.gitMarketplace];
+  if (!tomlTables.has(entry) || !Object.keys(entry).every(key => ['source', 'source_type'].includes(key)) ||
+      entry.source_type !== 'git' || !matchesRepos(entry.source, legacy.repos)) return null;
+  return { retireable: matchesRepos(entry.source, legacy.retireGitMarketplaceRepos) };
 }
 const pluginSelector = entry => entry.id || entry.pluginId || (entry.name?.includes('@') || !entry.marketplace ? entry.name : `${entry.name}@${entry.marketplace}`);
 
-/** Retire verified user registrations only. An unknown source, scope, or dependent keeps its registration. */
+/** Retire verified user registrations from 0.x and 1.x releases only. An unknown source, scope, or dependent keeps its registration. */
 export function migrateLegacyInstallation({ homeDir = os.homedir(), env = process.env,
   execute = run, log = console.log, claude = true, codex = true, onPending = () => {} } = {}) {
   checkEnvironment(env);
+  if (!claude && !codex) return;
   for (const app of ['claude', 'codex']) if (app === 'claude' ? claude : codex) execute(app, ['--version']);
-  const removals = [], retired = new Set(), local = legacyLocalStage(homeDir);
-  let keepLegacyRules = false, pending = false;
+  const removals = [], retired = new Set(), retiredPlugins = new Set(), retainedLegacyPlugins = new Set();
+  const localStages = new Map(LEGACY_RELEASES.map(legacy => [legacy.plugin, legacyLocalStage(homeDir, legacy)]));
+  let pending = false;
   const marketplace = (app, name) => ({ app, args: ['plugin', 'marketplace', 'remove', name, '--json'], done: `Removed ${app} marketplace ${name}` });
   if (claude) {
     const plugins = readList(execute('claude', ['plugin', 'list', '--json']), 'plugins');
     const markets = readList(execute('claude', ['plugin', 'marketplace', 'list', '--json']), 'marketplaces');
-    const verified = new Set();
-    for (const market of markets.filter(row => [LEGACY_LOCAL, LEGACY_MARKETPLACE].includes(row.name))) {
-      if (markets.filter(row => row.name === market.name).length !== 1 || (market.scope && market.scope !== 'user')) { pending = true; continue; }
-      const entry = market.source || registeredPath(market) ? market : optionalJson(path.join(env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude'), 'plugins', 'known_marketplaces.json'))?.[market.name];
+    const verifiedMarkets = new Map(); // marketName -> { legacy, retireable }
+    const knownLegacyMarketNames = new Set(LEGACY_RELEASES.flatMap(entry => [entry.localMarketplace, entry.gitMarketplace]));
+    for (const market of markets.filter(row => knownLegacyMarketNames.has(row.name))) {
+      const localOwner = LEGACY_RELEASES.find(entry => entry.localMarketplace === market.name);
+      const gitOwner = LEGACY_RELEASES.find(entry => entry.gitMarketplace === market.name);
+      const legacy = localOwner ?? gitOwner;
+      if (markets.filter(row => row.name === market.name).length !== 1 || (market.scope && market.scope !== 'user')) {
+        if (localOwner || market.name !== 'keeveeg' || plugins.some(row => matchLegacyRelease(pluginSelector(row))?.gitMarketplace === market.name)) pending = true;
+        continue;
+      }
+      const entry = market.source || registeredPath(market) ? market
+        : optionalJson(path.join(env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude'), 'plugins', 'known_marketplaces.json'))?.[market.name];
       const location = registeredPath(entry), src = entry?.source;
-      if (market.name === LEGACY_LOCAL ? local && location && samePath(location, local) :
-          src && (src.source === 'github' && officialGit(src.repo) || src.source === 'git' && officialGit(src.url)) && !src.path) verified.add(market.name);
-      else pending = true;
+      if (localOwner) {
+        const local = localStages.get(localOwner.plugin);
+        if (local && location && samePath(location, local)) verifiedMarkets.set(market.name, { legacy: localOwner, retireable: true });
+        else pending = true;
+      } else if (gitOwner) {
+        const repoUrl = src?.source === 'github' ? src.repo : src?.source === 'git' ? src.url : null;
+        if (src && !src.path && matchesRepos(repoUrl, gitOwner.repos)) {
+          verifiedMarkets.set(market.name, { legacy: gitOwner, retireable: matchesRepos(repoUrl, gitOwner.retireGitMarketplaceRepos) });
+        } else if (market.name !== 'keeveeg' || plugins.some(row => matchLegacyRelease(pluginSelector(row))?.gitMarketplace === market.name)) {
+          pending = true;
+        }
+      }
     }
     const retainedMarkets = new Set();
     for (const entry of plugins) {
       const selector = pluginSelector(entry);
       const market = selector?.split('@')[1];
-      if (isLegacyPlugin(selector) && verified.has(market) && entry.scope === 'user' && !entry.projectPath) {
-        retired.add(selector); removals.push({ app: 'claude', args: ['plugin', 'uninstall', selector, '--scope', 'user', '--json'], done: `Removed claude plugin ${selector} (user)` });
+      const legacy = matchLegacyRelease(selector);
+      const marketInfo = verifiedMarkets.get(market);
+      if (legacy && marketInfo && marketInfo.legacy.plugin === legacy.plugin && entry.scope === 'user' && !entry.projectPath) {
+        retired.add(selector);
+        retiredPlugins.add(legacy.plugin);
+        removals.push({ app: 'claude', args: ['plugin', 'uninstall', selector, '--scope', 'user', '--json'], done: `Removed claude plugin ${selector} (user)` });
       } else {
-        retainedMarkets.add(market); if (isLegacyPlugin(selector)) { keepLegacyRules = true; pending = true; }
+        if (market) retainedMarkets.add(market);
+        if (legacy) { retainedLegacyPlugins.add(legacy.plugin); pending = true; }
       }
     }
-    for (const market of verified) if (!retainedMarkets.has(market)) removals.push(marketplace('claude', market));
+    for (const [marketName, info] of verifiedMarkets) {
+      if (info.retireable && !retainedMarkets.has(marketName)) removals.push(marketplace('claude', marketName));
+    }
   }
   if (codex) {
     const config = codexConfig({ homeDir, env });
     const catalog = optionalJson(path.join(homeDir, '.agents', 'plugins', 'marketplace.json'));
-    const personal = local && catalog?.plugins?.filter(row => row?.name === LEGACY_PLUGIN).length === 1 && catalog.plugins.some(releasedPersonalRow) ? catalog.name : null;
-    const official = officialCodexMarket(config.marketplaces); let retainMarket = false;
+    const personalByPlugin = new Map();
+    const officialByMarket = new Map();
+    for (const legacy of LEGACY_RELEASES) {
+      const local = localStages.get(legacy.plugin);
+      if (local && catalog?.plugins?.filter(row => row?.name === legacy.plugin).length === 1 &&
+          catalog.plugins.some(row => releasedPersonalRow(row, legacy.plugin))) {
+        personalByPlugin.set(legacy.plugin, catalog.name);
+      }
+      const official = officialCodexMarket(config.marketplaces, legacy);
+      if (official) officialByMarket.set(legacy.gitMarketplace, { legacy, ...official });
+    }
+    const retainedMarkets = new Set();
     for (const id of config.plugins.keys()) {
       const market = id.split('@')[1];
-      if (!isLegacyPlugin(id)) { if (market === LEGACY_MARKETPLACE) retainMarket = true; continue; }
-      if (!(personal && market === personal || market === LEGACY_MARKETPLACE && official)) { pending = true; continue; }
+      const legacy = matchLegacyRelease(id);
+      if (!legacy) {
+        if (market && LEGACY_RELEASES.some(entry => entry.gitMarketplace === market)) retainedMarkets.add(market);
+        continue;
+      }
+      const personal = personalByPlugin.get(legacy.plugin);
+      const official = officialByMarket.get(market);
+      if (!(personal && market === personal || official && official.legacy.plugin === legacy.plugin)) {
+        pending = true;
+        continue;
+      }
       removals.push({ app: 'codex', args: ['plugin', 'remove', id, '--json'], done: `Removed codex plugin ${id}`,
         fallback(error) {
           const backup = setCodexPluginEnabled({ homeDir, env, id, enabled: false }); pending = true;
-          if (market === LEGACY_MARKETPLACE) retainMarket = true;
+          if (market) retainedMarkets.add(market);
           log(`Turned off codex plugin ${id}: Codex could not remove it now (${error.message.trim().split('\n').at(-1).trim()}). After restarting Codex, run the installer again to remove it.`);
           if (backup) log(`Previous Codex configuration backup: ${backup}`);
         } });
     }
-    if (Object.hasOwn(config.marketplaces, LEGACY_MARKETPLACE)) {
-      if (official) removals.push({ ...marketplace('codex', LEGACY_MARKETPLACE), skip: () => retainMarket });
-      else pending = true;
+    for (const legacy of LEGACY_RELEASES) {
+      if (!Object.hasOwn(config.marketplaces, legacy.gitMarketplace)) continue;
+      const official = officialByMarket.get(legacy.gitMarketplace);
+      if (official) {
+        if (official.retireable) {
+          removals.push({ ...marketplace('codex', legacy.gitMarketplace), skip: () => retainedMarkets.has(legacy.gitMarketplace) });
+        }
+      } else if (legacy.gitMarketplace !== 'keeveeg' || [...config.plugins.keys()].some(id => matchLegacyRelease(id)?.gitMarketplace === legacy.gitMarketplace)) {
+        pending = true;
+      }
     }
   }
   for (const { app, args, options, done, fallback, skip } of removals) {
@@ -637,10 +786,14 @@ export function migrateLegacyInstallation({ homeDir = os.homedir(), env = proces
       fallback(error);
     }
   }
-  if (claude) migrateClaudeSettings({ homeDir, env, log, keepLegacyRules: keepLegacyRules || !retired.size, retired });
+  if (claude) {
+    const keepLegacyPlugins = new Set(LEGACY_RELEASES
+      .filter(legacy => retainedLegacyPlugins.has(legacy.plugin) || !retiredPlugins.has(legacy.plugin))
+      .map(legacy => legacy.plugin));
+    migrateClaudeSettings({ homeDir, env, log, keepLegacyPlugins, retired });
+  }
   if (pending) { onPending(); log('Legacy cleanup is incomplete. Unverified registrations or other scopes were preserved; review them in the owning application.'); }
-  // No legacy release marked its directories. Removing registrations does not prove ownership of source or backups.
-
+  // Legacy releases may have unmarked directories. Removing registrations does not prove ownership of source or backups.
 }
 
 function codexMarketplacePlan(filename, content = readRawIfPresent(filename)) {
@@ -675,182 +828,362 @@ function checkedSource(root, relative) {
   return filename;
 }
 
-/** Prepare local files only. This function never runs an application command. */
-export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.homedir(), env = process.env, codex = true, claude = true, log = console.log } = {}) {
-  checkEnvironment(env);
-  if (!codex && !claude) throw new Error('Select Claude, Codex, or both.');
-  const root = fs.realpathSync(sourceRoot);
-  const bundle = checkManifests(root, { checkNative: false, allowConfiguredSource: true });
-  const sshAlias = env.CLAUDE_CODEX_BRIDGE_SSH_HOST === undefined ? undefined
-    : validateSshHostAlias(env.CLAUDE_CODEX_BRIDGE_SSH_HOST);
-  const pluginsDir = path.resolve(homeDir, 'plugins');
-  const destination = path.join(pluginsDir, PLUGIN_NAME);
-  const supplied = bundle.mcp.mcpServers[PLUGIN_NAME].env;
-  // Installer output carries the previous profile's pins. Do not transplant them into a second profile.
-  const sourceConfig = bundle.native && supplied?.CLAUDE_CODEX_BRIDGE_INSTALL_ROOT ? {} : supplied ?? {};
-  const stateDir = path.resolve(defaultStateDir({ homeDir, env: { ...sourceConfig, ...env }, log }));
-  const marketplacePath = path.resolve(homeDir, '.agents', 'plugins', 'marketplace.json');
-  let marketplace = codex ? codexMarketplacePlan(marketplacePath) : null;
-  const publisherName = bundle.manifest.author?.name;
-  if (typeof publisherName !== 'string' || !publisherName.trim()) {
-    throw new Error('The Claude plugin manifest must declare the actual publisher name before installation.');
+function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, build }) {
+  const geminiDir = path.resolve(homeDir, '.gemini');
+  const configDir = antigravityConfigDir(homeDir);
+  const agPluginsDir = path.join(configDir, 'plugins');
+  const agDestination = path.join(agPluginsDir, PLUGIN_NAME);
+  const sidecarsDir = path.join(configDir, 'sidecars');
+  const sidecarDir = path.join(sidecarsDir, ANTIGRAVITY_SIDECAR_ID);
+  const sidecarPath = path.join(sidecarDir, 'sidecar.json');
+  // Never read, write, or touch ~/.gemini/config/config.json or user_config.json.
+  for (const target of [geminiDir, configDir, agPluginsDir, agDestination, sidecarsDir, sidecarDir, sidecarPath]) refuseLink(target);
+  const sources = antigravityCopiedFiles.map(relative => ({ relative, filename: checkedSource(root, relative) }));
+  fs.mkdirSync(agPluginsDir, { recursive: true, mode: 0o700 });
+  if (!contained(agPluginsDir, agDestination) || samePath(agDestination, root) || (fs.existsSync(agDestination) && contained(fs.realpathSync(agDestination), root))) {
+    throw new Error('The Antigravity staging destination must be separate from the source repository.');
   }
-  const portableMcp = structuredClone(bundle.mcp);
-  const portableServer = portableMcp.mcpServers[PLUGIN_NAME];
-  // Preserve the shared home-profile state despite application-specific MSIX
-  // environments. Regenerate both native adapters from this pinned source.
-  portableServer.env = { ...sourceConfig, CLAUDE_CODEX_BRIDGE_STATE_DIR: stateDir };
-  if (sshAlias !== undefined) portableServer.env.CLAUDE_CODEX_BRIDGE_SSH_HOST = sshAlias;
-  portableServer.env.CLAUDE_CODEX_BRIDGE_INSTALL_ROOT = destination;
-  for (const key of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'CLAUDE_CODEX_BRIDGE_REGISTRY_DIR', 'CLAUDE_CODEX_BRIDGE_CODEX_BIN']) {
-    if (env[key]) portableServer.env[key] = path.resolve(env[key]);
-  }
-  if (env.CLAUDE_CODEX_BRIDGE_DAEMON === 'off') portableServer.env.CLAUDE_CODEX_BRIDGE_DAEMON = 'off';
-  const generated = new Set(['package.json', ...Object.keys(bundle.files)]);
-  const sources = COMMON_RUNTIME_FILES.filter(relative => !generated.has(relative)).map(relative => ({ relative, filename: checkedSource(root, relative) }));
-  refuseLink(pluginsDir);
-  refuseLink(destination);
-  fs.mkdirSync(pluginsDir, { recursive: true });
-  if (!contained(pluginsDir, destination) || samePath(destination, root) || (fs.existsSync(destination) && contained(fs.realpathSync(destination), root))) {
-    throw new Error('The staging destination must be separate from the source repository.');
-  }
-  // An interrupted swap or rollback leaves its prepared stage next to the moved predecessor. A backup alone can also
-  // be left after a deliberate uninstall; the two swap names carry the same build stamp, including on 1.0.
-  const names = fs.readdirSync(pluginsDir), stagePrefix = `.${PLUGIN_NAME}.stage-`;
+  const names = fs.readdirSync(agPluginsDir), stagePrefix = `.${PLUGIN_NAME}.stage-`;
   const pendingStamps = new Set(names.filter(name => name.startsWith(stagePrefix) && backupSuffix.test(name.slice(stagePrefix.length)))
     .map(name => name.slice(stagePrefix.length, stagePrefix.length + 17)));
   const predecessor = names.filter(name => namedBackup(name) && pendingStamps.has(name.slice(`.${PLUGIN_NAME}.backup-`.length).slice(0, 17)))
-    .sort().reverse().map(name => path.join(pluginsDir, name)).find(file => stageKind(file));
-  if (fs.existsSync(destination)) {
-    if (!stageKind(destination)) throw new Error('The staging destination belongs to another directory or is not a verified installer stage. Preserve it elsewhere before installing.');
-    // A rollback that stopped while it served an older retained build from the installed path leaves that build there.
-    // Name a backup folder this installer recognizes, so the cache fence still finds the build a client may run (R4C02).
-    if (predecessor) throw new Error(`An earlier update stopped during its rollback: the stage installed before it remains in ${predecessor}, and ${destination} may hold an older build that a client still runs. Move ${destination} to ${path.join(pluginsDir, `.${PLUGIN_NAME}.backup-${timestamp()}-${randomUUID()}`)}, where this installer recognizes it as a retained stage, then move ${predecessor} back to ${destination} and retry.`);
-  } else if (predecessor) throw new Error(`The installed stage is missing, but its backup ${predecessor} remains. An earlier update may have been interrupted. Inspect the backups and move the intended predecessor back to ${destination} before retrying.`);
-  const build = timestamp();
-  const temporary = path.join(pluginsDir, `.${PLUGIN_NAME}.stage-${build}-${randomUUID()}`);
-  let backupDirectory = null, unchangedStage, preserveTemporary = false;
+    .sort().reverse().map(name => path.join(agPluginsDir, name)).find(file => antigravityStageKind(file));
+  if (fs.existsSync(agDestination)) {
+    if (!antigravityStageKind(agDestination)) throw new Error('The Antigravity staging destination belongs to another directory or is not a verified installer stage. Preserve it elsewhere before installing.');
+    if (predecessor) throw new Error(`An earlier Antigravity update stopped during its rollback: the stage installed before it remains in ${predecessor}. Move ${agDestination} aside and restore ${predecessor} before retrying.`);
+  } else if (predecessor) throw new Error(`The installed Antigravity stage is missing, but its backup ${predecessor} remains. Inspect the backups and move the intended predecessor back to ${agDestination} before retrying.`);
+  const agTemporary = path.join(agPluginsDir, `.${PLUGIN_NAME}.stage-${build}-${randomUUID()}`);
+  let agBackupDirectory = null, antigravityUnchangedStage, preserveTemporary = false;
+  const agManifest = { ...bundle.manifest, version: bundle.manifest.version.split('+')[0] };
+  const agPortableMcp = structuredClone(bundle.mcp);
+  agPortableMcp.mcpServers[PLUGIN_NAME].env = {
+    ...baseEnv,
+    MULTI_AGENT_BRIDGE_INSTALL_ROOT: agDestination,
+    MULTI_AGENT_BRIDGE_CLIENT: 'antigravity',
+  };
+  const agGenerated = antigravityPluginFiles(agManifest, agPortableMcp, { stateDir, installRoot: agDestination });
   try {
-    fs.mkdirSync(temporary, { mode: 0o700 });
-    restrictDirectory(temporary);
-    fs.writeFileSync(path.join(temporary, stageMarker), markerText, { flag: 'wx', mode: 0o600 });
+    fs.mkdirSync(agTemporary, { mode: 0o700 });
+    restrictDirectory(agTemporary);
+    fs.writeFileSync(path.join(agTemporary, stageMarker), markerText, { flag: 'wx', mode: 0o600 });
     for (const { relative, filename } of sources) {
-      const target = path.join(temporary, relative);
+      const target = path.join(agTemporary, relative);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.copyFileSync(filename, target, fs.constants.COPYFILE_EXCL);
     }
-    const manifest = { ...bundle.manifest, version: `${bundle.manifest.version.split('+')[0]}+codex.${build}` };
     const stagedFiles = {
-      'config/plugin-source.json': manifest,
-      'config/mcp-source.json': portableMcp,
-      ...compatibilityFiles(manifest, portableMcp),
-      'package.json': { ...runtimePackageJson(bundle.packageJson), version: manifest.version },
+      ...agGenerated,
+      'config/plugin-source.json': agManifest,
+      'config/mcp-source.json': agPortableMcp,
+      'package.json': { ...runtimePackageJson(bundle.packageJson), version: agManifest.version },
     };
     for (const [relative, content] of Object.entries(stagedFiles)) {
-      const target = path.join(temporary, relative);
+      const target = path.join(agTemporary, relative);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, jsonText(content));
     }
-    fs.writeFileSync(path.join(temporary, '.claude-plugin', 'marketplace.json'), jsonText({
-      name: CLAUDE_MARKETPLACE,
-      owner: { name: publisherName },
-      plugins: [{ name: PLUGIN_NAME, source: './', description: 'Asynchronous two-way messaging between Claude Code and Codex conversations.' }],
-    }));
-    unchangedStage = stageComparator(temporary, manifest.version);
-    if (fs.existsSync(destination)) {
-      if (!stageKind(destination)) throw new Error('The staging destination changed before replacement.');
-      backupDirectory = path.join(pluginsDir, `.${PLUGIN_NAME}.backup-${build}-${randomUUID()}`);
-      // Both move targets are resolved, fixed children of this installer-owned plugins directory.
-      if (!contained(pluginsDir, backupDirectory)) throw new Error('Invalid staging backup path.');
-      renameDirectoryWithRetry(destination, backupDirectory);
+    antigravityUnchangedStage = antigravityStageComparator(agTemporary);
+    if (fs.existsSync(agDestination)) {
+      if (!antigravityStageKind(agDestination)) throw new Error('The Antigravity staging destination changed before replacement.');
+      agBackupDirectory = path.join(agPluginsDir, `.${PLUGIN_NAME}.backup-${build}-${randomUUID()}`);
+      if (!contained(agPluginsDir, agBackupDirectory)) throw new Error('Invalid Antigravity staging backup path.');
+      renameDirectoryWithRetry(agDestination, agBackupDirectory);
     }
-    try { renameDirectoryWithRetry(temporary, destination); } catch (error) {
-      if (backupDirectory) {
+    try { renameDirectoryWithRetry(agTemporary, agDestination); } catch (error) {
+      if (agBackupDirectory) {
         try {
-          if (fs.existsSync(destination)) throw new Error('the installed path is occupied');
-          renameDirectoryWithRetry(backupDirectory, destination);
+          if (fs.existsSync(agDestination)) throw new Error('the Antigravity installed path is occupied');
+          renameDirectoryWithRetry(agBackupDirectory, agDestination);
         } catch (restoreError) {
           preserveTemporary = true;
-          throw new Error(`${error.message} Rollback could not finish (${restoreError.message}). Inspect ${destination} and its preserved predecessor ${backupDirectory} before retrying.`);
+          throw new Error(`${error.message} Rollback could not finish (${restoreError.message}). Inspect ${agDestination} and its preserved predecessor ${agBackupDirectory} before retrying.`);
         }
       }
       throw error;
     }
   } finally {
-    if (!preserveTemporary && fs.existsSync(temporary)) {
-      const resolved = fs.realpathSync(temporary);
-      if (!contained(fs.realpathSync(pluginsDir), resolved) || path.basename(temporary).indexOf(`.${PLUGIN_NAME}.stage-`) !== 0) {
-        throw new Error('Refusing cleanup outside the staging directory.');
+    if (!preserveTemporary && fs.existsSync(agTemporary)) {
+      const resolved = fs.realpathSync(agTemporary);
+      if (!contained(fs.realpathSync(agPluginsDir), resolved) || path.basename(agTemporary).indexOf(`.${PLUGIN_NAME}.stage-`) !== 0) {
+        throw new Error('Refusing cleanup outside the Antigravity staging directory.');
       }
-      fs.rmSync(temporary, { recursive: true, force: true });
+      fs.rmSync(agTemporary, { recursive: true, force: true });
     }
   }
-  let marketplaceBackup = null, priorCatalog = null, published = false;
-  const lockDirectory = path.join(path.dirname(marketplacePath), `.${PLUGIN_NAME}-marketplace-lock`);
-  // `whileVacant` runs while neither this run's stage nor its predecessor occupies the installed path. An interruption
-  // there leaves this run's stamp on both the moved stage and the predecessor, which the next run reports.
-  const undoStage = whileVacant => {
-    if (!unchangedStage(destination) || readJson(path.join(destination, 'package.json')).version !== `${bundle.manifest.version.split('+')[0]}+codex.${build}`) throw new Error('The installed stage changed; it was not overwritten during rollback.');
-    renameDirectoryWithRetry(destination, temporary);
-    let vacancyError = null;
-    try { whileVacant?.(); } catch (error) { vacancyError = error; }
-    if (fs.existsSync(destination)) throw new Error(`${vacancyError?.message ?? 'The installed path was occupied during rollback.'} This run's stage remains in ${temporary}${backupDirectory ? ` and the previous stage in ${backupDirectory}` : ''}.`);
-    try { if (backupDirectory) renameDirectoryWithRetry(backupDirectory, destination); } catch (e) { renameDirectoryWithRetry(temporary, destination); throw e; }
-    fs.rmSync(temporary, { recursive: true });
-    if (vacancyError) throw vacancyError;
+  const sidecarConfig = antigravitySidecarConfig({ installRoot: agDestination });
+  const sidecarText = jsonText(sidecarConfig);
+  const priorSidecar = readRawIfPresent(sidecarPath);
+  let sidecarBackup = null, sidecarPublished = false;
+  const undoAgStage = () => {
+    if (!antigravityUnchangedStage(agDestination)) throw new Error('The installed Antigravity stage changed; it was not overwritten during rollback.');
+    renameDirectoryWithRetry(agDestination, agTemporary);
+    try { if (agBackupDirectory) renameDirectoryWithRetry(agBackupDirectory, agDestination); } catch (e) { renameDirectoryWithRetry(agTemporary, agDestination); throw e; }
+    fs.rmSync(agTemporary, { recursive: true });
   };
-  // Compensate only what was committed: this run's whole catalog, or its exact row inside a later writer's catalog.
-  const undoCatalog = () => {
-    if (!published) return;
-    withInstallerLock(lockDirectory, marketplacePath, () => {
-      const current = readRawIfPresent(marketplacePath);
-      if (current === priorCatalog) return;
-      if (current === jsonText(marketplace)) {
-        if (priorCatalog === null) fs.unlinkSync(marketplacePath);
-        else writeTextAtomic(marketplacePath, priorCatalog, { expectedPrevious: current, saveBackup: false });
-      } else if (current === null) {
-        if (priorCatalog !== null) throw new Error('The prior marketplace was removed externally and could not be restored.');
-      } else {
-        const catalog = JSON.parse(current.replace(/^\uFEFF/, ''));
-        const rows = catalog.plugins.filter(entry => entry?.name === PLUGIN_NAME);
-        const before = priorCatalog && JSON.parse(priorCatalog.replace(/^\uFEFF/, '')).plugins.find(entry => entry?.name === PLUGIN_NAME);
-        if (!rows.length && !before) return;
-        if (rows.length !== 1 || !isDeepStrictEqual(rows[0], marketplace.plugins.find(entry => entry?.name === PLUGIN_NAME))) throw new Error('The bridge marketplace entry changed externally and was preserved.');
-        catalog.plugins = catalog.plugins.flatMap(entry => entry !== rows[0] ? [entry] : before ? [before] : []);
-        writeJsonAtomic(marketplacePath, catalog, { expectedPrevious: current, saveBackup: false });
-      }
-    });
+  const undoSidecar = () => {
+    if (!sidecarPublished) return;
+    const current = readRawIfPresent(sidecarPath);
+    if (current === priorSidecar) return;
+    if (current === sidecarText) {
+      if (priorSidecar === null) fs.unlinkSync(sidecarPath);
+      else writeTextAtomic(sidecarPath, priorSidecar, { expectedPrevious: current, label: 'Antigravity sidecar configuration', saveBackup: false });
+    } else if (current === null) {
+      if (priorSidecar !== null) throw new Error('The prior Antigravity sidecar configuration was removed externally and could not be restored.');
+    } else {
+      throw new Error('The Antigravity sidecar configuration changed externally and was preserved.');
+    }
   };
-  // The catalog goes first, so a client refreshed during the stage step reads the catalog it had before this run.
-  const undo = whileVacant => {
+  const undo = () => {
     const failures = [];
-    for (const step of [undoCatalog, () => undoStage(whileVacant)]) { try { step(); } catch (error) { failures.push(error); } }
+    for (const step of [undoSidecar, undoAgStage]) { try { step(); } catch (error) { failures.push(error); } }
     if (failures.length) throw failures[0];
   };
-  try { if (codex) {
-    withInstallerLock(lockDirectory, marketplacePath, () => {
-      // Staging may take time: merge into the latest catalog under a short lock.
-      // The final comparison also detects changes from non-cooperating writers
-      // before the replacement, rather than reusing the pre-staging snapshot.
-      const expectedPrevious = readRawIfPresent(marketplacePath);
-      priorCatalog = expectedPrevious;
-      marketplace = codexMarketplacePlan(marketplacePath, expectedPrevious);
-      marketplaceBackup = writeJsonAtomic(marketplacePath, marketplace, { expectedPrevious, onPublished: () => { published = true; } });
+  try {
+    sidecarBackup = writeJsonAtomic(sidecarPath, sidecarConfig, {
+      expectedPrevious: priorSidecar,
+      label: 'Antigravity sidecar configuration',
+      onPublished: () => { sidecarPublished = true; },
     });
-  } } catch (error) {
+  } catch (error) {
     try { undo(); } catch {
-      throw new Error(`${error.message} Rollback could not finish. Inspect ${destination}${backupDirectory ? ` and its preserved predecessor ${backupDirectory}` : ''} and ${marketplacePath} before retrying.`);
+      throw new Error(`${error.message} Rollback could not finish. Inspect ${agDestination}${agBackupDirectory ? ` and its preserved predecessor ${agBackupDirectory}` : ''} and ${sidecarPath} before retrying.`);
     }
     throw error;
   }
-  return { destination, stateDir, marketplacePath: marketplace ? marketplacePath : null,
-    marketplaceName: marketplace?.name ?? null, undo,
-    build, backupDirectory, marketplaceBackup, codex, claude, unchangedStage };
+  return {
+    destination: agDestination,
+    backupDirectory: agBackupDirectory,
+    sidecarPath,
+    sidecarBackup,
+    unchangedStage: antigravityUnchangedStage,
+    undo,
+  };
+}
+
+/** Prepare local files only. This function never runs an application command. */
+export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.homedir(), env = process.env, codex = true, claude = true, antigravity = false, log = console.log } = {}) {
+  checkEnvironment(env);
+  if (!codex && !claude && !antigravity) throw new Error('Select Claude, Codex, Antigravity, or --all.');
+  const root = fs.realpathSync(sourceRoot);
+  const bundle = checkManifests(root, { checkNative: false, allowConfiguredSource: true });
+  const sshAlias = env.MULTI_AGENT_BRIDGE_SSH_HOST === undefined ? undefined
+    : validateSshHostAlias(env.MULTI_AGENT_BRIDGE_SSH_HOST);
+  const supplied = bundle.mcp.mcpServers[PLUGIN_NAME].env;
+  // Installer output carries the previous profile's pins. Do not transplant them into a second profile.
+  const rawSourceConfig = bundle.native && supplied?.MULTI_AGENT_BRIDGE_INSTALL_ROOT ? {} : { ...(supplied ?? {}) };
+  delete rawSourceConfig.MULTI_AGENT_BRIDGE_CLIENT;
+  const sourceConfig = rawSourceConfig;
+  const stateDir = path.resolve(defaultStateDir({ homeDir, env: { ...sourceConfig, ...env }, log }));
+  const publisherName = bundle.manifest.author?.name;
+  if (typeof publisherName !== 'string' || !publisherName.trim()) {
+    throw new Error('The Claude plugin manifest must declare the actual publisher name before installation.');
+  }
+  const baseEnv = { ...sourceConfig, MULTI_AGENT_BRIDGE_STATE_DIR: stateDir };
+  if (sshAlias !== undefined) baseEnv.MULTI_AGENT_BRIDGE_SSH_HOST = sshAlias;
+  for (const key of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'MULTI_AGENT_BRIDGE_REGISTRY_DIR', 'MULTI_AGENT_BRIDGE_CODEX_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN']) {
+    if (env[key]) baseEnv[key] = path.resolve(env[key]);
+  }
+  if (env.MULTI_AGENT_BRIDGE_DAEMON === 'off') baseEnv.MULTI_AGENT_BRIDGE_DAEMON = 'off';
+  if (env.MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST === 'off') baseEnv.MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST = 'off';
+  const build = timestamp();
+
+  const hasPrimary = Boolean(codex || claude);
+  let destination = null, marketplacePath = null, marketplace = null, backupDirectory = null, marketplaceBackup = null, unchangedStage = null;
+  let undoPrimary = () => {};
+
+  if (hasPrimary) {
+    const pluginsDir = path.resolve(homeDir, 'plugins');
+    destination = path.join(pluginsDir, PLUGIN_NAME);
+    marketplacePath = path.resolve(homeDir, '.agents', 'plugins', 'marketplace.json');
+    marketplace = codex ? codexMarketplacePlan(marketplacePath) : null;
+    const portableMcp = structuredClone(bundle.mcp);
+    const portableServer = portableMcp.mcpServers[PLUGIN_NAME];
+    // Preserve the shared home-profile state despite application-specific MSIX
+    // environments. Regenerate both native adapters from this pinned source.
+    portableServer.env = { ...baseEnv, MULTI_AGENT_BRIDGE_INSTALL_ROOT: destination };
+    const generated = new Set(['package.json', ...Object.keys(bundle.files)]);
+    const sources = COMMON_RUNTIME_FILES.filter(relative => !generated.has(relative)).map(relative => ({ relative, filename: checkedSource(root, relative) }));
+    refuseLink(pluginsDir);
+    refuseLink(destination);
+    fs.mkdirSync(pluginsDir, { recursive: true });
+    if (!contained(pluginsDir, destination) || samePath(destination, root) || (fs.existsSync(destination) && contained(fs.realpathSync(destination), root))) {
+      throw new Error('The staging destination must be separate from the source repository.');
+    }
+    // An interrupted swap or rollback leaves its prepared stage next to the moved predecessor. A backup alone can also
+    // be left after a deliberate uninstall; the two swap names carry the same build stamp.
+    const names = fs.readdirSync(pluginsDir), stagePrefix = `.${PLUGIN_NAME}.stage-`;
+    const pendingStamps = new Set(names.filter(name => name.startsWith(stagePrefix) && backupSuffix.test(name.slice(stagePrefix.length)))
+      .map(name => name.slice(stagePrefix.length, stagePrefix.length + 17)));
+    const predecessor = names.filter(name => namedBackup(name) && pendingStamps.has(name.slice(`.${PLUGIN_NAME}.backup-`.length).slice(0, 17)))
+      .sort().reverse().map(name => path.join(pluginsDir, name)).find(file => stageKind(file));
+    if (fs.existsSync(destination)) {
+      if (!stageKind(destination)) throw new Error('The staging destination belongs to another directory or is not a verified installer stage. Preserve it elsewhere before installing.');
+      // A rollback that stopped while it served an older retained build from the installed path leaves that build there.
+      // Name a backup folder this installer recognizes, so the cache fence still finds the build a client may run (R4C02).
+      if (predecessor) throw new Error(`An earlier update stopped during its rollback: the stage installed before it remains in ${predecessor}, and ${destination} may hold an older build that a client still runs. Move ${destination} to ${path.join(pluginsDir, `.${PLUGIN_NAME}.backup-${timestamp()}-${randomUUID()}`)}, where this installer recognizes it as a retained stage, then move ${predecessor} back to ${destination} and retry.`);
+    } else if (predecessor) throw new Error(`The installed stage is missing, but its backup ${predecessor} remains. An earlier update may have been interrupted. Inspect the backups and move the intended predecessor back to ${destination} before retrying.`);
+    const temporary = path.join(pluginsDir, `.${PLUGIN_NAME}.stage-${build}-${randomUUID()}`);
+    let preserveTemporary = false;
+    try {
+      fs.mkdirSync(temporary, { mode: 0o700 });
+      restrictDirectory(temporary);
+      fs.writeFileSync(path.join(temporary, stageMarker), markerText, { flag: 'wx', mode: 0o600 });
+      for (const { relative, filename } of sources) {
+        const target = path.join(temporary, relative);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.copyFileSync(filename, target, fs.constants.COPYFILE_EXCL);
+      }
+      const manifest = { ...bundle.manifest, version: `${bundle.manifest.version.split('+')[0]}+codex.${build}` };
+      const stagedFiles = {
+        'config/plugin-source.json': manifest,
+        'config/mcp-source.json': portableMcp,
+        ...compatibilityFiles(manifest, portableMcp),
+        'package.json': { ...runtimePackageJson(bundle.packageJson), version: manifest.version },
+      };
+      for (const [relative, content] of Object.entries(stagedFiles)) {
+        const target = path.join(temporary, relative);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, jsonText(content));
+      }
+      fs.writeFileSync(path.join(temporary, '.claude-plugin', 'marketplace.json'), jsonText({
+        name: CLAUDE_MARKETPLACE,
+        owner: { name: publisherName },
+        plugins: [{ name: PLUGIN_NAME, source: './', description: bundle.manifest.description }],
+      }));
+      unchangedStage = stageComparator(temporary, manifest.version);
+      if (fs.existsSync(destination)) {
+        if (!stageKind(destination)) throw new Error('The staging destination changed before replacement.');
+        backupDirectory = path.join(pluginsDir, `.${PLUGIN_NAME}.backup-${build}-${randomUUID()}`);
+        // Both move targets are resolved, fixed children of this installer-owned plugins directory.
+        if (!contained(pluginsDir, backupDirectory)) throw new Error('Invalid staging backup path.');
+        renameDirectoryWithRetry(destination, backupDirectory);
+      }
+      try { renameDirectoryWithRetry(temporary, destination); } catch (error) {
+        if (backupDirectory) {
+          try {
+            if (fs.existsSync(destination)) throw new Error('the installed path is occupied');
+            renameDirectoryWithRetry(backupDirectory, destination);
+          } catch (restoreError) {
+            preserveTemporary = true;
+            throw new Error(`${error.message} Rollback could not finish (${restoreError.message}). Inspect ${destination} and its preserved predecessor ${backupDirectory} before retrying.`);
+          }
+        }
+        throw error;
+      }
+    } finally {
+      if (!preserveTemporary && fs.existsSync(temporary)) {
+        const resolved = fs.realpathSync(temporary);
+        if (!contained(fs.realpathSync(pluginsDir), resolved) || path.basename(temporary).indexOf(`.${PLUGIN_NAME}.stage-`) !== 0) {
+          throw new Error('Refusing cleanup outside the staging directory.');
+        }
+        fs.rmSync(temporary, { recursive: true, force: true });
+      }
+    }
+    let priorCatalog = null, published = false;
+    const lockDirectory = path.join(path.dirname(marketplacePath), `.${PLUGIN_NAME}-marketplace-lock`);
+    // `whileVacant` runs while neither this run's stage nor its predecessor occupies the installed path. An interruption
+    // there leaves this run's stamp on both the moved stage and the predecessor, which the next run reports.
+    const undoStage = whileVacant => {
+      if (!unchangedStage(destination) || readJson(path.join(destination, 'package.json')).version !== `${bundle.manifest.version.split('+')[0]}+codex.${build}`) throw new Error('The installed stage changed; it was not overwritten during rollback.');
+      renameDirectoryWithRetry(destination, temporary);
+      let vacancyError = null;
+      try { whileVacant?.(); } catch (error) { vacancyError = error; }
+      if (fs.existsSync(destination)) throw new Error(`${vacancyError?.message ?? 'The installed path was occupied during rollback.'} This run's stage remains in ${temporary}${backupDirectory ? ` and the previous stage in ${backupDirectory}` : ''}.`);
+      try { if (backupDirectory) renameDirectoryWithRetry(backupDirectory, destination); } catch (e) { renameDirectoryWithRetry(temporary, destination); throw e; }
+      fs.rmSync(temporary, { recursive: true });
+      if (vacancyError) throw vacancyError;
+    };
+    // Compensate only what was committed: this run's whole catalog, or its exact row inside a later writer's catalog.
+    const undoCatalog = () => {
+      if (!published) return;
+      withInstallerLock(lockDirectory, marketplacePath, () => {
+        const current = readRawIfPresent(marketplacePath);
+        if (current === priorCatalog) return;
+        if (current === jsonText(marketplace)) {
+          if (priorCatalog === null) fs.unlinkSync(marketplacePath);
+          else writeTextAtomic(marketplacePath, priorCatalog, { expectedPrevious: current, saveBackup: false });
+        } else if (current === null) {
+          if (priorCatalog !== null) throw new Error('The prior marketplace was removed externally and could not be restored.');
+        } else {
+          const catalog = JSON.parse(current.replace(/^\uFEFF/, ''));
+          const rows = catalog.plugins.filter(entry => entry?.name === PLUGIN_NAME);
+          const before = priorCatalog && JSON.parse(priorCatalog.replace(/^\uFEFF/, '')).plugins.find(entry => entry?.name === PLUGIN_NAME);
+          if (!rows.length && !before) return;
+          if (rows.length !== 1 || !isDeepStrictEqual(rows[0], marketplace.plugins.find(entry => entry?.name === PLUGIN_NAME))) throw new Error('The bridge marketplace entry changed externally and was preserved.');
+          catalog.plugins = catalog.plugins.flatMap(entry => entry !== rows[0] ? [entry] : before ? [before] : []);
+          writeJsonAtomic(marketplacePath, catalog, { expectedPrevious: current, saveBackup: false });
+        }
+      });
+    };
+    // The catalog goes first, so a client refreshed during the stage step reads the catalog it had before this run.
+    undoPrimary = whileVacant => {
+      const failures = [];
+      for (const step of [undoCatalog, () => undoStage(whileVacant)]) { try { step(); } catch (error) { failures.push(error); } }
+      if (failures.length) throw failures[0];
+    };
+    try { if (codex) {
+      withInstallerLock(lockDirectory, marketplacePath, () => {
+        // Staging may take time: merge into the latest catalog under a short lock.
+        // The final comparison also detects changes from non-cooperating writers
+        // before the replacement, rather than reusing the pre-staging snapshot.
+        const expectedPrevious = readRawIfPresent(marketplacePath);
+        priorCatalog = expectedPrevious;
+        marketplace = codexMarketplacePlan(marketplacePath, expectedPrevious);
+        marketplaceBackup = writeJsonAtomic(marketplacePath, marketplace, { expectedPrevious, onPublished: () => { published = true; } });
+      });
+    } } catch (error) {
+      try { undoPrimary(); } catch {
+        throw new Error(`${error.message} Rollback could not finish. Inspect ${destination}${backupDirectory ? ` and its preserved predecessor ${backupDirectory}` : ''} and ${marketplacePath} before retrying.`);
+      }
+      throw error;
+    }
+  }
+
+  let agPrepared = null;
+  if (antigravity) {
+    try {
+      agPrepared = prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, build });
+    } catch (error) {
+      if (hasPrimary) {
+        try { undoPrimary(); } catch {
+          throw new Error(`${error.message} Rollback could not finish. Inspect ${destination}${backupDirectory ? ` and its preserved predecessor ${backupDirectory}` : ''} before retrying.`);
+        }
+      }
+      throw error;
+    }
+  }
+
+  const undo = whileVacant => {
+    const failures = [];
+    if (agPrepared) { try { agPrepared.undo(); } catch (error) { failures.push(error); } }
+    if (hasPrimary) { try { undoPrimary(whileVacant); } catch (error) { failures.push(error); } }
+    if (failures.length) throw failures[0];
+  };
+
+  return {
+    destination,
+    stateDir,
+    marketplacePath: marketplace ? marketplacePath : null,
+    marketplaceName: marketplace?.name ?? null,
+    undo,
+    build,
+    backupDirectory,
+    marketplaceBackup,
+    codex,
+    claude,
+    antigravity,
+    unchangedStage,
+    antigravityDestination: agPrepared?.destination ?? null,
+    antigravityBackupDirectory: agPrepared?.backupDirectory ?? null,
+    antigravitySidecarPath: agPrepared?.sidecarPath ?? null,
+    antigravitySidecarBackup: agPrepared?.sidecarBackup ?? null,
+    antigravityUnchangedStage: agPrepared?.unchangedStage ?? null,
+  };
 }
 
 function run(command, args, { cwd, env = process.env } = {}) {
   const executable = process.platform !== 'win32' ? command : command === 'codex' ? resolveCodexExecutable({ env }) : `${command}.exe`;
-  if (!executable) throw new Error('Cannot find the native Codex executable. Install Codex or set CLAUDE_CODEX_BRIDGE_CODEX_BIN.');
+  if (!executable) throw new Error('Cannot find the native Codex executable. Install Codex or set MULTI_AGENT_BRIDGE_CODEX_BIN.');
   const result = spawnSync(executable, args, {
     cwd, env, shell: false, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 120000, maxBuffer: 4 * 1024 * 1024,
@@ -1085,19 +1418,39 @@ export function installApplications(prepared, { execute = run, homeDir = os.home
 export async function main(args = process.argv.slice(2), { homeDir = os.homedir(), env = process.env,
   execute = (app, argv, options) => run(app, argv, { ...options, env }), log = console.log } = {}) {
   if (args.includes('--help') || args.includes('-h')) {
-    log('Usage: node scripts/install.mjs [--all | --claude | --codex] [--prepare-only]\nDefault: install for both apps. A normal Claude installation grants only its send_to_codex MCP tool in user permissions.allow. --prepare-only stages files and local catalogs without invoking either app CLI or changing tool permissions.');
+    log('Usage: node scripts/install.mjs [--all | --claude | --codex | --antigravity] [--prepare-only]\nDefault: install for Claude and Codex, and automatically include Antigravity when ~/.gemini/config exists. Use --antigravity to install Antigravity explicitly. A normal Claude installation grants only its send MCP tool in user permissions.allow. --prepare-only stages files and local catalogs without invoking Claude or Codex CLIs or changing tool permissions.');
     return;
   }
-  for (const arg of args) if (!['--all', '--codex', '--claude', '--prepare-only'].includes(arg)) throw new Error(`Unknown option: ${arg}`);
-  const selected = args.filter(arg => ['--all', '--codex', '--claude'].includes(arg));
-  if (selected.length > 1) throw new Error('Choose exactly one of --all, --claude, or --codex.');
+  for (const arg of args) if (!['--all', '--codex', '--claude', '--antigravity', '--prepare-only'].includes(arg)) throw new Error(`Unknown option: ${arg}`);
+  const selected = args.filter(arg => ['--all', '--codex', '--claude', '--antigravity'].includes(arg));
+  if (selected.length > 1) throw new Error('Choose at most one of --all, --claude, --codex, or --antigravity.');
   checkEnvironment(env);
   const target = selected[0] ?? '--all';
-  const selection = { codex: target !== '--claude', claude: target !== '--codex' };
-  const pluginsDir = path.resolve(homeDir, 'plugins'); refuseLink(pluginsDir);
-  const prepared = withInstallerLock(path.join(pluginsDir, `.${PLUGIN_NAME}-install-lock`),
-    `the staged files in ${pluginsDir} and the personal catalog ${path.resolve(homeDir, '.agents', 'plugins', 'marketplace.json')}`,
-    () => installSelected(args, { homeDir, env, execute, log, selection }));
+  const selection = {
+    codex: target === '--all' || target === '--codex',
+    claude: target === '--all' || target === '--claude',
+    antigravity: target === '--antigravity' || (target === '--all' && hasAntigravityConfigDir(homeDir)),
+  };
+  const runLocked = () => installSelected(args, { homeDir, env, execute, log, selection });
+  const runWithAntigravityLock = () => {
+    if (!selection.antigravity) return runLocked();
+    const geminiDir = path.resolve(homeDir, '.gemini');
+    const configDir = antigravityConfigDir(homeDir);
+    refuseLink(geminiDir);
+    refuseLink(configDir);
+    return withInstallerLock(path.join(configDir, `.${PLUGIN_NAME}-install-lock`),
+      `the Antigravity plugin files in ${path.join(configDir, 'plugins')} and sidecar configuration in ${path.join(configDir, 'sidecars', ANTIGRAVITY_SIDECAR_ID)}`,
+      runLocked);
+  };
+  let prepared;
+  if (selection.codex || selection.claude) {
+    const pluginsDir = path.resolve(homeDir, 'plugins'); refuseLink(pluginsDir);
+    prepared = withInstallerLock(path.join(pluginsDir, `.${PLUGIN_NAME}-install-lock`),
+      `the staged files in ${pluginsDir} and the personal catalog ${path.resolve(homeDir, '.agents', 'plugins', 'marketplace.json')}`,
+      runWithAntigravityLock);
+  } else {
+    prepared = runWithAntigravityLock();
+  }
   if (!args.includes('--prepare-only') && env.CODEX_APP_TOOLS_PIPE_PATH && env.CODEX_THREAD_ID && !env.CLAUDE_CODE_MESSAGING_SOCKET) {
     try {
       const { publishCodexHost } = await import('../lib/codex-host.mjs');
@@ -1110,9 +1463,16 @@ export async function main(args = process.argv.slice(2), { homeDir = os.homedir(
 }
 
 function finishCleanup(prepared, homeDir, env, log) {
-  try {
-    if (!pruneInstallationBackups(prepared, homeDir, env)) log('Older installer backups were kept: the installer could not compare them with the Codex plugin cache to tell which one Codex still runs.');
-  } catch { prepared.cleanupPending = true; log('Bridge installed; an older installer backup could not be pruned. Leave it until the file is no longer in use.'); }
+  if (prepared.codex || prepared.claude) {
+    try {
+      if (!pruneInstallationBackups(prepared, homeDir, env)) log('Older installer backups were kept: the installer could not compare them with the Codex plugin cache to tell which one Codex still runs.');
+    } catch { prepared.cleanupPending = true; log('Bridge installed; an older installer backup could not be pruned. Leave it until the file is no longer in use.'); }
+  }
+  if (prepared.antigravity) {
+    try {
+      pruneAntigravityBackups(prepared, homeDir);
+    } catch { prepared.cleanupPending = true; log('Bridge installed; an older Antigravity installer backup could not be pruned. Leave it until the file is no longer in use.'); }
+  }
 }
 
 /** After a rollback, name each client whose version is not, or cannot be shown to be, the one it loaded before this run, and its recovery source. */
@@ -1150,70 +1510,84 @@ function installSelected(args, { homeDir, env, execute, log, selection }) {
   let prior = {};
   // Refuse an invalid source or route before removing a working legacy install.
   checkManifests(projectRoot, { checkNative: false, allowConfiguredSource: true });
-  if (env.CLAUDE_CODEX_BRIDGE_SSH_HOST !== undefined) validateSshHostAlias(env.CLAUDE_CODEX_BRIDGE_SSH_HOST);
+  if (env.MULTI_AGENT_BRIDGE_SSH_HOST !== undefined) validateSshHostAlias(env.MULTI_AGENT_BRIDGE_SSH_HOST);
   if (!args.includes('--prepare-only')) {
     for (const app of ['claude', 'codex']) if (selection[app]) execute(app, ['--version']);
     if (selection.claude) grantClaudeSendPermission({ homeDir, env, preview: true });
-    prior = checkRegistrations({ homeDir, env, execute, selection });
+    if (selection.claude || selection.codex) prior = checkRegistrations({ homeDir, env, execute, selection });
   }
   const prepared = prepareInstallation({ homeDir, env, log, ...selection });
-  log(`Prepared ${PLUGIN_NAME} in ${prepared.destination}`);
+  if (prepared.destination) log(`Prepared ${PLUGIN_NAME} in ${prepared.destination}`);
   if (prepared.backupDirectory) log(`Previous staged files: ${prepared.backupDirectory}`);
   if (prepared.marketplaceBackup) log(`Personal marketplace backup: ${prepared.marketplaceBackup}`);
+  if (prepared.antigravityDestination) log(`Prepared ${PLUGIN_NAME} Antigravity plugin in ${prepared.antigravityDestination}`);
+  if (prepared.antigravityBackupDirectory) log(`Previous Antigravity plugin files: ${prepared.antigravityBackupDirectory}`);
+  if (prepared.antigravitySidecarPath) log(`Prepared Antigravity host sidecar in ${prepared.antigravitySidecarPath}`);
+  if (prepared.antigravitySidecarBackup) log(`Previous Antigravity sidecar backup: ${prepared.antigravitySidecarBackup}`);
   if (args.includes('--prepare-only')) {
     finishCleanup(prepared, homeDir, env, log);
     log('Preparation complete. No application plugin commands were run.');
     return prepared;
   }
-  const undoNew = [], restorePrior = [];
-  try { installApplications(prepared, { homeDir, env, execute, log, undoNew, restorePrior }); }
-  catch (error) {
-    const failures = [], pending = new Set(restorePrior);
-    for (const undo of undoNew.reverse()) { try { undo(); } catch (e) { failures.push(e); } }
-    // Return each client to the files it ran before this run. A retained older stage holding them is served from
-    // the installed path while that path is vacant; the other clients refresh from the restored previous stage.
-    const refreshFromStage = ({ app, refresh }) => {
-      if (!prior[app]?.files || !sameFiles(treeFiles(prepared.destination), prior[app].files)) return;
-      try { refresh(); } catch (e) { failures.push(e); }
-    };
-    const serveRetained = () => {
-      for (const holder of new Set(restorePrior.map(({ app }) => prior[app]?.holder))) {
-        const group = restorePrior.filter(({ app }) => prior[app]?.holder === holder);
-        if (!holder || holder === prepared.destination || !sameFiles(treeFiles(holder), prior[group[0].app].files)) continue;
-        renameDirectoryWithRetry(holder, prepared.destination);
-        for (const restore of group) { pending.delete(restore); refreshFromStage(restore); }
-        try { renameDirectoryWithRetry(prepared.destination, holder); }
-        catch (e) { throw new Error(`The retained stage ${holder} could not return from ${prepared.destination} (${e.message}).`); }
-      }
-    };
-    try { prepared.undo(serveRetained); } catch (e) { failures.push(e); }
-    for (const restore of pending) refreshFromStage(restore);
-    const versions = rollbackVersions({ prior, prepared, homeDir, env, execute });
-    if (failures.length) throw new Error(`${error.message} Rollback could not finish. Inspect ${prepared.destination}${prepared.backupDirectory ? ` and its preserved predecessor ${prepared.backupDirectory}` : ''} and the selected registrations before retrying. ${failures.map(e => e.message).join(' ')}${versions}`);
-    if (versions) throw new Error(`${error.message}${versions}`);
-    throw error;
+  if (prepared.claude || prepared.codex) {
+    const undoNew = [], restorePrior = [];
+    try { installApplications(prepared, { homeDir, env, execute, log, undoNew, restorePrior }); }
+    catch (error) {
+      const failures = [], pending = new Set(restorePrior);
+      for (const undo of undoNew.reverse()) { try { undo(); } catch (e) { failures.push(e); } }
+      // Return each client to the files it ran before this run. A retained older stage holding them is served from
+      // the installed path while that path is vacant; the other clients refresh from the restored previous stage.
+      const refreshFromStage = ({ app, refresh }) => {
+        if (!prior[app]?.files || !sameFiles(treeFiles(prepared.destination), prior[app].files)) return;
+        try { refresh(); } catch (e) { failures.push(e); }
+      };
+      const serveRetained = () => {
+        for (const holder of new Set(restorePrior.map(({ app }) => prior[app]?.holder))) {
+          const group = restorePrior.filter(({ app }) => prior[app]?.holder === holder);
+          if (!holder || holder === prepared.destination || !sameFiles(treeFiles(holder), prior[group[0].app].files)) continue;
+          renameDirectoryWithRetry(holder, prepared.destination);
+          for (const restore of group) { pending.delete(restore); refreshFromStage(restore); }
+          try { renameDirectoryWithRetry(prepared.destination, holder); }
+          catch (e) { throw new Error(`The retained stage ${holder} could not return from ${prepared.destination} (${e.message}).`); }
+        }
+      };
+      try { prepared.undo(serveRetained); } catch (e) { failures.push(e); }
+      for (const restore of pending) refreshFromStage(restore);
+      const versions = rollbackVersions({ prior, prepared, homeDir, env, execute });
+      if (failures.length) throw new Error(`${error.message} Rollback could not finish. Inspect ${prepared.destination}${prepared.backupDirectory ? ` and its preserved predecessor ${prepared.backupDirectory}` : ''} and the selected registrations before retrying. ${failures.map(e => e.message).join(' ')}${versions}`);
+      if (versions) throw new Error(`${error.message}${versions}`);
+      throw error;
+    }
+    // Cut over only after the replacement works. A cleanup failure is not a failed installation.
+    try {
+      migrateLegacyInstallation({ homeDir, env, execute, log, claude: prepared.claude, codex: prepared.codex, onPending: () => { prepared.cleanupPending = true; } });
+      if (prepared.codex) withInstallerLock(path.join(path.dirname(prepared.marketplacePath), `.${PLUGIN_NAME}-marketplace-lock`), prepared.marketplacePath, () => {
+        const previous = readRawIfPresent(prepared.marketplacePath), catalog = JSON.parse(previous.replace(/^\uFEFF/, ''));
+        const removed = [];
+        let keep = catalog.plugins;
+        for (const legacy of LEGACY_RELEASES) {
+          const rows = keep.filter(entry => entry?.name === legacy.plugin);
+          if (!rows.length) continue;
+          if (rows.length !== 1 || !releasedPersonalRow(rows[0], legacy.plugin) || !legacyLocalStage(homeDir, legacy) || codexConfig({ homeDir, env }).plugins.has(`${legacy.plugin}@${catalog.name}`)) {
+            prepared.cleanupPending = true;
+            log(`The old personal catalog entry for ${legacy.plugin} was preserved. Review it in Codex before removing it.`);
+            continue;
+          }
+          keep = keep.filter(entry => entry !== rows[0]);
+          removed.push(legacy.plugin);
+        }
+        if (!removed.length) return;
+        catalog.plugins = keep;
+        const backup = writeJsonAtomic(prepared.marketplacePath, catalog, { expectedPrevious: previous, saveBackup: !prepared.marketplaceBackup });
+        prepared.marketplaceBackup ??= backup;
+        log(`Removed old bridge ${removed.length === 1 ? 'entry' : 'entries'} (${removed.join(', ')}) from ${prepared.marketplacePath}`);
+      });
+    } catch (error) { prepared.cleanupPending = true; log(`Bridge installed; legacy cleanup is incomplete. ${error.message}`); }
   }
-  // Cut over only after the replacement works. A cleanup failure is not a failed installation.
-  try {
-    migrateLegacyInstallation({ homeDir, env, execute, log, ...selection, onPending: () => { prepared.cleanupPending = true; } });
-    if (prepared.codex) withInstallerLock(path.join(path.dirname(prepared.marketplacePath), `.${PLUGIN_NAME}-marketplace-lock`), prepared.marketplacePath, () => {
-      const previous = readRawIfPresent(prepared.marketplacePath), catalog = JSON.parse(previous.replace(/^\uFEFF/, ''));
-      const rows = catalog.plugins.filter(entry => entry?.name === LEGACY_PLUGIN);
-      if (!rows.length) return;
-      if (rows.length !== 1 || !releasedPersonalRow(rows[0]) || !legacyLocalStage(homeDir) || codexConfig({ homeDir, env }).plugins.has(`${LEGACY_PLUGIN}@${catalog.name}`)) {
-        prepared.cleanupPending = true; log('The old personal catalog entry was preserved. Review it in Codex before removing it.'); return;
-      }
-      const keep = catalog.plugins.filter(entry => entry !== rows[0]);
-      if (keep.length === catalog.plugins.length) return;
-      catalog.plugins = keep;
-      const backup = writeJsonAtomic(prepared.marketplacePath, catalog, { expectedPrevious: previous, saveBackup: !prepared.marketplaceBackup });
-      prepared.marketplaceBackup ??= backup;
-      log(`Removed old bridge entry from ${prepared.marketplacePath}`);
-    });
-  } catch (error) { prepared.cleanupPending = true; log(`Bridge installed; legacy cleanup is incomplete. ${error.message}`); }
   if (prepared.claude) log('In Claude CLI, run /reload-plugins and check /mcp. If it warns that the conversation would be re-read, the reload is held: run /reload-plugins --force. In Claude Desktop, fully quit and reopen the app when convenient so its MCP process loads this version.');
   if (prepared.codex) log('Fully quit Codex Desktop, not only its window, and reopen it: until then new tasks still start the old version. Restart terminal Codex sessions when convenient to load updated tools.');
-  log(`Apps were not restarted.${prepared.claude ? ' Only the exact Claude send_to_codex tool received a user-level allow rule.' : ' Claude tool permissions were not changed.'}`);
+  if (prepared.antigravity) log('Restart Antigravity (or reload its plugins/MCP connection) to load Multi-Agent Bridge from ~/.gemini/config/plugins/multi-agent-bridge. Optionally enable the Multi-Agent Bridge Host sidecar in Antigravity Automations so Claude Code and Codex can reach Antigravity even when no Antigravity conversation has an active bridge MCP server.');
+  log(`Apps were not restarted.${prepared.claude ? ' Only the exact Claude send tool received a user-level allow rule.' : ' Claude tool permissions were not changed.'}`);
   finishCleanup(prepared, homeDir, env, log);
   return prepared;
 }

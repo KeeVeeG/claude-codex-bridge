@@ -1,19 +1,19 @@
 {
-  "name": "claude-codex-bridge",
-  "version": "1.2.2",
+  "name": "multi-agent-bridge",
+  "version": "2.0.0",
   "author": "KeeVeeG",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/KeeVeeG/claude-codex-bridge.git"
+    "url": "git+https://github.com/KeeVeeG/multi-agent-bridge.git"
   },
-  "homepage": "https://github.com/KeeVeeG/claude-codex-bridge#readme",
+  "homepage": "https://github.com/KeeVeeG/multi-agent-bridge#readme",
   "bugs": {
-    "url": "https://github.com/KeeVeeG/claude-codex-bridge/issues"
+    "url": "https://github.com/KeeVeeG/multi-agent-bridge/issues"
   },
   "private": true,
   "type": "module",
-  "description": "Asynchronous two-way messaging between Claude Code and Codex conversations.",
+  "description": "Asynchronous two-way MCP bridge between Claude Code, Codex, and Google Antigravity conversations.",
   "engines": {
     "node": ">=20"
   },

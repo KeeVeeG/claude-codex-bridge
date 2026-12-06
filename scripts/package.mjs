@@ -119,12 +119,12 @@ export function buildPackages({ sourceRoot = root, outputDir = path.join(root, '
       put(safeChild(portable, relative), relative === 'package.json'
         ? json(runtimePackageJson(bundle.packageJson)) : fs.readFileSync(filename));
     }
-    const codexCatalog = { name: catalogName, interface: { displayName: 'Claude–Codex Bridge' }, plugins: [{
+    const codexCatalog = { name: catalogName, interface: { displayName: 'Multi-Agent Bridge' }, plugins: [{
       name: PLUGIN_NAME, source: { source: 'local', path: `./plugins/${PLUGIN_NAME}` },
       policy: { installation: 'AVAILABLE', authentication: 'ON_INSTALL' }, category: 'Productivity',
     }] };
     const claudeCatalog = { name: catalogName, owner: { name: 'KeeVeeG' },
-      description: 'Asynchronous two-way messaging between Claude Code and Codex conversations.',
+      description: bundle.manifest.description,
       plugins: [{ name: PLUGIN_NAME, source: `./plugins/${PLUGIN_NAME}` }],
     };
     put(path.join(marketplaceSource, '.agents', 'plugins', 'marketplace.json'), json(codexCatalog));

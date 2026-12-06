@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
   "mcpServers": {
-    "bridge-claude-codex": {
+    "multi-agent-bridge": {
       "type": "stdio",
       "command": "node",
       "args": [

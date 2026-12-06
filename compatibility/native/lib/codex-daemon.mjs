@@ -46,14 +46,14 @@ export class DaemonUnavailableError extends Error {
 export const NOT_RUNNING_MESSAGE = 'No Codex daemon is running; `codex app-server daemon start` starts one. The bridge never starts it.';
 /** An open proxy exited abnormally, or the server indicated an internal error, restart or temporary outage. */
 export const ABNORMAL_CLOSE = 'DAEMON_ABNORMAL_CLOSE';
-const CMD_SHIM_MESSAGE ='CLAUDE_CODEX_BRIDGE_CODEX_BIN must point to a native Codex .exe, not a script or another file.';
+const CMD_SHIM_MESSAGE = 'MULTI_AGENT_BRIDGE_CODEX_BIN must point to a native Codex .exe, not a script or another file.';
 // Node cannot spawn a .cmd/.bat shim without a shell, and this module never uses one.
 const isDirectExecutable = executable => /\.exe$/i.test(executable);
 
 // Accept the usual spellings of "off", so an opt-out is never silently ignored.
 const DISABLED = /^(off|0|false|no|disabled?)$/i;
 const disabledValue = env => {
-  const value = String(env.CLAUDE_CODEX_BRIDGE_DAEMON ?? '').trim();
+  const value = String(env.MULTI_AGENT_BRIDGE_DAEMON ?? '').trim();
   return DISABLED.test(value) ? value : null;
 };
 
@@ -65,12 +65,12 @@ function resolveExecutable({ effective, command }) {
   if (command) return command;
   const disabled = disabledValue(effective);
   if (disabled !== null) {
-    throw new DaemonUnavailableError(`Codex terminal support is disabled by CLAUDE_CODEX_BRIDGE_DAEMON=${disabled}.`, { terminalUnavailable: true });
+    throw new DaemonUnavailableError(`Codex terminal support is disabled by MULTI_AGENT_BRIDGE_DAEMON=${disabled}.`, { terminalUnavailable: true });
   }
   const executable = resolveCodexExecutable({ env: effective });
   if (!executable) {
-    if (effective.CLAUDE_CODEX_BRIDGE_CODEX_BIN) throw new DaemonUnavailableError('The configured Codex executable was not found. Correct or unset CLAUDE_CODEX_BRIDGE_CODEX_BIN.', { terminalUnavailable: true });
-    throw new DaemonUnavailableError('The Codex executable was not found. Install the Codex CLI, or set CLAUDE_CODEX_BRIDGE_CODEX_BIN to the path of codex.exe.', { terminalUnavailable: true });
+    if (effective.MULTI_AGENT_BRIDGE_CODEX_BIN) throw new DaemonUnavailableError('The configured Codex executable was not found. Correct or unset MULTI_AGENT_BRIDGE_CODEX_BIN.', { terminalUnavailable: true });
+    throw new DaemonUnavailableError('The Codex executable was not found. Install the Codex CLI, or set MULTI_AGENT_BRIDGE_CODEX_BIN to the path of codex.exe.', { terminalUnavailable: true });
   }
   if (!isDirectExecutable(executable)) throw new DaemonUnavailableError(CMD_SHIM_MESSAGE, { terminalUnavailable: true });
   return process.platform === 'win32' && executable.length >= 248 ? path.toNamespacedPath(path.resolve(executable)) : executable;
@@ -187,7 +187,7 @@ export function openDaemon({ env = process.env, command, args, signal, timeoutMs
 
     async function afterUpgrade() {
       try {
-        const result = await request('initialize', { clientInfo: { name: 'claude-codex-bridge', title: 'Claude–Codex Bridge', version: runtimeVersion },
+        const result = await request('initialize', { clientInfo: { name: 'multi-agent-bridge', title: 'Multi-Agent Bridge', version: runtimeVersion },
           capabilities: { experimentalApi: true } });
         if (typeof result.userAgent !== 'string' || !result.userAgent) {
           throw failure('Codex daemon returned an unsupported initialize result.', 'protocol_incompatible');

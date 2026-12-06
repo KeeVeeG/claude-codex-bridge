@@ -5,19 +5,22 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainModule } from '../lib/entry-point.mjs';
 
-export const PLUGIN_NAME = 'bridge-claude-codex';
-// The npm/archive identity is independent of the native plugin namespace.
-const PACKAGE_NAME = 'claude-codex-bridge';
+export const PLUGIN_NAME = 'multi-agent-bridge';
+export const PACKAGE_NAME = 'multi-agent-bridge';
 export const PLUGIN_SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json';
 export const MCP_SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json';
 const NATIVE_DIRECTORY = 'compatibility/native';
 export const COMMON_RUNTIME_FILES = [
   '.codex-plugin/plugin.json', '.claude-plugin/plugin.json',
-  'lib/entry-point.mjs', 'lib/state-files.mjs', 'lib/store.mjs', 'lib/state-lock.mjs', 'lib/call-store.mjs', 'lib/ledger-worker.mjs', 'lib/state-directory.mjs', 'lib/delivery.mjs', 'lib/legacy-environment.mjs', 'lib/claude-sessions.mjs', 'lib/claude-process.mjs', 'lib/call-time.mjs', 'lib/outcome.mjs', 'lib/local-socket.mjs', 'lib/codex-desktop.mjs', 'lib/codex-ssh.mjs',
-  'lib/bridge-service.mjs', 'lib/codex-host.mjs', 'scripts/mcp.mjs',
-  'lib/claude-history.mjs', 'lib/bridge-history.mjs', 'lib/history-ledger-reader.mjs', 'lib/manual-service.mjs', 'lib/manual-ledger.mjs', 'lib/codex-settings.mjs', 'lib/ws-jsonrpc.mjs', 'lib/codex-binary.mjs', 'lib/codex-daemon.mjs', 'lib/codex-peer.mjs', 'ui/bridge.html',
-  'scripts/manifests.mjs', 'scripts/install.mjs', 'skills/bridge/SKILL.md',
-  'hooks/hooks.json', 'hooks/receive.js', 'lib/claude-mod-inbox.mjs', 'lib/claude-mod-receiver.mjs',
+  'hooks/antigravity-caller.mjs', 'hooks/hooks.json', 'hooks/receive.js',
+  'lib/antigravity-binary.mjs', 'lib/antigravity-caller.mjs', 'lib/antigravity-client.mjs', 'lib/antigravity-host.mjs',
+  'lib/bridge-history.mjs', 'lib/bridge-service.mjs', 'lib/call-store.mjs', 'lib/call-time.mjs',
+  'lib/claude-history.mjs', 'lib/claude-mod-inbox.mjs', 'lib/claude-mod-receiver.mjs', 'lib/claude-process.mjs', 'lib/claude-sessions.mjs',
+  'lib/codex-binary.mjs', 'lib/codex-daemon.mjs', 'lib/codex-desktop.mjs', 'lib/codex-host.mjs', 'lib/codex-peer.mjs', 'lib/codex-settings.mjs', 'lib/codex-ssh.mjs',
+  'lib/delivery.mjs', 'lib/entry-point.mjs', 'lib/history-ledger-reader.mjs', 'lib/ledger-worker.mjs', 'lib/legacy-environment.mjs', 'lib/local-socket.mjs',
+  'lib/manual-ledger.mjs', 'lib/manual-service.mjs', 'lib/outcome.mjs', 'lib/state-directory.mjs', 'lib/state-files.mjs', 'lib/state-lock.mjs', 'lib/store.mjs', 'lib/ws-jsonrpc.mjs',
+  'scripts/antigravity-host.mjs', 'scripts/install.mjs', 'scripts/manifests.mjs', 'scripts/mcp.mjs',
+  'skills/bridge/SKILL.md', 'ui/bridge.html',
   'package.json', 'README.md', 'LICENSE', 'SECURITY.md', 'docs/PRIVACY.md', 'docs/PUBLISHING.md', 'docs/TERMS.md',
   'assets/bridge.svg', 'assets/bridge-dark.svg',
 ];
@@ -27,12 +30,29 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const stringArray = value => Array.isArray(value) && value.every(item => typeof item === 'string');
 const json = value => JSON.stringify(value, null, 2) + '\n';
-const CODEX_CONTEXT_ENV_VARS = ['CODEX_APP_TOOLS_PIPE_PATH', 'CODEX_THREAD_ID', 'CODEX_HOME', 'USERPROFILE', 'HOME', 'PATH',
-  'CLAUDE_CONFIG_DIR', 'CLAUDE_CODEX_BRIDGE_STATE_DIR', 'CLAUDE_CODEX_BRIDGE_REGISTRY_DIR',
-  'CLAUDE_CODEX_BRIDGE_CODEX_BIN', 'CLAUDE_CODEX_BRIDGE_DAEMON', 'CLAUDE_CODEX_BRIDGE_SSH_HOST'];
-const LOCAL_CONFIG_ENV_VARS = ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODEX_BRIDGE_STATE_DIR', 'CLAUDE_CODEX_BRIDGE_REGISTRY_DIR',
-  'CLAUDE_CODEX_BRIDGE_CODEX_BIN', 'CLAUDE_CODEX_BRIDGE_DAEMON', 'CODEX_HOME', 'CLAUDE_CODEX_BRIDGE_SSH_HOST'];
-const CLAUDE_CONTEXT_ENV_VARS = ['CLAUDE_CODE_MESSAGING_SOCKET', ...LOCAL_CONFIG_ENV_VARS];
+export const LOCAL_CONFIG_ENV_VARS = [
+  'CLAUDE_CONFIG_DIR',
+  'MULTI_AGENT_BRIDGE_STATE_DIR',
+  'MULTI_AGENT_BRIDGE_REGISTRY_DIR',
+  'MULTI_AGENT_BRIDGE_CODEX_BIN',
+  'MULTI_AGENT_BRIDGE_DAEMON',
+  'CODEX_HOME',
+  'MULTI_AGENT_BRIDGE_SSH_HOST',
+  'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN',
+  'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST',
+];
+const PINNED_CONFIG_ENV_VARS = ['MULTI_AGENT_BRIDGE_INSTALL_ROOT', 'MULTI_AGENT_BRIDGE_CLIENT'];
+export const CODEX_CONTEXT_ENV_VARS = [
+  'CODEX_APP_TOOLS_PIPE_PATH', 'CODEX_THREAD_ID', 'CODEX_HOME', 'USERPROFILE', 'HOME', 'PATH',
+  'CLAUDE_CONFIG_DIR', 'MULTI_AGENT_BRIDGE_STATE_DIR', 'MULTI_AGENT_BRIDGE_REGISTRY_DIR',
+  'MULTI_AGENT_BRIDGE_CODEX_BIN', 'MULTI_AGENT_BRIDGE_DAEMON', 'MULTI_AGENT_BRIDGE_SSH_HOST',
+  'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST',
+];
+export const CLAUDE_CONTEXT_ENV_VARS = ['CLAUDE_CODE_MESSAGING_SOCKET', ...LOCAL_CONFIG_ENV_VARS];
+// Runtime-injected by Antigravity itself; never written as static values or forwarded in Claude/Codex manifests.
+export const ANTIGRAVITY_CONTEXT_ENV_VARS = [
+  'ANTIGRAVITY_LS_ADDRESS', 'ANTIGRAVITY_CSRF_TOKEN', 'ANTIGRAVITY_CONVERSATION_ID', 'ANTIGRAVITY_PROJECT_ID',
+];
 const BUNDLED_ASSET_PATHS = new Set(COMMON_RUNTIME_FILES.filter(name => name.startsWith('assets/')).map(name => `./${name}`));
 const INTERFACE_ASSET_FIELDS = ['composerIcon', 'composerIconDark', 'logo', 'logoDark'];
 const INTERFACE_TEXT_FIELDS = ['displayName', 'shortDescription', 'longDescription', 'developerName', 'category'];
@@ -40,7 +60,7 @@ const INTERFACE_LIST_FIELDS = ['capabilities', 'defaultPrompt'];
 // These are publication metadata, not configurable destinations. An HTTPS scheme alone
 // does not rule out private hosts, paths, or credentials in a URL.
 const PUBLIC_AUTHOR_URL = 'https://github.com/KeeVeeG';
-const PUBLIC_REPOSITORY_URL = `${PUBLIC_AUTHOR_URL}/claude-codex-bridge`;
+export const PUBLIC_REPOSITORY_URL = `${PUBLIC_AUTHOR_URL}/multi-agent-bridge`;
 const PUBLIC_INTERFACE_URLS = {
   websiteURL: PUBLIC_REPOSITORY_URL,
   supportURL: `${PUBLIC_REPOSITORY_URL}/issues`,
@@ -131,12 +151,17 @@ function validatePublicationMetadata(manifest) {
   }
 }
 
+function isAllowedPinnedEnvEntry(key, value) {
+  return (LOCAL_CONFIG_ENV_VARS.includes(key) || PINNED_CONFIG_ENV_VARS.includes(key)) &&
+    typeof value === 'string' && !value.includes('${');
+}
+
 function checkMcpEnvironment({ mcpServers }, allowConfiguredSource) {
   const entries = Object.entries(mcpServers[PLUGIN_NAME].env ?? {});
   if (!allowConfiguredSource && entries.length) {
     throw new Error('The release MCP environment must be empty. Configure the local install instead.');
   }
-  if (entries.some(([key, value]) => (!LOCAL_CONFIG_ENV_VARS.includes(key) && key !== 'CLAUDE_CODEX_BRIDGE_INSTALL_ROOT') || value.includes('${'))) {
+  if (entries.some(([key, value]) => !isAllowedPinnedEnvEntry(key, value))) {
     throw new Error('Invalid local MCP environment: only supported nonsecret bridge configuration may be supplied as literals.');
   }
 }
@@ -165,11 +190,87 @@ export function compatibilityFiles(manifest, mcp) {
       ...metadata, skills: './skills/', mcpServers: { [PLUGIN_NAME]: claudeServer },
       userConfig: {
         receiveCodexMessages: {
-          type: 'boolean', title: 'Use bridge receiver for Codex messages', default: true,
-          description: 'Trust the bridge to submit Codex messages automatically. Explicit inbound restrictions still apply. Turn off to use Claude’s native inbox and its permission-mode checks.',
+          type: 'boolean', title: 'Use bridge receiver for peer messages', default: true,
+          description: 'Trust the bridge to submit peer messages from Codex and Antigravity automatically. Explicit inbound restrictions still apply. Turn off to use Claude’s native inbox and its permission-mode checks.',
         },
       },
     },
+  };
+}
+
+/** Native Antigravity plugin files auto-discovered under ~/.gemini/config/plugins/<name>/. */
+export function antigravityPluginFiles(manifest, mcp, { stateDir, installRoot, envOverrides } = {}) {
+  validateCanonical(manifest, mcp);
+  checkMcpEnvironment(mcp, true);
+  if (envOverrides !== undefined) {
+    if (!object(envOverrides) || Object.entries(envOverrides).some(([key, value]) => !isAllowedPinnedEnvEntry(key, value))) {
+      throw new Error('Invalid Antigravity MCP environment overrides: only supported nonsecret bridge configuration may be supplied as literals.');
+    }
+  }
+  const portable = mcp.mcpServers[PLUGIN_NAME];
+  const pinnedEnv = { ...(portable.env ?? {}), ...(envOverrides ?? {}) };
+  if (stateDir !== undefined) {
+    if (typeof stateDir !== 'string' || !stateDir.trim() || stateDir.includes('${')) {
+      throw new Error('Invalid Antigravity stateDir override.');
+    }
+    pinnedEnv.MULTI_AGENT_BRIDGE_STATE_DIR = stateDir;
+  }
+  if (installRoot !== undefined) {
+    if (typeof installRoot !== 'string' || !installRoot.trim() || installRoot.includes('${')) {
+      throw new Error('Invalid Antigravity installRoot override.');
+    }
+    pinnedEnv.MULTI_AGENT_BRIDGE_INSTALL_ROOT = installRoot;
+  }
+  delete pinnedEnv.MULTI_AGENT_BRIDGE_CLIENT;
+  const agManifest = {
+    name: manifest.name,
+    displayName: manifest.extensions?.['com.openai']?.interface?.displayName ?? 'Multi-Agent Bridge',
+    version: manifest.version,
+    description: manifest.description,
+    ...(manifest.author !== undefined ? { author: manifest.author } : {}),
+    ...(manifest.homepage !== undefined ? { homepage: manifest.homepage } : {}),
+    ...(manifest.repository !== undefined ? { repository: manifest.repository } : {}),
+    logo: 'assets/bridge.svg',
+  };
+  return {
+    'plugin.json': agManifest,
+    'mcp_config.json': {
+      mcpServers: {
+        [PLUGIN_NAME]: {
+          command: portable.command,
+          args: ['${PLUGIN_ROOT}/scripts/mcp.mjs'],
+          env: {
+            MULTI_AGENT_BRIDGE_CLIENT: 'antigravity',
+            ...pinnedEnv,
+          },
+        },
+      },
+    },
+    'hooks.json': {
+      'multi-agent-bridge-caller': {
+        SessionStart: [
+          { type: 'command', command: 'node ./hooks/antigravity-caller.mjs', timeout: 10 },
+        ],
+        PreInvocation: [
+          { type: 'command', command: 'node ./hooks/antigravity-caller.mjs', timeout: 10 },
+        ],
+      },
+    },
+  };
+}
+
+/** Optional Antigravity sidecar definition placed in ~/.gemini/config/sidecars/multi-agent-bridge-host/sidecar.json. */
+export function antigravitySidecarConfig({ installRoot } = {}) {
+  if (typeof installRoot !== 'string' || !installRoot.trim() || (!path.isAbsolute(installRoot) && !/^[A-Za-z]:[\\/]/.test(installRoot))) {
+    throw new Error('antigravitySidecarConfig requires an absolute installRoot path.');
+  }
+  const posixInstallRoot = installRoot.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
+  return {
+    command: 'node',
+    args: [`${posixInstallRoot}/scripts/antigravity-host.mjs`],
+    restart_policy: 'always',
+    display_name: 'Multi-Agent Bridge Host',
+    description: 'Keeps a local authenticated loopback host proxy running so Claude Code and Codex can list and message live Antigravity conversations.',
   };
 }
 

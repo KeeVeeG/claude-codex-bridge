@@ -1,12 +1,12 @@
 {
   "name": "keeveeg",
-  "interface": { "displayName": "Claude–Codex Bridge" },
+  "interface": { "displayName": "Multi-Agent Bridge" },
   "plugins": [
     {
-      "name": "bridge-claude-codex",
+      "name": "multi-agent-bridge",
       "source": {
         "source": "git-subdir",
-        "url": "https://github.com/KeeVeeG/claude-codex-bridge.git",
+        "url": "https://github.com/KeeVeeG/multi-agent-bridge.git",
         "path": "./compatibility/native",
         "ref": "main"
       },

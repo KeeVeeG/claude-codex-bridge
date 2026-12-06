@@ -4,13 +4,13 @@
 
 These steps require a Git source checkout, not an extracted plugin. Edit release identity, version, and presentation in root `plugin.json`, and the portable stdio entry in root `mcp.json`. Run `npm run manifests:sync` once to update `package.json`, the native adapters, and `compatibility/native/`, including after a version change. Commit the generated tree with the source changes: the Git marketplaces install it from `main`, which a release reaches only through the gates below. Keep the release MCP environment empty; check, sync and package reject local overrides. For a private install, set the local configuration at install time instead.
 
-The plugin identity and skill namespace are `bridge-claude-codex`; the npm package and archive identity remain `claude-codex-bridge`. The native deployment stores its portable inputs in `config/plugin-source.json` and `config/mcp-source.json` so portable discovery does not change what Codex loads. It retains Codex's native `env_vars`; Claude uses a plugin-only inline server definition with supported nonsecret environment references, not a project `.mcp.json`. The installer stamps the staged version in all manifests and in the Claude launch arguments so an applied interactive reload sees a configuration change.
+The plugin identity, skill namespace, npm package name, and release archive identity are all `multi-agent-bridge`. The native deployment stores its portable inputs in `config/plugin-source.json` and `config/mcp-source.json` so portable discovery does not change what Codex loads. It retains Codex's native `env_vars`; Claude uses a plugin-only inline server definition with supported nonsecret environment references, not a project `.mcp.json`. For Google Antigravity, `scripts/manifests.mjs` exports `antigravityPluginFiles()` and `antigravitySidecarConfig()`, which `scripts/install.mjs` uses to generate `~/.gemini/config/plugins/multi-agent-bridge/` (`plugin.json`, `mcp_config.json`, root `hooks.json`) and `~/.gemini/config/sidecars/multi-agent-bridge-host/sidecar.json` without editing `config.json`. The installer stamps the staged Claude/Codex version in their manifests and Claude launch arguments so an applied interactive reload sees a configuration change.
 
 Agent Plugins 1.0 cannot express native `env_vars`. The separate portable archive uses `${PLUGIN_ROOT}` and still requires a host that supplies the native application context. It does not replace the default native deployment.
 
 ## Validate the candidate
 
-The Git marketplaces install the generated runtime from `main`, so a commit there is already a release. Prepare the release as a candidate commit on `dev`: the version bump, the synchronized generated runtime and the release notes. Pushing `dev` runs CI, which tests and packages on Windows and macOS across Node.js 20, 22, 24 and 26; a candidate with failing CI is not published. Nothing reaches `main` or a tag until every gate below passes on that exact commit.
+The Git marketplaces install the generated runtime from `main`, so a commit there is already a release. Prepare the release as a candidate commit on a feature/release branch: the version bump, the synchronized generated runtime and the release notes. Pushing runs CI, which tests and packages on Windows and macOS across Node.js 20, 22, 24 and 26; a candidate with failing CI is not published. Nothing reaches `main` or a tag until every gate below passes on that exact commit.
 
 Run the gates in a fresh, clean checkout of the candidate so the tested tree and the uploaded assets cannot come from different revisions. On Windows PowerShell, for example:
 
@@ -40,16 +40,11 @@ claude plugin validate dist/marketplace
 if ($LASTEXITCODE -ne 0) { throw 'Claude marketplace validation failed' }
 ```
 
-Then run the two Windows checks against the released 1.0.6. Export the pinned Git tag `v1.0.6` into an empty disposable directory (`git archive v1.0.6 --output=bridge-106.tar`, then extract that archive there).
-
-- **Released writer:** `node test/released-writer.mjs <export-directory>`. It requires the real-writer test to pass and rejects a skipped test or the wrong version. The ordinary suite without the export does not cover the released writer.
-- **Packaged upgrade:** `node test/packaged-upgrade.mjs "dist/claude-codex-bridge-$version.zip" <export-directory>`. In a disposable profile it installs 1.0.6 into both clients with the real `claude.exe` and Codex CLIs, upgrades with the packaged ZIP's installer, and requires both clients to have the bridge turned on. It then starts the server each client resolves (Claude's listed definition, in place from the stage folder or from its cached copy as Claude reports; Codex's cached copy) and requires the packaged version at `initialize` and the packaged panel resource. It does not use or change your own profile.
-
 The packager writes these artifacts under `dist/`:
 
-- `claude-codex-bridge-<version>.zip`: the native compatibility plugin and local installer for Windows or the configured macOS SSH workflow.
-- `claude-codex-bridge-marketplace-<version>.zip`: a self-contained marketplace for both applications.
-- `claude-codex-bridge-portable-<version>.zip`: the Agent Plugins 1.0 package for hosts that provide the required native application context.
+- `multi-agent-bridge-<version>.zip`: the native compatibility plugin and local installer (Claude Code, Codex, and Google Antigravity) for Windows or the macOS workflow.
+- `multi-agent-bridge-marketplace-<version>.zip`: a self-contained marketplace for Claude Code and Codex.
+- `multi-agent-bridge-portable-<version>.zip`: the Agent Plugins 1.0 package for hosts that provide the required native application context.
 - `marketplace/`: the same marketplace unpacked for inspection.
 - `SHA256SUMS`: SHA-256 checksums for all three archives.
 
@@ -80,35 +75,35 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not verify the published tag on origin' 
 if (($remoteTag -split "`t")[0] -ne $candidate) { throw 'The remote tag does not point to the candidate' }
 ```
 
-From the same verified checkout, upload the three ZIPs and checksum file from the build the gates checked. Start the release notes with `# Bridge X.Y.Z`, using the version without the leading `v`. Give the GitHub release a separate title in the form `vX.Y.Z — User-visible change`.
+From the same verified checkout, upload the three ZIPs and checksum file from the build the gates checked. Start the release notes with `# Multi-Agent Bridge X.Y.Z`, using the version without the leading `v`. Give the GitHub release a separate title in the form `vX.Y.Z — User-visible change`.
 
 ```powershell
 $notesFile = "docs/releases/$tag.md"
 $releaseTitle = "$tag — <short description of this release’s main change>" # Replace the text in angle brackets.
 gh release create $tag `
-  "dist/claude-codex-bridge-$version.zip" `
-  "dist/claude-codex-bridge-marketplace-$version.zip" `
-  "dist/claude-codex-bridge-portable-$version.zip" `
+  "dist/multi-agent-bridge-$version.zip" `
+  "dist/multi-agent-bridge-marketplace-$version.zip" `
+  "dist/multi-agent-bridge-portable-$version.zip" `
   dist/SHA256SUMS `
   --verify-tag --title $releaseTitle --notes-file $notesFile
 ```
 
-Do not commit `dist/`. If the tag or release already exists, confirm it points to the intended commit and inspect its assets before replacing anything.
+Do not commit `dist/`. If the tag or release already exists, confirm it points to the intended commit and inspect its assets before replacing anything. See [GITHUB_METADATA.md](GITHUB_METADATA.md) for the manual repository rename, About description, and Topics commands.
 
 ## Local marketplace
 
 ```powershell
 claude plugin marketplace add ./dist/marketplace
-claude plugin install bridge-claude-codex@keeveeg --scope user --json
+claude plugin install multi-agent-bridge@keeveeg --scope user --json
 codex plugin marketplace add ./dist/marketplace
-codex plugin add bridge-claude-codex@keeveeg --json
+codex plugin add multi-agent-bridge@keeveeg --json
 ```
 
-The generated catalogs use `./plugins/bridge-claude-codex`. Keep that directory and both catalogs together.
+The generated catalogs use `./plugins/multi-agent-bridge`. Keep that directory and both catalogs together.
 
 ## Git marketplace
 
-See [Installation](../README.md#installation) for the Git marketplace commands. The Git catalog is named `keeveeg`. Both source catalogs select the generated `compatibility/native/` directory; Codex uses a Git subdirectory source. The local installer's separate Claude catalog is named `claude-codex-local`.
+See [Installation](../README.md#installation) for the Git marketplace commands. The Git catalog is named `keeveeg`. Both source catalogs select the generated `compatibility/native/` directory; Codex uses a Git subdirectory source. The local installer's separate Claude catalog is named `multi-agent-local`.
 
 ## Directory submission references
 

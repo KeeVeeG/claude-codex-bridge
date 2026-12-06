@@ -21,9 +21,12 @@ import { openDaemon, listTerminalThreads, readDaemonVersions, readTerminalThread
   queueToTerminalThread, queueRefusal, queueTargetRefusal, TerminalNotLoadedError, DaemonUnavailableError, NOT_RUNNING_MESSAGE, ABNORMAL_CLOSE } from './codex-daemon.mjs';
 import { codexPeerContent, collaboratorNotice, quoted } from './codex-peer.mjs';
 import { validateSshHostAlias } from './codex-ssh.mjs';
+import { validateAntigravityMessageArgs } from './antigravity-binary.mjs';
+import { hasAntigravityCallerMetadata, resolveAntigravityCaller } from './antigravity-caller.mjs';
+import { listAntigravityConversations, getAntigravityConversation, sendToAntigravity, probeAntigravityHost } from './antigravity-host.mjs';
 
 /** Result metadata key for the panel's full catalog; MCP hosts give `_meta` to the UI, not the model. */
-export const PANEL_CATALOG = 'bridge-claude-codex/catalog';
+export const PANEL_CATALOG = 'multi-agent-bridge/catalog';
 // Only these fixed diagnostics can cross from private catalog metadata to the public v6 result.
 const publicCatalogWarnings = new Set([
   'Some Claude custom title metadata was unreadable or unsafe; a fallback title is shown.',
@@ -66,19 +69,20 @@ function settings(context) {
   const env = context.env || process.env;
   return { env, sshSpawn: context.sshSpawn, platform: context.platform ?? process.platform,
     stateDir: context.stateDir || defaultStateDir({ env }),
-    registryDir: context.registryDir || env.CLAUDE_CODEX_BRIDGE_REGISTRY_DIR ||
+    registryDir: context.registryDir || env.MULTI_AGENT_BRIDGE_REGISTRY_DIR ||
       (env.CLAUDE_CONFIG_DIR ? path.join(env.CLAUDE_CONFIG_DIR, 'sessions') : undefined),
     daemon: context.daemon,
     daemonVersion: context.daemonVersion,
     desktop: context.desktop,
     queue: context.queue,
+    antigravity: context.antigravity,
   };
 }
 
 function sshHost(config) {
   if (config.platform !== 'darwin') return null;
-  if (!config.env.CLAUDE_CODEX_BRIDGE_SSH_HOST) throw failure('No SSH route is configured on macOS. Set CLAUDE_CODEX_BRIDGE_SSH_HOST to the intended SSH alias.', 'setup_incomplete');
-  return { sshHostAlias: validateSshHostAlias(config.env.CLAUDE_CODEX_BRIDGE_SSH_HOST),
+  if (!config.env.MULTI_AGENT_BRIDGE_SSH_HOST) throw failure('No SSH route is configured on macOS. Set MULTI_AGENT_BRIDGE_SSH_HOST to the intended SSH alias.', 'setup_incomplete');
+  return { sshHostAlias: validateSshHostAlias(config.env.MULTI_AGENT_BRIDGE_SSH_HOST),
     ...(config.sshSpawn ? { spawnImpl: config.sshSpawn } : {}) };
 }
 
@@ -161,7 +165,11 @@ export function hasCodexCallerMetadata(meta) {
 // An inherited pipe or startup thread ID is a diagnostic hint only. Neither identifies the conversation.
 const missingCodexContext = 'No per-call Codex task context or verified Claude Code parent identifies this call. Open the bridge in the intended conversation and run the tool there.';
 const codexHint = env => !env.CLAUDE_CODE_MESSAGING_SOCKET && Boolean(env.CODEX_APP_TOOLS_PIPE_PATH || env.CODEX_THREAD_ID);
-async function identifyCaller(context, config) {
+const antigravityHint = env => !env.CLAUDE_CODE_MESSAGING_SOCKET && Boolean(
+  env.ANTIGRAVITY_CONVERSATION_ID || env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity' ||
+  (env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN),
+);
+async function identifyCaller(context, config, toolCallInfo) {
   const meta = context.metadata || {};
   const hasCodexMetadata = hasCodexCallerMetadata(meta);
   const notClaude = !config.env.CLAUDE_CODE_MESSAGING_SOCKET;
@@ -173,6 +181,18 @@ async function identifyCaller(context, config) {
     // The host supplies identity per call. Historical originator/source fields and
     // daemon availability cannot verify which client currently owns this caller.
     return { kind: 'codex', transport: 'terminal', threadId };
+  }
+  if (notClaude && (hasAntigravityCallerMetadata(meta) || antigravityHint(config.env))) {
+    return resolveAntigravityCaller({
+      metadata: meta,
+      env: config.env,
+      stateDir: config.stateDir,
+      toolName: toolCallInfo?.name,
+      args: toolCallInfo?.args,
+      signal: context.signal,
+      antigravity: config.antigravity,
+      verify: Boolean(toolCallInfo?.verify),
+    });
   }
   const endpoint = await resolveClaudeCaller({ registryDir: config.registryDir, parentPid: context.parentPid ?? process.ppid,
     socketPath: config.env.CLAUDE_CODE_MESSAGING_SOCKET, signal: context.signal, probe: context.processProbe }).catch(error => {
@@ -189,8 +209,8 @@ async function identifyCaller(context, config) {
   return { kind: 'claude', endpoint };
 }
 
-async function caller(context, config, { publish = false } = {}) {
-  const who = await identifyCaller(context, config);
+async function caller(context, config, { publish = false, toolCallInfo } = {}) {
+  const who = await identifyCaller(context, config, toolCallInfo);
   // Catalog and history are read-only. Ordinary sends publish only after their replay lookup;
   // an explicit notice retry can publish here. Terminal callers have no endpoint to publish.
   if (publish && who.kind === 'codex' && who.transport === 'desktop') {
@@ -204,21 +224,24 @@ function publicThread({ thread_id, title = '', status = 'unknown', cwd = '', hos
 }
 
 function sender(who) {
-  return who.kind === 'codex'
-    ? { kind: 'codex', id: who.threadId }
-    : { kind: 'claude', id: who.endpoint.sessionId };
+  if (who.kind === 'codex') return { kind: 'codex', id: who.threadId };
+  if (who.kind === 'antigravity') return { kind: 'antigravity', id: who.conversationId };
+  return { kind: 'claude', id: who.endpoint.sessionId };
 }
 
-function senderLabel(id) {
+function senderLabel(who, id) {
   // Claude's native `from` field is a short, single-line display label. The
   // message notice below carries the complete, escaped reply address.
-  return `Codex task ${quoted(id).slice(1, -1).slice(0, 180)}`;
+  const prefix = who.kind === 'antigravity' ? 'Antigravity conversation' : 'Codex task';
+  return `${prefix} ${quoted(id).slice(1, -1).slice(0, 180)}`;
 }
 
 function senderLedgerId(who) {
-  // Preserve existing Codex task ledgers. Prefix Claude IDs so their ledgers
+  // Preserve existing Codex task ledgers. Prefix Claude and Antigravity IDs so their ledgers
   // cannot collide with a Codex task or depend on a prior one-to-one pairing.
-  return who.kind === 'codex' ? who.threadId : `claude:${who.endpoint.sessionId}`;
+  if (who.kind === 'codex') return who.threadId;
+  if (who.kind === 'antigravity') return `antigravity:${who.conversationId}`;
+  return `claude:${who.endpoint.sessionId}`;
 }
 
 function senderLedger(who, config, signal) {
@@ -438,7 +461,7 @@ async function doctorCodexChecks(config, who, signal) {
     try { ssh = sshHost(config); } catch {
       // macOS reaches Codex only through the configured alias; no local transport is a fallback (S01).
       add('codex_registry', 'fail', 'No valid Codex SSH alias is configured on macOS.', 'setup_incomplete');
-      if (outbound) diagnosis = { reason: 'setup_incomplete', next_action: 'Set CLAUDE_CODEX_BRIDGE_SSH_HOST to a valid SSH configuration alias.' };
+      if (outbound) diagnosis = { reason: 'setup_incomplete', next_action: 'Set MULTI_AGENT_BRIDGE_SSH_HOST to a valid SSH configuration alias.' };
       return { checks, ...found, diagnosis };
     }
     add('codex_registry', 'pass', 'The configured SSH route does not use the local Desktop registry or daemon.');
@@ -578,6 +601,45 @@ async function doctorClaudeChecks(context, config, who, callerProbeError, signal
   return { checks, inboxAvailable, diagnosis };
 }
 
+async function doctorAntigravityChecks(config, who, signal) {
+  const checks = [];
+  const add = (name, status, detail, reason) => checks.push({ name, status, detail, ...(status === 'pass' ? {} : { reason }) });
+  const probe = await probeAntigravityHost({ stateDir: config.stateDir, env: config.env, signal, antigravity: config.antigravity });
+  const agCaller = who?.kind === 'antigravity';
+  const hostReason = probe.reason ?? 'route_unavailable';
+  const hostStatus = probe.reachable ? 'pass'
+    : hostReason === 'state_unavailable' ? 'fail'
+    : hostReason === 'route_unverified' ? 'warning'
+    : agCaller ? 'fail' : 'warning';
+  add('antigravity_host', hostStatus, probe.reachable
+    ? (probe.mode === 'direct'
+      ? 'Antigravity Language Server is directly reachable.'
+      : 'A registered Antigravity host accepts local connections and reaches the Language Server.')
+    : probe.detail, hostReason);
+  add('antigravity_binary', probe.binaryAvailable ? 'pass' : (agCaller ? 'fail' : 'warning'),
+    probe.binaryAvailable
+      ? 'The Antigravity CLI executable (agy/agentapi) is available.'
+      : 'The Antigravity CLI executable (agy/agentapi) was not found.',
+    'route_unavailable');
+  let diagnosis;
+  if (agCaller) {
+    if (!probe.reachable) {
+      diagnosis = {
+        reason: hostReason,
+        next_action: hostReason === 'state_unavailable'
+          ? 'Check the shared state directory and its saved Antigravity host records.'
+          : 'Start an Antigravity session with the bridge enabled or run the Antigravity host sidecar.',
+      };
+    } else if (!probe.binaryAvailable) {
+      diagnosis = {
+        reason: 'route_unavailable',
+        next_action: 'Install the Antigravity CLI (agy/agentapi) or set MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN.',
+      };
+    }
+  }
+  return { checks, reachable: Boolean(probe.reachable), binaryAvailable: Boolean(probe.binaryAvailable), diagnosis };
+}
+
 /** Diagnose local configuration and transports, registering only verified Desktop
  * callers. Never send prompts or return credentials and local addresses.
  */
@@ -603,21 +665,25 @@ async function bridgeDoctor(context, config) {
   const migrationWarning = stateDirectoryWarning(config.stateDir);
   if (migrationWarning) add('state_migration', 'warning', migrationWarning, 'setup_incomplete');
   for (const warning of legacyEnvironmentWarnings(config.env)) add('legacy_environment', 'warning', warning, 'setup_incomplete');
+  let hasAgMeta = false;
+  try { hasAgMeta = hasAntigravityCallerMetadata(context.metadata); } catch { hasAgMeta = true; }
   let application = config.env.CLAUDE_CODE_MESSAGING_SOCKET ? 'claude'
-    : config.env.CODEX_APP_TOOLS_PIPE_PATH ? 'codex' : 'unknown';
+    : config.env.CODEX_APP_TOOLS_PIPE_PATH ? 'codex'
+    : (hasAgMeta || antigravityHint(config.env)) ? 'antigravity' : 'unknown';
   let who;
   let callerProbeError;
   let callerDiagnosis;
   const callerBudget = startCall({ cancelSignal: signal, deadlineMs: Math.min(DOCTOR_BUDGETS.callerMs, remainingMs(signal)) });
   try {
-    who = await identifyCaller({ ...context, signal: callerBudget.signal }, config);
+    who = await identifyCaller({ ...context, signal: callerBudget.signal }, config, { name: 'bridge_doctor', args: {}, verify: false });
     application = who.kind;
     add('caller', 'pass', 'The calling conversation has a verified runtime identity.');
   } catch (error) {
     throwIfStopped(signal);
     if (error.reason === 'caller_unverified' || error.code === 'BRIDGE_DEADLINE') {
+      if (error.application) application = error.application;
       const ambiguous = codexHint(config.env) && !hasCodexCallerMetadata(context.metadata);
-      if (!ambiguous) application = 'claude';
+      if (!ambiguous && !error.application && application !== 'antigravity') application = 'claude';
       callerProbeError = error.reason === 'caller_unverified' ? error
         : failure(ambiguous ? missingCodexContext : 'Could not verify this Claude Code conversation within the diagnostic time budget. Retry the same call.', 'caller_unverified');
       add('caller', 'warning', callerProbeError.message, 'caller_unverified');
@@ -629,6 +695,8 @@ async function bridgeDoctor(context, config) {
         ? 'No caller identity is available. Run this tool from the intended Claude Code or Codex conversation.'
         : application === 'codex'
         ? 'This call has no valid Codex task context. Run the tool from an open Codex task with the bridge enabled.'
+        : application === 'antigravity'
+        ? 'The calling Antigravity conversation could not be verified. Check Antigravity hooks or conversation metadata.'
         : 'The direct Claude parent session could not be verified. Open the bridge in the intended Claude Code session.',
       REASONS[error.reason] ? error.reason : 'caller_invalid');
       const next_action = error.missingTaskContext ? 'Run bridge_doctor from the intended open conversation with the bridge enabled.' : {
@@ -674,22 +742,48 @@ async function bridgeDoctor(context, config) {
       add('codex_registration', busy ? 'warning' : 'fail', 'The verified Codex Desktop task could not be registered.', busy ? 'state_busy' : 'state_unavailable');
     }
   }
-  const [permissions, codex, claude] = await Promise.all([privacy, doctorCodexChecks(config, who, signal),
-    doctorClaudeChecks(context, config, who, callerProbeError, signal)]);
+  const antigravityRelevant = who?.kind === 'antigravity' || application === 'antigravity' ||
+    Boolean(config.env.ANTIGRAVITY_LS_ADDRESS) || config.env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity' ||
+    Boolean(config.antigravity) || fs.existsSync(path.join(path.resolve(config.stateDir), 'antigravity-host.json'));
+  const [permissions, codex, claude, antigravity] = await Promise.all([
+    privacy,
+    doctorCodexChecks(config, who, signal),
+    doctorClaudeChecks(context, config, who, callerProbeError, signal),
+    antigravityRelevant ? doctorAntigravityChecks(config, who, signal) : Promise.resolve(null),
+  ]);
   if (registrationError && (registrationError.reason === 'state_unavailable' ||
       ['EACCES', 'EROFS', 'ENOSPC', 'EDQUOT'].includes(registrationError.code) ||
       codex.checks.some(check => check.name === 'codex_registry' && check.reason === 'state_unavailable'))) {
     stateDiagnosis ??= { reason: 'state_unavailable', next_action: 'Check the shared state directory and its saved Codex Desktop endpoint records.' };
   }
   if (permissions) checks.splice(privacyAt, 0, { name: 'state_permissions', status: 'warning', detail: permissions, reason: 'setup_incomplete' });
-  checks.push(...codex.checks, ...claude.checks);
-  const outbound = who?.kind === 'claude' ? codex : who?.kind === 'codex' ? claude : undefined;
-  const diagnosis = stateDiagnosis ?? callerDiagnosis ?? outbound?.diagnosis;
-  // Keep the 1.0 overall readiness contract. A caller-specific diagnosis is additive,
-  // not a new meaning for ready, and a false result need not block a one-way send.
-  const ready = Boolean(who) && !registrationError && (codex.acceptedContext || (codex.daemonReachable && codex.terminalSessions > 0)) &&
-    claude.inboxAvailable && checks.every(check => check.status !== 'fail');
-  const client = who?.kind === 'claude' ? who.endpoint.entrypoint : who?.kind === 'codex' ? `codex-${who.transport}` : 'unknown';
+  const codexReachable = codex.acceptedContext || (codex.daemonReachable && codex.terminalSessions > 0);
+  const claudeReachable = claude.inboxAvailable;
+  const codexChecks = who?.kind === 'antigravity' && claudeReachable && !codexReachable
+    ? codex.checks.map(check => (check.status === 'fail' && check.reason !== 'state_unavailable' ? { ...check, status: 'warning' } : check))
+    : codex.checks;
+  const claudeChecks = who?.kind === 'antigravity' && codexReachable && !claudeReachable
+    ? claude.checks.map(check => (check.status === 'fail' && check.reason !== 'state_unavailable' ? { ...check, status: 'warning' } : check))
+    : claude.checks;
+  checks.push(...codexChecks, ...claudeChecks, ...(antigravity ? antigravity.checks : []));
+  const outboundDiagnosis = who?.kind === 'claude' ? codex.diagnosis
+    : who?.kind === 'codex' ? claude.diagnosis
+    : who?.kind === 'antigravity'
+      ? (antigravity?.diagnosis ?? (!claudeReachable && !codexReachable
+        ? { reason: 'route_unavailable', next_action: 'Start a live Claude Code session or Codex task so Antigravity has a reachable peer.' }
+        : undefined))
+      : undefined;
+  const diagnosis = stateDiagnosis ?? callerDiagnosis ?? outboundDiagnosis;
+  // Keep the 1.0 overall readiness contract for Claude/Codex callers. Antigravity requires
+  // its own host+binary and at least one reachable peer side (Claude or Codex).
+  const ready = who?.kind === 'antigravity'
+    ? Boolean(antigravity?.reachable) && Boolean(antigravity?.binaryAvailable) && (claudeReachable || codexReachable) &&
+      checks.every(check => check.status !== 'fail')
+    : Boolean(who) && !registrationError && codexReachable && claudeReachable &&
+      checks.every(check => check.status !== 'fail');
+  const client = who?.kind === 'claude' ? who.endpoint.entrypoint
+    : who?.kind === 'codex' ? `codex-${who.transport}`
+    : who?.kind === 'antigravity' ? 'antigravity' : 'unknown';
   return { application, ready, checks: checks.map(({ reason, ...check }) => check), issues: issuesOf(checks),
     ...(diagnosis ? { diagnosis } : {}), ...(context.pluginUpdate ? { client } : {}) };
 }
@@ -726,10 +820,217 @@ function replay(record) {
   throw Object.assign(new Error(text), { reason, outcome: outcome(reason, { record }) });
 }
 
-async function sendMessage(name, args, context, config, who) {
+const PROVIDERS = Object.assign(Object.create(null), {
+  claude: {
+    maxListLimit: 100,
+    async list({ args, context, config }) {
+      const list = await verifiedClaudeSessions({ registryDir: config.registryDir, signal: context.signal, probe: context.processProbe });
+      // Rows are verified inboxes only. A registration replaced by a restart is routine, not incompleteness.
+      const issues = list.issues.filter(item => item.reason !== 'target_changed');
+      const mapped = list.sessions.map(({ sessionId, name: title, cwd, entrypoint, status }) => ({
+        id: sessionId, app: 'claude', title, status, cwd, entrypoint,
+      }));
+      const conversations = args.limit === undefined ? mapped : mapped.slice(0, args.limit);
+      return { app: 'claude', conversations, warnings: [], ...(issues.length ? { issues } : {}) };
+    },
+    prepareTarget(args) {
+      if (typeof args.target_id !== 'string' || !args.target_id.trim()) {
+        throw failure('An explicit Claude session ID is required.', 'invalid_argument');
+      }
+      return { to: { kind: 'claude', id: args.target_id }, draftExtra: {} };
+    },
+    async preflight({ route, context, config, signal }) {
+      const endpoint = await resolveClaudeSession(route.to.id, { registryDir: config.registryDir, signal, probe: context.processProbe });
+      return { endpoint };
+    },
+    async dispatch({ prepared, route, messageId, message, who, context, config, signal }) {
+      const source = context.manual === true ? 'User sent from Codex Desktop task'
+        : who.kind === 'antigravity' ? 'From Antigravity conversation'
+        : who.transport === 'terminal' ? 'From Codex terminal session' : 'From Codex Desktop task';
+      // A terminal/queue return path on Windows is explicit. Neither a carrier nor a matching ID
+      // identifies the caller's host across SSH; do not invent a local or remote return address.
+      const hint = context.manual === true || who.kind === 'antigravity' ? '' : config.platform === 'darwin' ? '; reply host unverified'
+        : who.transport === 'terminal' && config.platform === 'win32' ? '; reply transport unverified' : '';
+      const notice = collaboratorNotice(`[${source} ${quoted(route.from.id)}; bridge message ${quoted(messageId)}${hint}]`, message,
+        context.manual === true ? 'human' : 'peer');
+      return sendToClaude({ ...prepared.endpoint, message: notice, senderName: senderLabel(who, route.from.id),
+        stateDir: config.stateDir, signal, probe: context.processProbe });
+    },
+  },
+  codex: {
+    maxListLimit: MAX_CODEX_CHAT_LIMIT,
+    async list({ args, context, config }) {
+      const who = await caller(context, config, { publish: false, toolCallInfo: { name: 'list_conversations', args, verify: false } });
+      const res = await listCodexThreads(args, context, config, who);
+      const conversations = res.threads.map(({ thread_id, title, status, cwd, source, host_id }) => ({
+        id: thread_id, app: 'codex', title, status, cwd, source, host_id,
+      }));
+      return { app: 'codex', conversations, warnings: res.warnings, ...(res.issues.length ? { issues: res.issues } : {}) };
+    },
+    prepareTarget(args, config) {
+      if (typeof args.target_id !== 'string' || !args.target_id.trim()) {
+        throw failure('An explicit Codex thread ID is required.', 'invalid_argument');
+      }
+      const targetThreadId = normalizeCodexThreadId(args.target_id);
+      const ssh = sshHost(config);
+      const transport = args.transport ?? 'auto';
+      if (ssh && !['auto', 'ssh'].includes(transport)) {
+        throw failure('This bridge is pinned to the configured SSH host. Use auto or ssh transport; local Desktop and terminal routes are not selected from this configuration.', 'invalid_argument');
+      }
+      if (!ssh && transport === 'ssh') {
+        throw failure('SSH delivery requires MULTI_AGENT_BRIDGE_SSH_HOST on macOS.', 'invalid_argument');
+      }
+      return {
+        to: { kind: 'codex', id: targetThreadId, ...(ssh ? { host_id: `ssh:${ssh.sshHostAlias}` } : {}) },
+        draftExtra: { requestedTransport: transport },
+        ssh,
+        transport,
+      };
+    },
+    async preflight({ target, route, messageId, message, who, config, signal, held }) {
+      const terminalTarget = !target.ssh ? await resolveTerminalTarget(route.to.id, target.transport, config, signal, held) : false;
+      const desktop = !target.ssh && !terminalTarget
+        ? await desktopRoute(who, config, signal, { targetId: route.to.id, limit: MAX_CODEX_CHAT_LIMIT }) : null;
+      const host = target.ssh || desktop?.host || null;
+      const peerText = terminalTarget || target.ssh
+        ? codexPeerContent({ fromKind: route.from.kind, fromId: route.from.id, bridgeMessageId: messageId, body: message, remote: Boolean(target.ssh) })
+        : undefined;
+      // Refuse before recordMessage reserves the ID, so a message that can never be sent does not spend it as failed.
+      const targetRefused = terminalTarget?.queueRoute && queueTargetRefusal(route.to.id);
+      if (targetRefused) throw failure(targetRefused, 'invalid_argument');
+      const queueRefused = terminalTarget?.queueRoute ? queueRefusal(peerText) : null;
+      if (queueRefused) throw queueRefused;
+      return { terminalTarget, desktop, host, ssh: target.ssh, peerText };
+    },
+    async dispatch({ prepared, route, messageId, message, who, config, signal, held }) {
+      const { terminalTarget, desktop, host, ssh, peerText } = prepared;
+      if (terminalTarget) {
+        let sent;
+        try {
+          if (terminalTarget.queueOnly) throw new TerminalNotLoadedError('The daemon is unavailable for this explicit terminal route.');
+          const plan = await terminalPlan(held, config, route.to.id, signal);
+          sent = await submitAppServerInput(held.connection, { ...plan, text: peerText, messageId, signal });
+        } catch (error) {
+          // Thrown before anything is written, so the queue fallback can never double-deliver. An explicit
+          // terminal route also queues when the daemon went away before the input was written (Q03).
+          const unwritten = error instanceof TerminalNotLoadedError ||
+            (terminalTarget.allowQueue && error instanceof DaemonUnavailableError && !error.deliveryUnknown);
+          if (!unwritten) throw error;
+          if (!terminalTarget.allowQueue) throw failure(`The selected Codex session left the daemon before sending. No message was sent. ${explicitRouteAdvice}`, 'target_unavailable', { retry: 'new_id' });
+          sent = await queueToTerminalThread({ threadId: route.to.id, text: peerText, env: config.env, signal,
+            ...(config.queue ?? {}) });
+        }
+        return { status: 'written', method: sent.method, ...(sent.turnId ? { turn_id: sent.turnId } : {}),
+          ...(sent.queueId ? { queue_id: sent.queueId } : {}), acknowledged: false };
+      }
+      if (ssh) {
+        const delivered = await sendToCodex({ ...ssh, threadId: route.to.id, message: peerText, messageId, signal });
+        return { ...delivered, host_id: route.to.host_id };
+      }
+      let fromHeader;
+      if (who.kind === 'antigravity') {
+        fromHeader = `[From Antigravity conversation ${quoted(route.from.id)}; bridge message ${quoted(messageId)}]`;
+      } else {
+        const entrypoint = who.endpoint.entrypoint;
+        const client = ['claude-desktop', 'claude-desktop-3p'].includes(entrypoint)
+          ? 'Claude Desktop' : entrypoint === 'claude-vscode' ? 'Claude Code VS Code' : 'Claude Code CLI';
+        fromHeader = `[From ${client} session ${quoted(route.from.id)}; bridge message ${quoted(messageId)}]`;
+      }
+      const notice = collaboratorNotice(fromHeader, message);
+      try {
+        await sendToCodex({ pipePath: host.pipePath, contextThreadId: host.threadId, catalog: desktop.catalog,
+          threadId: route.to.id, message: notice, signal });
+      } catch (error) {
+        // A reused context may belong to a task removed since; prove it again before the next send.
+        if (acceptedContexts.get(host.pipePath) === host.threadId) acceptedContexts.delete(host.pipePath);
+        throw error;
+      }
+    },
+  },
+  antigravity: {
+    maxListLimit: 100,
+    async list({ args, context, config }) {
+      const limit = args.limit ?? 20;
+      const res = await listAntigravityConversations({
+        stateDir: config.stateDir,
+        env: config.env,
+        limit,
+        signal: context.signal,
+        antigravity: config.antigravity,
+      });
+      const issues = Array.isArray(res.issues) ? res.issues : [];
+      const conversations = (res.conversations ?? []).map(({ conversation_id, title = '', status = 'unknown', project_id = '', updated_at = '' }) => ({
+        id: conversation_id, app: 'antigravity', title, status, cwd: '', project_id, updated_at,
+      }));
+      return { app: 'antigravity', conversations, warnings: res.warnings ?? [], ...(issues.length ? { issues } : {}) };
+    },
+    prepareTarget(args) {
+      if (typeof args.target_id !== 'string' || !args.target_id.trim() || /[\r\n\0]/.test(args.target_id) || args.target_id.startsWith('-')) {
+        throw failure('An explicit Antigravity conversation ID is required.', 'invalid_argument');
+      }
+      let targetConversationId;
+      try { targetConversationId = ownerId(args.target_id); }
+      catch { throw failure('Invalid Antigravity conversation ID.', 'invalid_argument'); }
+      return { to: { kind: 'antigravity', id: targetConversationId }, draftExtra: {} };
+    },
+    async preflight({ route, messageId, message, who, config, signal }) {
+      const antigravityText = codexPeerContent({ fromKind: who.kind, fromId: route.from.id, bridgeMessageId: messageId, body: message });
+      // Refuse overlong or NUL-containing bodies before recordMessage reserves the ID.
+      validateAntigravityMessageArgs(antigravityText, { platform: config.platform });
+      await getAntigravityConversation({
+        stateDir: config.stateDir,
+        env: config.env,
+        conversationId: route.to.id,
+        signal,
+        antigravity: config.antigravity,
+      });
+      return { antigravityText };
+    },
+    async dispatch({ prepared, route, who, config, signal }) {
+      const target = await getAntigravityConversation({
+        stateDir: config.stateDir,
+        env: config.env,
+        conversationId: route.to.id,
+        signal,
+        antigravity: config.antigravity,
+      });
+      beforeWrite(signal);
+      const sent = await sendToAntigravity({
+        stateDir: config.stateDir,
+        env: config.env,
+        conversationId: route.to.id,
+        title: `Bridge message from ${who.kind}`,
+        text: prepared.antigravityText,
+        signal,
+        antigravity: config.antigravity,
+      });
+      const targetStatus = sent?.targetStatus ?? target?.status ?? 'unknown';
+      return {
+        ...sent,
+        status: targetStatus === 'running' ? 'queued' : 'submitted',
+        target_status: targetStatus,
+      };
+    },
+  },
+});
+
+function providerOf(app) {
+  return typeof app === 'string' && Object.hasOwn(PROVIDERS, app) ? PROVIDERS[app] : null;
+}
+
+async function listConversations(args, context, config) {
+  const provider = providerOf(args.app);
+  if (!provider) throw failure('app must be "claude", "codex", or "antigravity".', 'invalid_argument');
+  if (args.limit !== undefined && (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > provider.maxListLimit)) {
+    throw failure(`limit must be an integer from 1 to ${provider.maxListLimit}${args.app === 'codex' ? ' for codex' : ''}.`, 'invalid_argument');
+  }
+  return provider.list({ args, context, config });
+}
+
+async function sendMessage(args, context, config, who) {
   // A loaded terminal thread's routing connection is kept for its send, and always closed here (O02).
   const held = { connection: null };
-  try { return await deliver(name, args, context, config, who, held); } finally { held.connection?.close(); }
+  try { return await deliver(args, context, config, who, held); } finally { held.connection?.close(); }
 }
 
 /** Repeat only the final read-only routing proof. Keep its connection for a single dispatch outside
@@ -777,26 +1078,22 @@ async function terminalPlan(held, config, threadId, signal) {
   }
 }
 
-async function deliver(name, args, context, config, who, held) {
+async function deliver(args, context, config, who, held) {
   const signal = context.signal;
-  if ((name === 'send_to_claude') !== (who.kind === 'codex')) {
-    throw failure(`Use ${who.kind === 'codex' ? 'send_to_claude' : 'send_to_codex'} from this application.`, 'wrong_tool');
+  const provider = providerOf(args.app);
+  if (!provider) throw failure('app must be "claude", "codex", or "antigravity".', 'invalid_argument');
+  if (args.transport !== undefined && args.app !== 'codex') {
+    throw failure('transport is only supported when app is "codex".', 'invalid_argument');
+  }
+  if (who.kind === args.app) {
+    throw failure(`Cannot send to the same application (${args.app}); choose a different target app.`, 'wrong_tool');
   }
   // Refuse malformed UTF-16 before a preflight, shadow or child CLI could reinterpret it as U+FFFD.
   if (typeof args.message !== 'string' || !args.message.isWellFormed()) throw failure('Message text must be valid Unicode. Correct it before sending.', 'invalid_argument');
-  const direction = who.kind === 'codex' ? 'to_claude' : 'to_codex';
-  if (direction === 'to_claude' && (typeof args.session_id !== 'string' || !args.session_id.trim())) {
-    throw failure('An explicit Claude session ID is required.', 'invalid_argument');
-  }
-  const targetThreadId = direction === 'to_codex' ? normalizeCodexThreadId(args.thread_id) : null;
-  const ssh = direction === 'to_codex' ? sshHost(config) : null;
-  const transport = args.transport ?? 'auto';
-  if (ssh && !['auto', 'ssh'].includes(transport)) throw failure('This bridge is pinned to the configured SSH host. Use auto or ssh transport; local Desktop and terminal routes are not selected from this configuration.', 'invalid_argument');
-  if (!ssh && direction === 'to_codex' && transport === 'ssh') throw failure('SSH delivery requires CLAUDE_CODEX_BRIDGE_SSH_HOST on macOS.', 'invalid_argument');
-  const route = { from: sender(who), to: direction === 'to_claude'
-    ? { kind: 'claude', id: args.session_id }
-    : { kind: 'codex', id: targetThreadId, ...(ssh ? { host_id: `ssh:${ssh.sshHostAlias}` } : {}) } };
-  const draft = { direction, message: args.message, route, manual: context.manual === true, ...(direction === 'to_codex' ? { requestedTransport: transport } : {}) };
+  const direction = `to_${args.app}`;
+  const target = provider.prepareTarget(args, config);
+  const route = { from: sender(who), to: target.to };
+  const draft = { direction, message: args.message, route, manual: context.manual === true, ...target.draftExtra };
   // One read answers an exact earlier attempt before any recipient check: its result does not depend on
   // whether the recipient is still open (C01, A06), reading it writes nothing (D04), and the same read
   // finds the sender's ledger for the reservation below (O04).
@@ -815,19 +1112,8 @@ async function deliver(name, args, context, config, who, held) {
   if (who.kind === 'codex' && who.transport === 'desktop') {
     await publishCodexHost({ signal: context.signal, stateDir: config.stateDir, pipePath: who.pipePath, threadId: who.threadId });
   }
-  const endpoint = direction === 'to_claude'
-    ? await resolveClaudeSession(args.session_id, { registryDir: config.registryDir, signal, probe: context.processProbe }) : null;
-  const terminalTarget = direction === 'to_codex' && !ssh ? await resolveTerminalTarget(targetThreadId, transport, config, signal, held) : false;
-  const desktop = direction === 'to_codex' && !ssh && !terminalTarget
-    ? await desktopRoute(who, config, signal, { targetId: targetThreadId, limit: MAX_CODEX_CHAT_LIMIT }) : null;
-  const host = ssh || desktop?.host || null;
   const messageId = args.message_id ?? crypto.randomUUID();
-  const peerText = terminalTarget || ssh ? codexPeerContent({ fromKind: 'claude', fromId: route.from.id, bridgeMessageId: messageId, body: args.message, remote: Boolean(ssh) }) : undefined;
-  // Refuse before recordMessage reserves the ID, so a message that can never be sent does not spend it as failed.
-  const targetRefused = terminalTarget?.queueRoute && queueTargetRefusal(targetThreadId);
-  if (targetRefused) throw failure(targetRefused, 'invalid_argument');
-  const queueRefused = terminalTarget?.queueRoute ? queueRefusal(peerText) : null;
-  if (queueRefused) throw queueRefused;
+  const prepared = await provider.preflight({ target, route, messageId, message: args.message, who, context, config, signal, held });
   throwIfStopped(signal);
   checkSettlementCapacity();
   const session = lookup.session ?? await senderLedger(who, config, signal);
@@ -839,52 +1125,7 @@ async function deliver(name, args, context, config, who, held) {
   let receipt;
   try {
     throwIfStopped(signal);
-    if (direction === 'to_claude') {
-      const source = context.manual === true ? 'User sent from Codex Desktop task'
-        : who.transport === 'terminal' ? 'From Codex terminal session' : 'From Codex Desktop task';
-      // A terminal/queue return path on Windows is explicit. Neither a carrier nor a matching ID
-      // identifies the caller's host across SSH; do not invent a local or remote return address.
-      const hint = context.manual === true ? '' : config.platform === 'darwin' ? '; reply host unverified'
-        : who.transport === 'terminal' && config.platform === 'win32' ? '; reply transport unverified' : '';
-      const notice = collaboratorNotice(`[${source} ${quoted(route.from.id)}; bridge message ${quoted(messageId)}${hint}]`, args.message,
-        context.manual === true ? 'human' : 'peer');
-      receipt = await sendToClaude({ ...endpoint, message: notice, senderName: senderLabel(route.from.id),
-        stateDir: config.stateDir, signal, probe: context.processProbe });
-    } else if (terminalTarget) {
-      let sent;
-      try {
-        if (terminalTarget.queueOnly) throw new TerminalNotLoadedError('The daemon is unavailable for this explicit terminal route.');
-        const plan = await terminalPlan(held, config, route.to.id, signal);
-        sent = await submitAppServerInput(held.connection, { ...plan, text: peerText, messageId, signal });
-      } catch (error) {
-        // Thrown before anything is written, so the queue fallback can never double-deliver. An explicit
-        // terminal route also queues when the daemon went away before the input was written (Q03).
-        const unwritten = error instanceof TerminalNotLoadedError ||
-          (terminalTarget.allowQueue && error instanceof DaemonUnavailableError && !error.deliveryUnknown);
-        if (!unwritten) throw error;
-        if (!terminalTarget.allowQueue) throw failure(`The selected Codex session left the daemon before sending. No message was sent. ${explicitRouteAdvice}`, 'target_unavailable', { retry: 'new_id' });
-        sent = await queueToTerminalThread({ threadId: route.to.id, text: peerText, env: config.env, signal,
-          ...(config.queue ?? {}) });
-      }
-      receipt = { status: 'written', method: sent.method, ...(sent.turnId ? { turn_id: sent.turnId } : {}),
-        ...(sent.queueId ? { queue_id: sent.queueId } : {}), acknowledged: false };
-    } else if (ssh) {
-      const delivered = await sendToCodex({ ...ssh, threadId: route.to.id, message: peerText, messageId, signal });
-      receipt = { ...delivered, host_id: route.to.host_id };
-    } else {
-      const entrypoint = who.endpoint.entrypoint;
-      const client = ['claude-desktop', 'claude-desktop-3p'].includes(entrypoint)
-        ? 'Claude Desktop' : entrypoint === 'claude-vscode' ? 'Claude Code VS Code' : 'Claude Code CLI';
-      const notice = collaboratorNotice(`[From ${client} session ${quoted(route.from.id)}; bridge message ${quoted(messageId)}]`, args.message);
-      try {
-        await sendToCodex({ pipePath: host.pipePath, contextThreadId: host.threadId, catalog: desktop.catalog,
-          threadId: route.to.id, message: notice, signal });
-      } catch (error) {
-        // A reused context may belong to a task removed since; prove it again before the next send.
-        if (acceptedContexts.get(host.pipePath) === host.threadId) acceptedContexts.delete(host.pipePath);
-        throw error;
-      }
-    }
+    receipt = await provider.dispatch({ prepared, route, messageId, message: args.message, who, context, config, signal, held });
   } catch (error) {
     // Only a proven non-delivery is failed; anything that may have written stays uncertain.
     const reason = error.deliveryUnknown === true ? 'delivery_unconfirmed' : transportReason(error, signal);
@@ -976,7 +1217,7 @@ async function listCodexThreads(args, context, config, who) {
   return { threads: chats.map(publicThread), warnings, issues };
 }
 
-const SEND_TOOLS = new Set(['send_to_claude', 'send_to_codex', 'panel_send']);
+const SEND_TOOLS = new Set(['send', 'panel_send']);
 
 export async function executeBridgeTool(name, args = {}, context = {}) {
   // Library callers and tests may bring no deadline; every call gets one (D02).
@@ -1010,15 +1251,15 @@ async function runBridgeTool(name, args, context) {
       diagnosis: { reason: error.reason, next_action: 'Check that both apps select the same usable shared state directory.' } };
   }
   if (name === 'bridge_doctor') return bridgeDoctor(context, config);
-  if (name === 'list_claude_sessions') {
-    const list = await verifiedClaudeSessions({ registryDir: config.registryDir, signal: context.signal, probe: context.processProbe });
-    // Rows are verified inboxes only. A registration replaced by a restart is routine, not incompleteness.
-    const issues = list.issues.filter(item => item.reason !== 'target_changed');
-    const sessions = list.sessions.map(({ sessionId, name: title, cwd, entrypoint, status }) => ({ session_id: sessionId, title, cwd, entrypoint, status }));
-    return { sessions, ...(issues.length ? { issues } : {}) };
+  if (name === 'list_conversations') return listConversations(args, context, config);
+  if (name === 'send') {
+    if (!providerOf(args.app)) throw failure('app must be "claude", "codex", or "antigravity".', 'invalid_argument');
+    if (args.transport !== undefined && args.app !== 'codex') {
+      throw failure('transport is only supported when app is "codex".', 'invalid_argument');
+    }
   }
   const publishesHost = name === 'panel_retry_notice';
-  const who = await caller(context, config, { publish: publishesHost });
+  const who = await caller(context, config, { publish: publishesHost, toolCallInfo: { name, args, verify: SEND_TOOLS.has(name) } });
   if (['bridge_panel', 'panel_history', 'panel_send', 'panel_retry_notice'].includes(name)) {
     if (who.kind !== 'codex' || who.transport !== 'desktop') throw failure('The conversation panel is available only from a Codex Desktop chat.', 'wrong_tool');
     if (name === 'panel_send') return manualSend(args, context);
@@ -1028,7 +1269,7 @@ async function runBridgeTool(name, args, context) {
     const catalog = await listClaudeConversations({ registryDir: config.registryDir,
       projectsDir: path.join(config.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects'),
       stateDir: config.stateDir, ownerThreadId: who.threadId, cursor: args.cursor, signal: context.signal, probe: context.processProbe });
-    // The model sees only what opens the panel: live sessions, which list_claude_sessions already
+    // The model sees only what opens the panel: live sessions, which list_conversations already
     // shows it. Archived titles and project paths travel as UI-only result metadata (PR02).
     // config.toml is not the Enter action Codex applies (K03), so the 1.0 field names the safe mode.
     return { owner_thread_id: who.threadId, application: 'codex', sessions: catalog.conversations.filter(chat => chat.live),
@@ -1036,7 +1277,6 @@ async function runBridgeTool(name, args, context) {
         ...(catalog.next_cursor ? ['Some Claude metadata was omitted because the scan limit was reached.'] : [])], composer_enter_behavior: 'cmdAlways',
       [PANEL_CATALOG]: { history_order: 'commit', sessions: catalog.conversations, warnings: catalog.warnings, next_cursor: catalog.next_cursor } };
   }
-  if (name === 'list_codex_threads') return listCodexThreads(args, context, config, who);
   if (name === 'list_deliveries') {
     let deliveries = [], issues = [];
     try {
@@ -1045,8 +1285,8 @@ async function runBridgeTool(name, args, context) {
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
     return { application: who.kind, sender_id: sender(who).id, deliveries: deliveries.map(publicDelivery), ...(issues.length ? { issues } : {}) };
   }
-  if (name !== 'send_to_claude' && name !== 'send_to_codex') throw failure('Unknown bridge tool', 'invalid_argument');
-  const sent = await sendMessage(name, args, context, config, who);
+  if (name !== 'send') throw failure('Unknown bridge tool', 'invalid_argument');
+  const sent = await sendMessage(args, context, config, who);
   if (context.manual) return sent;
   // The public projection is fresh: change no reserved row, transport body, or panel receipt.
   if (args.include_message === false) delete sent.delivery.message;
