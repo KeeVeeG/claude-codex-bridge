@@ -170,10 +170,11 @@ test('release ZIPs contain exactly the native or portable allowlist and reproduc
     assert.deepEqual(fs.readFileSync(first.archives[index]), fs.readFileSync(second.archives[index]));
   }
   const native = unzipStored(fs.readFileSync(first.archives[0]));
-  assert.equal(first.entries, 60);
-  assert.equal(NATIVE_RUNTIME_FILES.length, 60);
+  assert.equal(first.entries, 63);
+  assert.equal(NATIVE_RUNTIME_FILES.length, 63);
   assert.deepEqual([...native.keys()].sort(), [...NATIVE_RUNTIME_FILES].sort());
-  for (const agFile of ['hooks/antigravity-caller.mjs', 'lib/peer-framing.mjs', 'lib/providers/index.mjs',
+  for (const agFile of ['docs/REFERENCE.md', 'hooks/antigravity-caller.mjs', 'lib/child-env.mjs', 'lib/node-debug.mjs',
+    'lib/peer-framing.mjs', 'lib/providers/index.mjs',
     'lib/providers/antigravity/binary.mjs', 'lib/providers/antigravity/caller.mjs',
     'lib/providers/antigravity/client.mjs', 'lib/providers/antigravity/host.mjs',
     'lib/providers/antigravity/index.mjs', 'lib/providers/claude/index.mjs', 'lib/providers/codex/index.mjs',

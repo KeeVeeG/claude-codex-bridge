@@ -85,7 +85,7 @@ export function classifyError(error) {
 }
 
 function transportReason(error, signal) {
-  if (REASONS[error.reason]) return error.reason;
+  if (typeof error.reason === 'string' && Object.hasOwn(REASONS, error.reason)) return error.reason;
   if (signal?.reason?.code === 'BRIDGE_OUTPUT_BUSY') return 'server_busy';
   if (error.code === 'BRIDGE_DEADLINE') return 'deadline';
   if (isCancelledError(error)) return signal?.reason?.code === 'BRIDGE_DEADLINE' ? 'deadline' : 'cancelled';
@@ -539,7 +539,7 @@ export async function doctor(context, config, state = {}) {
   const checks = [];
   const add = (name, status, detail, reason) => checks.push({ name, status, detail, ...(status === 'pass' ? {} : { reason }) });
   const found = { acceptedContext: false, daemonReachable: false, terminalSessions: 0 };
-  const outbound = who?.kind === 'claude';
+  const outbound = who?.kind === 'claude' || who?.kind === 'antigravity';
   let diagnosis;
   if (config.platform === 'darwin') {
     let ssh;

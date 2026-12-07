@@ -108,7 +108,7 @@ The generated catalogs use `./plugins/multi-agent-bridge`. Keep that directory a
 
 ## Git marketplace
 
-See [Installation](../README.md#installation) for the Git marketplace commands. The Git catalog is named `keeveeg`. Both source catalogs select the generated `compatibility/native/` directory; Codex uses a Git subdirectory source. The local installer's separate Claude catalog is named `multi-agent-local`.
+See [Git marketplace install](REFERENCE.md#git-marketplace-install) for the Git marketplace commands. The Git catalog is named `keeveeg`. Both source catalogs select the generated `compatibility/native/` directory; Codex uses a Git subdirectory source. The local installer's separate Claude catalog is named `multi-agent-local`.
 
 ## Directory submission references
 

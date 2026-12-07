@@ -12,7 +12,7 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const directoryLink = process.platform === 'win32' ? 'junction' : 'dir';
 
 function save(fixture, stateDir, owner, recipient, text) {
-  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const ledger = createSession({ stateDir, threadId: owner, cwd: fixture.cwd });
   const route = { from: { kind: 'codex', id: owner }, to: { kind: 'claude', id: recipient } };
   const reserved = recordMessage(ledger, { id: 'message', direction: 'to_claude', message: text, route });

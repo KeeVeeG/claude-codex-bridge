@@ -3,6 +3,7 @@ import https from 'node:https';
 import path from 'node:path';
 import { constants, randomUUID } from 'node:crypto';
 import { beforeWrite, remainingMs, stopError, throwIfStopped } from '../../call-time.mjs';
+import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../../node-debug.mjs';
 import { ensureStateDirectory, resolveStateDirectory } from '../../state-directory.mjs';
 import { readBoundedJson, replaceTextSync } from '../../state-files.mjs';
 import { processAlive, withStateLockAsync } from '../../state-lock.mjs';
@@ -111,11 +112,12 @@ function reply(res, status) {
 }
 
 // The sender's name travels with the text, so a message handed to the native inbox keeps its attribution.
+const UNSAFE_SENDER_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 function senderOf(header) {
   if (typeof header !== 'string' || header.length > 1024) return undefined;
   let name;
   try { name = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(header, 'base64url')); } catch { return undefined; }
-  return name.trim() && name.length <= 200 && !/[\r\n\0]/.test(name) ? name : undefined;
+  return name.trim() && name.length <= 200 && !UNSAFE_SENDER_CHARS.test(name) ? name : undefined;
 }
 
 /** One recipient MCP owns this listener. Only a long poll from its actual mod publishes it. */
@@ -183,8 +185,11 @@ export function createClaudeModInbox(stateDir, endpoint) {
   }
 
   async function start() {
+    if (hasUnsafeNodeDebug()) {
+      throw failure(`Node debug tracing can expose bridge headers and message text. ${UNSAFE_NODE_DEBUG_ADVICE}`, 'access_denied');
+    }
     dir = directory(stateDir, true);
-    server = https.createServer({ ...transport, handshakeTimeout: 5000,
+    server = https.createServer({ ...transport, handshakeTimeout: 2000,
       pskCallback: (_socket, identity) => identity === generation ? key : null });
     server.maxConnections = MAX_CONNECTIONS;
     server.on('connection', socket => {
@@ -333,6 +338,9 @@ export function createClaudeModInbox(stateDir, endpoint) {
  * authenticated positive or negative reply settles it. A disconnect never triggers fallback. */
 export async function sendToClaudeMod({ stateDir, endpoint, message, from, signal, verify, timeoutMs = 50_000 }) {
   throwIfStopped(signal);
+  if (hasUnsafeNodeDebug()) {
+    throw failure(`Node debug tracing can expose bridge headers and message text. ${UNSAFE_NODE_DEBUG_ADVICE}`, 'access_denied');
+  }
   const dir = directory(stateDir, false);
   if (!dir) return null;
   const record = registration(dir, endpoint.pid);

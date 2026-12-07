@@ -8,9 +8,10 @@ import { fileURLToPath } from 'node:url';
 // transport code all come from the source under test.
 const { spawn, spawnSync } = childProcess;
 const identityHelper = fileURLToPath(new URL('./contention-identity.mjs', import.meta.url));
-childProcess.spawn = (command, args, options) => command === 'powershell.exe' && args.at(-1)?.includes("WriteLine('R')")
+const isPowerShell = command => typeof command === 'string' && path.basename(command).toLowerCase() === 'powershell.exe';
+childProcess.spawn = (command, args, options) => isPowerShell(command) && args.at(-1)?.includes("WriteLine('R')")
   ? spawn(process.execPath, [identityHelper], options) : spawn(command, args, options);
-childProcess.spawnSync = (command, args, options) => command === 'powershell.exe' && args.at(-1)?.includes('.StartTime.ToFileTimeUtc()')
+childProcess.spawnSync = (command, args, options) => isPowerShell(command) && args.at(-1)?.includes('.StartTime.ToFileTimeUtc()')
   ? { status: 0, stdout: `${process.env.FIXTURE_PROCESS_START}\n` } : spawnSync(command, args, options);
 
 // Report the first actual failure of the real exclusive link, not merely entry

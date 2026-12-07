@@ -271,10 +271,13 @@ test('install.mjs --antigravity installs plugin & sidecar without touching confi
   assert.equal(hookResult.code, 0, hookResult.stderr);
   assert.equal(hookResult.stdout, '{}\n');
 
-  const callersFile = path.join(pinnedStateDir, 'antigravity-callers.json');
-  assert.equal(fs.existsSync(callersFile), true, 'hook must write callers store into pinned stateDir');
-  const callers = readJson(callersFile);
-  assert.equal(callers.entries.some(entry => entry.conversationId === 'ag-pinned-state-conv'), true);
+  const callersDir = path.join(pinnedStateDir, 'antigravity-callers');
+  assert.equal(fs.existsSync(callersDir), true, 'hook must write callers store into pinned stateDir');
+  assert.equal(fs.existsSync(path.join(pinnedStateDir, 'state.lock')), false, 'hook must stay lock-free without creating state.lock');
+  const entries = fs.readdirSync(callersDir)
+    .filter(name => name.endsWith('.json'))
+    .map(name => readJson(path.join(callersDir, name)));
+  assert.equal(entries.some(entry => entry.conversationId === 'ag-pinned-state-conv'), true);
 });
 
 test('install.mjs --all skips Antigravity when ~/.gemini/config is absent and includes it when present', async t => {

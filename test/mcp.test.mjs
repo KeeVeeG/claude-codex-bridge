@@ -712,7 +712,7 @@ for (const defect of ['unwritable state', 'malformed host registry']) {
     const stateDir = defect === 'unwritable state' ? path.join(fixture.root, 'not-a-directory') : fixture.stateDir;
     if (defect === 'unwritable state') fs.writeFileSync(stateDir, 'Cannot publish beneath a regular file.');
     else {
-      fs.mkdirSync(stateDir);
+      fs.mkdirSync(stateDir, { mode: 0o700 });
       fs.writeFileSync(path.join(stateDir, 'codex-host.json'), '{bad json');
     }
     const client = startMcp(t, { MULTI_AGENT_BRIDGE_STATE_DIR: stateDir, CODEX_APP_TOOLS_PIPE_PATH: pipe.pipePath,

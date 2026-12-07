@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { pinnedPowerShellPath, scrubChildEnv } from './child-env.mjs';
 import { failure } from './outcome.mjs';
 
 const currentVariable = 'MULTI_AGENT_BRIDGE_STATE_DIR';
@@ -86,7 +87,7 @@ export function resolveStateDirectory(directory) {
 }
 
 const legacyPins = new Map();
-const movedPin = () => failure('The pinned previous ledger moved or changed while this bridge was running. Do not recreate it or resend. Stop both apps, check which directory contains the original receipts, and pin all writers to it.', 'state_unavailable');
+const movedPin = () => failure('The pinned previous ledger moved or changed while this bridge was running. Do not recreate it or resend. Stop all apps, check which directory contains the original receipts, and pin all writers to it.', 'state_unavailable');
 
 function verifyLegacyPeers(live, peers) {
   for (const peerPath of peers) {
@@ -223,10 +224,23 @@ foreach ($ace in $acl.GetAccessRules($true, $true, $sid)) {
 'clear'
 `;
 
-/** Check Windows ACL inheritance for doctor only; never modify ACLs or expose paths/SIDs in the result. */
+/** Check state-directory permissions for doctor only; never modify ACLs/modes or expose paths/SIDs in the result. */
 export async function stateDirectoryPrivacyWarning(directory, { signal, timeoutMs = 2500 } = {}) {
-  if (process.platform !== 'win32') return;
-  const remedy = 'Use a private per-user state directory in both apps. Review Windows Properties > Security > Advanced (including inheritance and existing delivery files); stop both apps before moving state. The bridge does not change ACLs.';
+  if (process.platform !== 'win32') {
+    try {
+      const root = path.resolve(directory);
+      if (!lstat(root)) return;
+      const real = resolveStateDirectory(root);
+      const stat = fs.lstatSync(real);
+      if (typeof process.getuid === 'function' && (stat.uid !== process.getuid() || (stat.mode & 0o077))) {
+        return 'The shared state directory ownership or permissions may grant other local accounts access to plaintext delivery records. Restrict it to your user (chmod 700) and stop all apps before changing or moving state.';
+      }
+    } catch {
+      return 'The bridge could not verify the shared state directory’s permissions. Restrict it to your user (chmod 700) and stop all apps before changing or moving state.';
+    }
+    return;
+  }
+  const remedy = 'Use a private per-user state directory in all apps. Review Windows Properties > Security > Advanced (including inheritance and existing delivery files); stop all apps before moving state. The bridge does not change ACLs.';
   let detail = 'The state path could not be resolved.';
   try {
     const root = path.resolve(directory);
@@ -238,9 +252,9 @@ export async function stateDirectoryPrivacyWarning(directory, { signal, timeoutM
     }
     const real = resolveStateDirectory(target);
     detail = 'The Windows permissions probe did not complete.';
-    const { stdout } = await run(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    const { stdout } = await run(pinnedPowerShellPath(process.env),
       ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', ACL_PROBE], {
-        env: { ...process.env, BRIDGE_ACL_TARGET: real, BRIDGE_ACL_PARENT: target === root ? '0' : '1' },
+        env: { ...scrubChildEnv(process.env), BRIDGE_ACL_TARGET: real, BRIDGE_ACL_PARENT: target === root ? '0' : '1' },
         maxBuffer: 4096, timeout: timeoutMs, windowsHide: true, signal,
       });
     if (stdout.trim() === 'clear') return;

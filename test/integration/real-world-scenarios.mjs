@@ -617,7 +617,8 @@ test('Scenario 1: Full 3-way ping-pong relay (Claude Code <-> Codex Desktop <-> 
   assert.equal(cxToCl.result.isError, undefined, JSON.stringify(cxToCl.result));
   assert.equal(cxToCl.result.structuredContent.delivery.accepted_into_queue, true);
   const cxClaim = await cxClaimPromise;
-  assert.match(cxClaim.text, new RegExp(`\\[From Codex Desktop task "${codex.threadId}"; bridge message "s1-cx-to-cl"\\]`));
+  const expectedReplyHostSuffix = process.platform === 'darwin' ? '; reply host unverified' : '';
+  assert.match(cxClaim.text, new RegExp(`\\[From Codex Desktop task "${codex.threadId}"; bridge message "s1-cx-to-cl"${expectedReplyHostSuffix}\\]`));
   await settleModClaim(claudeMcp, { sessionId: claude.sessionId, instance: modInstance, id: cxClaim.id, accepted: true });
   await discardModInbox(claudeMcp, { sessionId: claude.sessionId, instance: modInstance });
 
@@ -762,17 +763,19 @@ test('Scenario 2: 3 simultaneous parallel Antigravity conversations sharing one 
     }
   }
 
-  const callersFile = path.join(h.stateDir, 'antigravity-callers.json');
-  const beforeUnrelated = fs.readFileSync(callersFile, 'utf8');
+  const callersDir = path.join(h.stateDir, 'antigravity-callers');
+  const snapshotCallersDir = () => fs.readdirSync(callersDir).sort().map(name => [name, fs.readFileSync(path.join(callersDir, name), 'utf8')]);
+  const beforeUnrelated = snapshotCallersDir();
+  assert.equal(fs.existsSync(path.join(h.stateDir, 'state.lock')), false, 'lock-free Antigravity hooks must not create state.lock');
 
-  // Unrelated MCP server PreToolUse call_mcp_tool MUST be completely ignored without modifying antigravity-callers.json
+  // Unrelated MCP server PreToolUse call_mcp_tool MUST be completely ignored without modifying antigravity-callers/
   await fireCallMcpToolHook(h, {
     conversationId: 'ag-unrelated-github-conv',
     serverName: 'github_github',
     toolName: 'create_issue',
     argumentsObj: { title: 'Unrelated tool call' },
   });
-  assert.equal(fs.readFileSync(callersFile, 'utf8'), beforeUnrelated, 'unrelated MCP server hook must not touch antigravity-callers.json');
+  assert.deepEqual(snapshotCallersDir(), beforeUnrelated, 'unrelated MCP server hook must not touch antigravity-callers/');
 
   // Conv A -> Claude, Conv B -> Codex (Windows) / Claude (macOS), Conv C -> Claude through ONE shared MCP process
   const argsA = { app: 'claude', target_id: claude.sessionId, message: 'Message from Conv A', message_id: 's2-from-A' };
@@ -809,24 +812,42 @@ test('Scenario 2: 3 simultaneous parallel Antigravity conversations sharing one 
     assert.ok(claudeReceivedTexts.some(text => text.includes(`Antigravity conversation "${convB}"`) && text.includes('Message from Conv B')));
   }
 
-  // Verify each conversation's deliveries live in its own separate ledger (using unique limit filters so argsHash disambiguates each)
-  for (const [convId, expectedId, uniqueLimit] of [
-    [convA, 's2-from-A', 11],
-    [convB, 's2-from-B', 12],
-    [convC, 's2-from-C', 13],
+  // Verify sequential identical list_deliveries({}) and bridge_doctor({}) across Conv A, Conv B, Conv C succeed cleanly
+  // (atomic single-use PreToolUse consumption eliminates cross-conversation collisions without unique limit workarounds!)
+  for (const [convId, expectedId] of [
+    [convA, 's2-from-A'],
+    [convB, 's2-from-B'],
+    [convC, 's2-from-C'],
   ]) {
     await fireCallMcpToolHook(h, {
       conversationId: convId,
       toolName: 'list_deliveries',
-      argumentsObj: { limit: uniqueLimit },
+      argumentsObj: {},
     });
-    const led = await agMcp.request('tools/call', { name: 'list_deliveries', arguments: { limit: uniqueLimit } });
+    const led = await agMcp.request('tools/call', { name: 'list_deliveries', arguments: {} });
     assert.equal(led.result.isError, undefined, JSON.stringify(led.result));
     assert.equal(led.result.structuredContent.sender_id, convId);
     assert.deepEqual(led.result.structuredContent.deliveries.map(d => d.message_id), [expectedId]);
+
+    await fireCallMcpToolHook(h, {
+      conversationId: convId,
+      toolName: 'bridge_doctor',
+      argumentsObj: {},
+    });
+    const doc = await agMcp.request('tools/call', { name: 'bridge_doctor', arguments: {} });
+    assert.equal(doc.result.isError, undefined, JSON.stringify(doc.result));
+    assert.equal(doc.result.structuredContent.application, 'antigravity');
   }
 
-  // Simultaneous identical list_deliveries({}) from Conv A and Conv B without distinct toolCallId in _meta MUST fail closed!
+  // Cross-app list_conversations({ app: 'codex' }) works even without a pending Antigravity PreToolUse hook (Chaos C2)
+  if (process.platform === 'win32') {
+    const listedCodex = await agMcp.request('tools/call', { name: 'list_conversations', arguments: { app: 'codex' } });
+    assert.equal(listedCodex.result.isError, undefined, JSON.stringify(listedCodex.result));
+    assert.equal(listedCodex.result.structuredContent.app, 'codex');
+    assert.equal(listedCodex.result.structuredContent.conversations.some(c => c.id === codex.threadId), true);
+  }
+
+  // Simultaneous unconsumed identical list_deliveries({}) from Conv A and Conv B without distinct toolCallId in _meta MUST fail closed!
   await fireCallMcpToolHook(h, { conversationId: convA, toolName: 'list_deliveries', argumentsObj: {} });
   await fireCallMcpToolHook(h, { conversationId: convB, toolName: 'list_deliveries', argumentsObj: {} });
   const ambiguousList = await agMcp.request('tools/call', { name: 'list_deliveries', arguments: {} });

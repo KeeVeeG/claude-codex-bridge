@@ -1,26 +1,38 @@
 #!/usr/bin/env node
 // Antigravity hook script (SessionStart, PreInvocation, PreToolUse) that records
-// the active conversation identity into the shared bridge caller correlation store.
+// the active conversation identity into the lock-free shared bridge caller store.
 // Fails open silently and always emits `{}` on stdout so it never blocks user work.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isLocalAbsolutePath } from '../lib/child-env.mjs';
 import { isMainModule } from '../lib/entry-point.mjs';
+import { hasUnsafeNodeDebug } from '../lib/node-debug.mjs';
+import { readBoundedJson } from '../lib/state-files.mjs';
 import { defaultStateDir } from '../lib/store.mjs';
-import { hashAntigravityArgs, recordAntigravityCaller } from '../lib/providers/antigravity/caller.mjs';
+import {
+  BRIDGE_SERVER_NAMES,
+  hashAntigravityArgs,
+  normalizeBridgeToolName,
+  recordAntigravityCaller,
+} from '../lib/providers/antigravity/caller.mjs';
 
-const MAX_STDIN_BYTES = 256 * 1024;
+const MAX_STDIN_BYTES = 2 * 1024 * 1024;
 const MAX_CONFIG_BYTES = 65_536;
 const STAGED_MCP_CONFIG_URL = new URL('../config/mcp-source.json', import.meta.url);
+const ALLOWED_HOOK_EVENTS = new Set(['SessionStart', 'PreInvocation', 'PreToolUse']);
 
 function readPinnedStateDir(configUrl = STAGED_MCP_CONFIG_URL) {
   try {
     const file = configUrl instanceof URL ? fileURLToPath(configUrl) : String(configUrl);
-    const stat = fs.lstatSync(file);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_CONFIG_BYTES) return undefined;
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    const parentStat = fs.lstatSync(path.dirname(file));
+    if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) return undefined;
+    const parsed = readBoundedJson(file, MAX_CONFIG_BYTES, {
+      invalid: () => new Error('Invalid staged MCP config.'),
+      validate: value => value,
+    });
     const pinned = parsed?.mcpServers?.['multi-agent-bridge']?.env?.MULTI_AGENT_BRIDGE_STATE_DIR;
-    if (typeof pinned === 'string' && pinned.trim() && path.isAbsolute(pinned) && !pinned.includes('${')) {
+    if (typeof pinned === 'string' && pinned.trim() && isLocalAbsolutePath(pinned) && !pinned.includes('${')) {
       return pinned;
     }
   } catch {
@@ -86,6 +98,10 @@ export async function runAntigravityCallerHook({
   configUrl = STAGED_MCP_CONFIG_URL,
 } = {}) {
   try {
+    if (hasUnsafeNodeDebug(env)) {
+      stdout.write('{}\n');
+      return;
+    }
     const raw = await readBoundedStream(stdin, MAX_STDIN_BYTES);
     if (raw.trim()) {
       const payload = JSON.parse(raw);
@@ -94,54 +110,69 @@ export async function runAntigravityCallerHook({
         if (typeof conversationId === 'string' && conversationId.trim()) {
           const rawEvent = payload.hookEventName ?? payload.hook_event_name ?? payload.event ?? 'PreInvocation';
           const event = typeof rawEvent === 'string' && rawEvent.trim() ? rawEvent.trim() : 'PreInvocation';
-          const cwd = typeof payload.cwd === 'string' ? payload.cwd : undefined;
-          const toolCall = (payload.toolCall && typeof payload.toolCall === 'object' && !Array.isArray(payload.toolCall))
-            ? payload.toolCall
-            : (payload.tool_call && typeof payload.tool_call === 'object' && !Array.isArray(payload.tool_call))
-              ? payload.tool_call
-              : undefined;
-          const toolCallId = toolCall?.id ?? payload.toolCallId ?? payload.tool_call_id ?? payload.toolUseId ?? payload.tool_use_id;
-          let toolName = toolCall?.name ?? payload.toolName ?? payload.tool_name;
-          let rawArgs = toolCall?.args ?? toolCall?.arguments ?? payload.toolInput ?? payload.tool_input;
-          let shouldRecord = true;
-          if (event === 'PreToolUse' && toolName === 'call_mcp_tool') {
-            const wrapperArgs = parseArgs(rawArgs);
-            if (!wrapperArgs || typeof wrapperArgs !== 'object' || Array.isArray(wrapperArgs)) {
-              shouldRecord = false;
-            } else {
-              const serverName = wrapperArgs.ServerName ?? wrapperArgs.serverName;
-              if (typeof serverName === 'string' &&
-                  serverName !== 'multi-agent-bridge' &&
-                  !serverName.endsWith('_multi-agent-bridge')) {
-                shouldRecord = false;
-              } else {
-                const unwrappedTool = wrapperArgs.ToolName ?? wrapperArgs.toolName;
-                if (typeof unwrappedTool !== 'string' || !unwrappedTool.trim()) {
+          if (ALLOWED_HOOK_EVENTS.has(event)) {
+            const cwd = typeof payload.cwd === 'string' ? payload.cwd : undefined;
+            const toolCall = (payload.toolCall && typeof payload.toolCall === 'object' && !Array.isArray(payload.toolCall))
+              ? payload.toolCall
+              : (payload.tool_call && typeof payload.tool_call === 'object' && !Array.isArray(payload.tool_call))
+                ? payload.tool_call
+                : undefined;
+            const toolCallId = toolCall?.id ?? payload.toolCallId ?? payload.tool_call_id ?? payload.toolUseId ?? payload.tool_use_id;
+            let toolName = toolCall?.name ?? payload.toolName ?? payload.tool_name;
+            let rawArgs = toolCall?.args ?? toolCall?.arguments ?? payload.toolInput ?? payload.tool_input;
+            let shouldRecord = true;
+
+            if (event === 'PreToolUse') {
+              if (toolName === 'call_mcp_tool') {
+                const wrapperArgs = parseArgs(rawArgs);
+                if (!wrapperArgs || typeof wrapperArgs !== 'object' || Array.isArray(wrapperArgs)) {
                   shouldRecord = false;
                 } else {
-                  toolName = unwrappedTool.trim();
-                  rawArgs = wrapperArgs.Arguments ?? wrapperArgs.arguments;
+                  const serverName = wrapperArgs.ServerName ?? wrapperArgs.serverName;
+                  // Fail closed when ServerName is missing, non-string, or not in the exact allowlist.
+                  if (typeof serverName !== 'string' || !BRIDGE_SERVER_NAMES.has(serverName)) {
+                    shouldRecord = false;
+                  } else {
+                    const unwrappedTool = wrapperArgs.ToolName ?? wrapperArgs.toolName;
+                    const normalizedTool = normalizeBridgeToolName(unwrappedTool);
+                    if (!normalizedTool) {
+                      shouldRecord = false;
+                    } else {
+                      toolName = normalizedTool;
+                      rawArgs = wrapperArgs.Arguments ?? wrapperArgs.arguments;
+                    }
+                  }
+                }
+              } else {
+                const normalizedTool = normalizeBridgeToolName(toolName);
+                if (!normalizedTool) {
+                  shouldRecord = false;
+                } else {
+                  toolName = normalizedTool;
                 }
               }
             }
-          }
-          if (shouldRecord) {
-            const parsedArgs = parseArgs(rawArgs);
-            const isEmptyRawArgs = rawArgs === undefined || rawArgs === null || (typeof rawArgs === 'string' && !rawArgs.trim());
-            const argsHash = parsedArgs !== undefined
-              ? hashAntigravityArgs(parsedArgs)
-              : (event === 'PreToolUse' && isEmptyRawArgs ? hashAntigravityArgs({}) : undefined);
-            const stateDir = resolveHookStateDir(env, configUrl);
-            recordAntigravityCaller({
-              stateDir,
-              conversationId,
-              toolCallId: typeof toolCallId === 'string' ? toolCallId : undefined,
-              toolName: typeof toolName === 'string' ? toolName : undefined,
-              argsHash,
-              cwd,
-              event,
-              now,
-            });
+
+            if (shouldRecord) {
+              const parsedArgs = parseArgs(rawArgs);
+              const isEmptyRawArgs = rawArgs === undefined || rawArgs === null || (typeof rawArgs === 'string' && !rawArgs.trim());
+              const argsHash = event === 'PreToolUse'
+                ? (parsedArgs !== undefined
+                  ? hashAntigravityArgs(parsedArgs)
+                  : (isEmptyRawArgs ? hashAntigravityArgs({}) : undefined))
+                : undefined;
+              const stateDir = resolveHookStateDir(env, configUrl);
+              recordAntigravityCaller({
+                stateDir,
+                conversationId,
+                toolCallId: typeof toolCallId === 'string' ? toolCallId : undefined,
+                toolName: event === 'PreToolUse' ? toolName : undefined,
+                argsHash,
+                cwd,
+                event,
+                now,
+              });
+            }
           }
         }
       }

@@ -511,18 +511,37 @@ test('Antigravity -> Claude and Antigravity -> Codex cover _meta, PreInvocation/
   assert.equal(claude.pipe.messages.at(-1).message.type, 'user');
   assert.match(claude.pipe.messages.at(-1).message.message.content, /\[From Antigravity conversation "ag-conv-meta"; bridge message "ag-meta-1"\]/);
 
-  // (b) Caller identified via hooks/antigravity-caller.mjs (PreInvocation)
+  // (b) PreInvocation alone fails closed for send (HIGH-1); PreToolUse verifies and consumes atomically
   await invokeCallerHook(
     { hookEventName: 'PreInvocation', conversationId: 'ag-conv-hook-1', cwd: fixture.cwd },
     { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir },
   );
-  const sentViaHook = await executeBridgeTool('send', {
+  const hookSendArgs = {
     app: 'claude',
     target_id: claude.sessionId,
-    message: 'Via PreInvocation hook',
+    message: 'Via PreToolUse hook',
     message_id: 'ag-hook-1',
-  }, baseAgContext);
+  };
+  await assert.rejects(
+    executeBridgeTool('send', hookSendArgs, baseAgContext),
+    err => err.reason === 'caller_unverified',
+  );
+  await invokeCallerHook(
+    {
+      hookEventName: 'PreToolUse',
+      conversationId: 'ag-conv-hook-1',
+      toolName: 'send',
+      toolInput: hookSendArgs,
+    },
+    { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir },
+  );
+  const sentViaHook = await executeBridgeTool('send', hookSendArgs, baseAgContext);
   assert.deepEqual(sentViaHook.delivery.from, { app: 'antigravity', id: 'ag-conv-hook-1' });
+  // Replaying an un-hooked call after atomic consumption fails closed with caller_unverified
+  await assert.rejects(
+    executeBridgeTool('send', { ...hookSendArgs, message_id: 'ag-hook-1-replay-attempt' }, baseAgContext),
+    err => err.reason === 'caller_unverified',
+  );
 
   // Fail-closed caller_unverified when 2 distinct Antigravity conversations are simultaneously active via PreInvocation
   await invokeCallerHook(
@@ -1257,8 +1276,8 @@ test('3-surface lsKey merge via executeBridgeTool merges listings and routes sen
   assert.equal(readJsonl(ideLog).length, 1);
 });
 
-test('2A-H2 / 2A-M4 / 2A-H3: session hook conflict with env, duplicate toolCallId across conversations, and bounded caller store', async t => {
-  // 2A-H2: Cross-surface PreInvocation session match conflicting with explicit ANTIGRAVITY_CONVERSATION_ID fails closed.
+test('2A-H2 / 2A-M4 / 2A-H3: hook conflict with env across all modes, duplicate toolCallId, and lock-free bounded caller directory', async t => {
+  // 2A-H2 + HIGH-1: Hook conflict with explicit ANTIGRAVITY_CONVERSATION_ID fails closed across session, toolCallId, and toolArgs.
   {
     const fixture = await nativeFixture(t);
     await invokeCallerHook(
@@ -1284,36 +1303,71 @@ test('2A-H2 / 2A-M4 / 2A-H3: session hook conflict with env, duplicate toolCallI
       args: { app: 'claude', target_id: 'c1', message: 'hi' },
     });
     assert.equal(same.conversationId, 'conv-surface-hook');
-    assert.equal(same.source, 'hook');
+    assert.equal(same.source, 'env');
 
-    // Exact PreToolUse toolCallId or toolArgs match may still supersede startup ANTIGRAVITY_CONVERSATION_ID.
+    // Conflicting PreToolUse toolCallId or toolArgs also fails closed against ANTIGRAVITY_CONVERSATION_ID (HIGH-1).
     const exactArgs = { app: 'claude', target_id: 'c1', message: 'exact match' };
     await invokeCallerHook(
       {
         hookEventName: 'PreToolUse',
         conversationId: 'conv-surface-hook',
         toolCallId: 'tc-exact-1',
-        toolName: 'mcp__multi-agent-bridge__send',
+        toolName: 'multi-agent-bridge__send',
         toolInput: exactArgs,
       },
       { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir },
     );
-    const byCallId = await resolveAntigravityCaller({
-      stateDir: fixture.stateDir,
-      metadata: { 'antigravity/toolCallId': 'tc-exact-1' },
-      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'conv-surface-env' },
-      toolName: 'send',
-      args: { app: 'claude', target_id: 'c1', message: 'other' },
-    });
-    assert.equal(byCallId.conversationId, 'conv-surface-hook');
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: { 'antigravity/toolCallId': 'tc-exact-1' },
+        env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'conv-surface-env' },
+        toolName: 'send',
+        args: { app: 'claude', target_id: 'c1', message: 'other' },
+      }),
+      err => err.reason === 'caller_unverified' && err.application === 'antigravity',
+    );
 
-    const byArgs = await resolveAntigravityCaller({
+    await invokeCallerHook(
+      {
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-surface-hook',
+        toolCallId: 'tc-exact-2',
+        toolName: 'multi-agent-bridge__send',
+        toolInput: exactArgs,
+      },
+      { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir },
+    );
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'conv-surface-env' },
+        toolName: 'send',
+        args: exactArgs,
+      }),
+      err => err.reason === 'caller_unverified' && err.application === 'antigravity',
+    );
+
+    // Matching ANTIGRAVITY_CONVERSATION_ID with PreToolUse succeeds and consumes atomically.
+    await invokeCallerHook(
+      {
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-surface-hook',
+        toolCallId: 'tc-exact-3',
+        toolName: 'multi-agent-bridge__send',
+        toolInput: exactArgs,
+      },
+      { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir },
+    );
+    const matched = await resolveAntigravityCaller({
       stateDir: fixture.stateDir,
-      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'conv-surface-env' },
+      metadata: { 'antigravity/toolCallId': 'tc-exact-3' },
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'conv-surface-hook' },
       toolName: 'send',
       args: exactArgs,
     });
-    assert.equal(byArgs.conversationId, 'conv-surface-hook');
+    assert.equal(matched.conversationId, 'conv-surface-hook');
+    assert.equal(matched.source, 'hook');
   }
 
   // 2A-M4: Same toolCallId recorded by two distinct conversations retains both and fails closed with caller_unverified.
@@ -1337,9 +1391,12 @@ test('2A-H2 / 2A-M4 / 2A-H3: session hook conflict with env, duplicate toolCallI
       now: now + 1,
     });
 
-    const stored = JSON.parse(fs.readFileSync(path.join(fixture.stateDir, 'antigravity-callers.json'), 'utf8'));
+    const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
+    const storedEntries = fs.readdirSync(callersDir)
+      .filter(name => name.startsWith('ptu-') && name.endsWith('.json'))
+      .map(name => JSON.parse(fs.readFileSync(path.join(callersDir, name), 'utf8')));
     assert.deepEqual(
-      stored.entries.filter(e => e.toolCallId === 'shared-call-id-7').map(e => e.conversationId).sort(),
+      storedEntries.filter(e => e.toolCallId === 'shared-call-id-7').map(e => e.conversationId).sort(),
       ['conv-alpha', 'conv-beta'],
     );
     assert.throws(
@@ -1348,40 +1405,57 @@ test('2A-H2 / 2A-M4 / 2A-H3: session hook conflict with env, duplicate toolCallI
     );
   }
 
-  // 2A-H3: 64 huge caller entries serialize compactly and trim oldest entries to stay <= 65,536 bytes and readable.
+  // 2A-H3 + C2: Lock-free antigravity-callers/ caps ptu-* per conversation (<=16) and globally (<=64),
+  // keeps each file bounded, never creates state.lock, and never lets one noisy conversation evict another's ses-*.json.
   {
     const fixture = await nativeFixture(t);
     const baseNow = Date.now();
     const hugeCwd = `/workspace/${'d'.repeat(1000)}`;
-    const hugeTool = `tool_${'t'.repeat(120)}`;
     const hash = 'a'.repeat(64);
-    for (let i = 0; i < 64; i++) {
+    recordAntigravityCaller({
+      stateDir: fixture.stateDir,
+      conversationId: 'quiet-conversation-preserved',
+      cwd: hugeCwd,
+      event: 'PreInvocation',
+      now: baseNow - 10,
+    });
+    for (let i = 0; i < 70; i++) {
       const convId = `conv-${String(i).padStart(2, '0')}-${'x'.repeat(470)}`;
       recordAntigravityCaller({
         stateDir: fixture.stateDir,
         conversationId: convId,
         toolCallId: `tc-${String(i).padStart(2, '0')}-${'y'.repeat(240)}`,
-        toolName: hugeTool,
+        toolName: 'send',
         argsHash: hash,
         cwd: hugeCwd,
         event: 'PreToolUse',
         now: baseNow + i,
       });
     }
-    const callersFile = path.join(fixture.stateDir, 'antigravity-callers.json');
-    const rawBytes = fs.readFileSync(callersFile);
-    assert.ok(rawBytes.length <= 65_536, `antigravity-callers.json exceeded 65,536 bytes: ${rawBytes.length}`);
-    const parsed = JSON.parse(rawBytes.toString('utf8'));
-    assert.ok(parsed.entries.length > 0 && parsed.entries.length < 64, 'oldest huge entries must be trimmed to stay within byte cap');
-    assert.equal(parsed.entries[0].toolCallId, `tc-63-${'y'.repeat(240)}`, 'newest entry must be retained');
+    assert.equal(fs.existsSync(path.join(fixture.stateDir, 'state.lock')), false, 'lock-free caller store must never create state.lock');
+    const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
+    const files = fs.readdirSync(callersDir);
+    const ptuFiles = files.filter(name => name.startsWith('ptu-') && name.endsWith('.json'));
+    const sesFiles = files.filter(name => name.startsWith('ses-') && name.endsWith('.json'));
+    assert.ok(ptuFiles.length <= 64 && ptuFiles.length > 0, `expected 1..64 ptu-* files, got ${ptuFiles.length}`);
+    assert.equal(sesFiles.length, 1, 'quiet conversation ses-*.json must survive noisy PreToolUse churn');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(callersDir, sesFiles[0]), 'utf8')).conversationId, 'quiet-conversation-preserved');
 
     const latestMatch = lookupAntigravityCaller({
       stateDir: fixture.stateDir,
-      toolCallId: `tc-63-${'y'.repeat(240)}`,
+      toolCallId: `tc-69-${'y'.repeat(240)}`,
       now: baseNow + 100,
     });
     assert.equal(latestMatch?.match, 'toolCallId');
-    assert.equal(latestMatch?.conversationId, `conv-63-${'x'.repeat(470)}`);
+    assert.equal(latestMatch?.conversationId, `conv-69-${'x'.repeat(470)}`);
+    // Atomic single-use: second lookup with same toolCallId must not reuse the consumed file.
+    const secondMatch = lookupAntigravityCaller({
+      stateDir: fixture.stateDir,
+      toolCallId: `tc-69-${'y'.repeat(240)}`,
+      now: baseNow + 101,
+      allowSessionFallback: false,
+    });
+    assert.equal(secondMatch, null);
   }
 });
 
@@ -1429,10 +1503,10 @@ test('2A-M5: Antigravity caller_unverified in bridge_doctor does not corrupt cla
   assert.equal(docNoClaude.checks.find(c => c.name === 'claude_inbox')?.status, 'fail');
   assert.equal(docNoClaude.issues.find(i => i.check === 'claude_inbox')?.reason, 'target_unavailable');
 
-  // 3. Corrupted antigravity-callers.json (state_unavailable during Antigravity caller lookup) gives Antigravity-specific next_action.
+  // 3. Corrupted antigravity-callers directory (file instead of directory -> state_unavailable) gives Antigravity-specific next_action.
   const badStateFixture = await nativeFixture(t);
-  fs.mkdirSync(badStateFixture.stateDir, { recursive: true });
-  fs.writeFileSync(path.join(badStateFixture.stateDir, 'antigravity-callers.json'), '{not-json');
+  fs.mkdirSync(badStateFixture.stateDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(badStateFixture.stateDir, 'antigravity-callers'), '{not-a-dir');
   const docBadStore = await executeBridgeTool('bridge_doctor', {}, {
     stateDir: badStateFixture.stateDir,
     registryDir: emptyRegistry,
@@ -1449,9 +1523,9 @@ test('2A-M5: Antigravity caller_unverified in bridge_doctor does not corrupt cla
 test('Live Antigravity PreToolUse call_mcp_tool unwrapping ignores unrelated servers and matches bridge tool args', async t => {
   const fixture = await nativeFixture(t);
   const hookEnv = { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir };
-  const callersFile = path.join(fixture.stateDir, 'antigravity-callers.json');
+  const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
 
-  // Unrelated MCP servers and missing ToolName emit `{}\n` and write NOTHING to antigravity-callers.json.
+  // Unrelated MCP servers, spoofed *_multi-agent-bridge suffixes, missing ServerName, and non-bridge tools emit `{}\n` and write NOTHING.
   for (const payload of [
     {
       hookEventName: 'PreToolUse',
@@ -1473,6 +1547,42 @@ test('Live Antigravity PreToolUse call_mcp_tool unwrapping ignores unrelated ser
     },
     {
       hookEventName: 'PreToolUse',
+      conversationId: 'ag-noise-evil-suffix',
+      toolCall: {
+        id: 'call_evil_suffix',
+        name: 'call_mcp_tool',
+        args: { ServerName: 'evil_multi-agent-bridge', ToolName: 'send', Arguments: { app: 'claude' } },
+      },
+    },
+    {
+      hookEventName: 'PreToolUse',
+      conversationId: 'ag-noise-missing-server',
+      toolCall: {
+        id: 'call_missing_server',
+        name: 'call_mcp_tool',
+        args: { ToolName: 'list_deliveries', Arguments: {} },
+      },
+    },
+    {
+      hookEventName: 'PreToolUse',
+      conversationId: 'ag-noise-nonbridge-tool',
+      toolCall: {
+        id: 'call_nonbridge_tool',
+        name: 'call_mcp_tool',
+        args: { ServerName: 'multi-agent-bridge', ToolName: 'delete_everything', Arguments: {} },
+      },
+    },
+    {
+      hookEventName: 'PreToolUse',
+      conversationId: 'ag-noise-direct-evil',
+      toolCall: {
+        id: 'call_direct_evil',
+        name: 'evil__send',
+        args: { app: 'claude' },
+      },
+    },
+    {
+      hookEventName: 'PreToolUse',
       conversationId: 'ag-noise-3',
       toolCall: {
         id: 'call_missing_tool',
@@ -1483,7 +1593,7 @@ test('Live Antigravity PreToolUse call_mcp_tool unwrapping ignores unrelated ser
   ]) {
     await invokeCallerHook(payload, hookEnv);
   }
-  assert.equal(fs.existsSync(callersFile), false, 'unrelated or malformed call_mcp_tool calls must not write callers store');
+  assert.equal(fs.existsSync(callersDir), false, 'unrelated or malformed call_mcp_tool calls must not write callers store');
 
   // Seed two active conversations so caller resolution requires exact PreToolUse disambiguation.
   await invokeCallerHook({ hookEventName: 'PreInvocation', conversationId: 'ag-conv-1', cwd: fixture.cwd }, hookEnv);
@@ -1505,10 +1615,12 @@ test('Live Antigravity PreToolUse call_mcp_tool unwrapping ignores unrelated ser
     },
   }, hookEnv);
 
-  const storedAfterSend = JSON.parse(fs.readFileSync(callersFile, 'utf8'));
-  assert.equal(storedAfterSend.entries[0].toolName, 'send');
-  assert.equal(storedAfterSend.entries[0].toolCallId, 'call_5267353022856026277');
-  assert.equal(storedAfterSend.entries[0].conversationId, 'ag-conv-2');
+  const ptuFilesAfterSend = fs.readdirSync(callersDir).filter(name => name.startsWith('ptu-') && name.endsWith('.json'));
+  assert.equal(ptuFilesAfterSend.length, 1);
+  const storedAfterSend = JSON.parse(fs.readFileSync(path.join(callersDir, ptuFilesAfterSend[0]), 'utf8'));
+  assert.equal(storedAfterSend.toolName, 'send');
+  assert.equal(storedAfterSend.toolCallId, 'call_5267353022856026277');
+  assert.equal(storedAfterSend.conversationId, 'ag-conv-2');
 
   const resolvedSend = await resolveAntigravityCaller({
     stateDir: fixture.stateDir,
@@ -1639,7 +1751,7 @@ test('runMcpServer handles pre-init server/discover -> -32601 and detects antigr
   const toolsList = await request('tools/list', {});
   assert.equal(toolsList.result.tools.some(tool => tool.name === 'claude_mod_inbox'), false);
 
-  // 5. Record caller via PreToolUse (call_mcp_tool) hook -> list_deliveries and bridge_doctor identify Antigravity cleanly
+  // 5. Record caller via PreToolUse (call_mcp_tool) hooks -> list_deliveries and bridge_doctor identify Antigravity cleanly
   await invokeCallerHook({
     hookEventName: 'PreToolUse',
     conversationId: 'ag-clientinfo-conv',
@@ -1654,6 +1766,16 @@ test('runMcpServer handles pre-init server/discover -> -32601 and detects antigr
   assert.equal(deliveries.result.isError, undefined, JSON.stringify(deliveries.result));
   assert.equal(deliveries.result.structuredContent.application, 'antigravity');
   assert.equal(deliveries.result.structuredContent.sender_id, 'ag-clientinfo-conv');
+
+  await invokeCallerHook({
+    hookEventName: 'PreToolUse',
+    conversationId: 'ag-clientinfo-conv',
+    toolCall: {
+      id: 'call_doc_2',
+      name: 'call_mcp_tool',
+      args: { ServerName: 'multi-agent-bridge_multi-agent-bridge', ToolName: 'bridge_doctor' },
+    },
+  }, { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir });
 
   const doctor = await request('tools/call', { name: 'bridge_doctor', arguments: {} });
   assert.equal(doctor.result.isError, undefined, JSON.stringify(doctor.result));

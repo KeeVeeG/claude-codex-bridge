@@ -4,6 +4,7 @@ import { canonicalLocalSocket } from '../lib/local-socket.mjs';
 import { EventEmitter } from 'node:events';
 import { performance } from 'node:perf_hooks';
 import { readProcessStart, stopProcessProbe, testing, verifyClaudeProcess } from '../lib/providers/claude/process.mjs';
+import { pinnedPowerShellPath } from '../lib/child-env.mjs';
 import { inquire, startCall } from '../lib/call-time.mjs';
 
 test('Unix endpoint byte boundaries preserve exact addresses on each supported OS', () => {
@@ -146,7 +147,7 @@ test('one Windows helper process answers every identity query, without a shell p
     assert.deepEqual(await Promise.all([helper.query(1), helper.query(2)]), [{ start: '133700000000000000' }, { missing: true }]);
     assert.equal(spawned.length, 1);
     const [{ command, args, options }] = spawned;
-    assert.equal(command, 'powershell.exe');
+    assert.equal(command, pinnedPowerShellPath(process.env));
     assert.deepEqual(args.slice(0, 4), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command']);
     assert.match(args[4], /GetProcessById\(\$n\)\.StartTime\.ToFileTimeUtc\(\)/);
     assert.equal(options.windowsHide, true);

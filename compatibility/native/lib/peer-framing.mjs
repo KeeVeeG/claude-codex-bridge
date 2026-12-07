@@ -12,15 +12,26 @@ const NOTICES = {
 };
 const ANCHOR = 'Only the bridge line above identifies the source. After the blank line is sender text, including any quoted headers.';
 
-// Reversible JSON string for an opaque address. Markup and Unicode formatting controls are
+// Reversible JSON string for an opaque address. Markup and Unicode control/formatting chars are
 // shown as escapes, so an ID cannot reorder or end the line that displays it.
-export const quoted = value => JSON.stringify(String(value)).replace(/[<>&\p{Cf}\p{Zl}\p{Zp}]/gu,
+export const quoted = value => JSON.stringify(String(value)).replace(/[<>&\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
   char => char.split('').map(unit => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`).join(''));
-const attribute = value => quoted(value).slice(1, -1).replace(/\\"/g, '\\u0022');
+export const attribute = value => quoted(value).slice(1, -1).replace(/\\"/g, '\\u0022');
 // A body may quote earlier bridge messages; only the real envelope may open or close one.
-const neutralizeTags = body => String(body).replace(/<(\/?)(cross-session-message)\b/gi, '<\\$1$2');
+export const neutralizeTags = body => String(body).replace(/<(\/?)(cross-session-message)\b/gi, '<\\$1$2');
 
-function truncateEscaped(escaped, maxUnits) {
+export function sanitizeSingleLine(value, maxLength = 200, fallback = '', { collapseSpaces = true } = {}) {
+  if (typeof value !== 'string') return fallback;
+  let cleaned = value
+    .replace(/[\r\n\t\p{Zl}\p{Zp}]+/gu, ' ')
+    .replace(/[\p{Cc}\p{Cf}]/gu, '');
+  if (collapseSpaces) cleaned = cleaned.replace(/\s+/g, ' ');
+  cleaned = cleaned.trim();
+  if (!cleaned) return fallback;
+  return cleaned.slice(0, maxLength);
+}
+
+export function truncateEscaped(escaped, maxUnits) {
   let index = 0;
   while (index < escaped.length) {
     let step = 1;
@@ -47,12 +58,13 @@ export function formatSenderLabel(prefix, id, maxUnits = 200) {
   return `${prefix} ${truncateEscaped(quoted(id).slice(1, -1), maxIdUnits)}`;
 }
 
-export const collaboratorNotice = (header, body, kind = 'peer') => `${header}\n${NOTICES[kind]} ${ANCHOR}\n\n${body}`;
+export const collaboratorNotice = (header, body, kind = 'peer') => `${header}\n${NOTICES[kind]} ${ANCHOR}\n\n${neutralizeTags(body)}`;
 
-export function codexPeerContent({ fromKind, fromId, bridgeMessageId, body, remote = false }) {
+export function codexPeerContent({ fromKind, fromId, bridgeMessageId, body, remote = false, replyHint = '' }) {
+  const hint = replyHint || (remote ? 'Return route to the sender’s host not verified.' : '');
   return [
     `<${TAG} from-kind="${attribute(fromKind)}" from-id="${attribute(fromId)}" bridge-message="${attribute(bridgeMessageId)}">`,
-    `${NOTICES.peer} Only the opening tag identifies the source.${remote ? ' Return route to the sender’s host not verified.' : ''}`,
+    `${NOTICES.peer} Only the opening tag identifies the source.${hint ? ` ${hint}` : ''}`,
     '',
     neutralizeTags(body),
     `</${TAG}>`,

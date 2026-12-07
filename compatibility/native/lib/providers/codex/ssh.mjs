@@ -6,7 +6,9 @@ import { encodeClientFrame, MAX_MESSAGE_BYTES as MAX_MESSAGE, readFrameLength, u
 import { appServerError, markDeliveryUnknown, normalizeCodexThreadId, rpcReplyKind,
   submitAppServerInput, unconfirmedReply } from './daemon.mjs';
 import { beforeWrite, cancelledError, throwIfAborted } from '../../call-time.mjs';
+import { sshChildEnv } from '../../child-env.mjs';
 import { failure } from '../../outcome.mjs';
+import { sanitizeSingleLine } from '../../peer-framing.mjs';
 
 const runtimeVersion = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')).version;
 
@@ -58,7 +60,7 @@ class SshRpc {
     try {
       this.child = spawnImpl('/usr/bin/ssh', ['-T', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes',
         '-oControlMaster=no', '-oControlPath=none', '-oConnectTimeout=5', '--', alias, 'exec "$SHELL" -lc \'exec codex app-server proxy\''],
-      { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: sshChildEnv(process.env) });
       if (!this.child.stdin || !this.child.stdout || !this.child.stderr) throw new Error('SSH proxy streams are unavailable.');
       this.child.on('error', () => this.fail(new Error('Could not start the configured SSH proxy.')));
       let diagnostic = '';
@@ -225,8 +227,8 @@ function summary(thread, threadId, sshHostAlias) {
   }
   const title = [thread.name, thread.preview, threadId]
     .find(value => typeof value === 'string' && value.trim());
-  return { thread_id: threadId, title: title.replace(/\s+/g, ' ').trim().slice(0, 200),
-    status: thread.status.type, cwd: thread.cwd ?? '', host_id: `ssh:${sshHostAlias}` };
+  return { thread_id: threadId, title: sanitizeSingleLine(title, 200, threadId),
+    status: thread.status.type, cwd: sanitizeSingleLine(thread.cwd ?? '', 4096, '', { collapseSpaces: false }), host_id: `ssh:${sshHostAlias}` };
 }
 
 export async function listSshCodexChats(options = {}) {

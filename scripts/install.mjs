@@ -11,6 +11,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { legacyEnvironmentWarnings } from '../lib/legacy-environment.mjs';
 import { validateSshHostAlias } from '../lib/providers/codex/ssh.mjs';
 import { waitForSharingRetry } from '../lib/state-files.mjs';
+import { pinnedPowerShellPath, scrubChildEnv } from '../lib/child-env.mjs';
 import { resolveCodexExecutable } from '../lib/providers/codex/binary.mjs';
 import { codexHome } from '../lib/providers/codex/settings.mjs';
 import { PLUGIN_NAME, COMMON_RUNTIME_FILES, NATIVE_RUNTIME_FILES, checkManifests, compatibilityFiles,
@@ -270,12 +271,32 @@ function privateBackupFolder(dir, temporary, original) {
 function restrictDirectory(dir, temporary, original) {
   if (process.platform === 'win32') {
     // Newly created files must inherit a private DACL before any settings bytes are written.
-    const system = process.env.SystemRoot;
-    if (!system || !path.isAbsolute(system)) throw new Error('Cannot secure the installer backup directory.');
-    const result = spawnSync(path.join(system, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', secureWindowsDirectory],
-      { input: Buffer.from([dir, temporary, original].join('\0')).toString('base64') + '\n', windowsHide: true, timeout: 15000, stdio: ['pipe', 'ignore', 'ignore'] });
+    let powershell;
+    try { powershell = pinnedPowerShellPath(process.env); }
+    catch { throw new Error('Cannot secure the installer backup directory.'); }
+    const result = spawnSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', secureWindowsDirectory],
+      { input: Buffer.from([dir, temporary, original].join('\0')).toString('base64') + '\n', windowsHide: true, timeout: 15000, stdio: ['pipe', 'ignore', 'ignore'], env: scrubChildEnv(process.env) });
     if (result.status !== 0) throw new Error('Cannot set a private Windows ACL on the installer backup directory. No settings were written.');
   } else fs.chmodSync(dir, 0o700);
+}
+
+function writeTemporaryNoFollow(filename, text, { existing, mode }) {
+  const flags = (existing
+    ? fs.constants.O_WRONLY
+    : (fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL)) | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(filename, flags, mode);
+  try {
+    const opened = fs.fstatSync(fd);
+    const linked = fs.lstatSync(filename);
+    if (!opened.isFile() || !linked.isFile() || linked.isSymbolicLink() ||
+        opened.dev !== linked.dev || opened.ino !== linked.ino) {
+      throw new Error(`Refusing to write through a symbolic link or replaced temporary file: ${filename}`);
+    }
+    if (existing) fs.ftruncateSync(fd, 0);
+    fs.writeFileSync(fd, text, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /** Keep one private previous version per file, then compare and atomically publish the replacement. */
@@ -296,15 +317,20 @@ function writeTextAtomic(filename, next, { expectedPrevious, label = 'marketplac
   const temporaryBackup = `${temporary}.prev`;
   try {
     privateBackupFolder(dir, temporary, previous === null ? null : filename);
-    const mode = previous === null ? 0o600 : fs.statSync(filename).mode & 0o600;
-    fs.writeFileSync(temporary, next, { flag: process.platform === 'win32' && previous !== null ? 'r+' : 'wx', mode });
+    let mode = 0o600;
+    if (previous !== null) {
+      const prevStat = fs.lstatSync(filename);
+      if (!prevStat.isFile() || prevStat.isSymbolicLink()) throw new Error(`Refusing to replace a symbolic link or non-regular file: ${filename}`);
+      mode = prevStat.mode & 0o600;
+    }
+    writeTemporaryNoFollow(temporary, next, { existing: process.platform === 'win32' && previous !== null, mode });
     if (backup) {
       refuseLink(backup);
       fs.writeFileSync(temporaryBackup, previous, { flag: 'wx', mode });
     }
     if (readRawIfPresent(filename) !== previous) throw new Error(`The ${label} changed before replacement. The newer file was preserved; retry installation.`);
     if (backup) fs.renameSync(temporaryBackup, backup);
-    const staged = onPublished && fs.statSync(temporary, { bigint: true });
+    const staged = onPublished && fs.lstatSync(temporary, { bigint: true });
     try {
       if (previous === null) fs.linkSync(temporary, filename);
       else fs.renameSync(temporary, filename);
@@ -354,6 +380,7 @@ function withInstallerLock(directory, guarded, callback) {
 /** Explicit, narrow user-level grant for Claude's outbound bridge tool. */
 export function grantClaudeSendPermission({ homeDir = os.homedir(), env = process.env, preview = false } = {}) {
   const configDir = path.resolve(env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude'));
+  refuseLink(configDir);
   const settingsPath = path.join(configDir, 'settings.json');
   const lockDirectory = path.join(configDir, `.${PLUGIN_NAME}-permissions-lock`);
   const plan = () => {
@@ -406,6 +433,7 @@ function mapLegacyPermissionRule(rule) {
 /** Migrate user choices before applying the normal narrow send grant. */
 function migrateClaudeSettings({ homeDir, env, log, keepLegacyPlugins, retired, saveBackup = true }) {
   const configDir = path.resolve(env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude'));
+  refuseLink(configDir);
   const filename = path.join(configDir, 'settings.json');
   if (!fs.existsSync(filename)) return;
   withInstallerLock(path.join(configDir, `.${PLUGIN_NAME}-permissions-lock`), filename, () => {
@@ -1082,7 +1110,17 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
   if (hasPrimary) {
     const pluginsDir = path.resolve(homeDir, 'plugins');
     destination = path.join(pluginsDir, PLUGIN_NAME);
-    marketplacePath = path.resolve(homeDir, '.agents', 'plugins', 'marketplace.json');
+    const agentsDir = path.resolve(homeDir, '.agents');
+    const agentsPluginsDir = path.join(agentsDir, 'plugins');
+    marketplacePath = path.join(agentsPluginsDir, 'marketplace.json');
+    if (codex) {
+      refuseLink(agentsDir);
+      refuseLink(agentsPluginsDir);
+      refuseLink(marketplacePath);
+    }
+    if (claude) {
+      refuseLink(path.resolve(env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude')));
+    }
     marketplace = codex ? codexMarketplacePlan(marketplacePath) : null;
     const portableMcp = structuredClone(bundle.mcp);
     const portableServer = portableMcp.mcpServers[PLUGIN_NAME];
@@ -1273,7 +1311,7 @@ function run(command, args, { cwd, env = process.env } = {}) {
   const executable = process.platform !== 'win32' ? command : command === 'codex' ? resolveCodexExecutable({ env }) : `${command}.exe`;
   if (!executable) throw new Error('Cannot find the native Codex executable. Install Codex or set MULTI_AGENT_BRIDGE_CODEX_BIN.');
   const result = spawnSync(executable, args, {
-    cwd, env, shell: false, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    cwd, env: scrubChildEnv(env), shell: false, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 120000, maxBuffer: 4 * 1024 * 1024,
   });
   if (result.error) throw new Error(`Could not run ${command}: ${result.error.message}`);
@@ -1356,7 +1394,7 @@ function checkCodexCache({ homeDir, env, marketplaceName, stagedCopy, preflight 
 }
 
 function disabledUpdate(id) {
-  return new Error(`Codex has ${id} turned off. Its update command would turn it on, so the installer did not update it. To keep it off, leave this Codex installation alone; use --claude or --antigravity to update other clients alone. When you want to use it again, turn it on in Codex and rerun the installer.`);
+  return new Error(`Codex has ${id} turned off. Its update command would turn it on, so the installer did not update it. To keep it off, leave this Codex installation alone; use --claude, --antigravity, or --claude --antigravity to update other clients alone. When you want to use it again, turn it on in Codex and rerun the installer.`);
 }
 const CLAUDE_SELECTOR = `${PLUGIN_NAME}@${CLAUDE_MARKETPLACE}`;
 const ownClaudeEntry = entry => (entry.id === CLAUDE_SELECTOR || entry.name === CLAUDE_SELECTOR ||
@@ -1375,6 +1413,8 @@ function inUse(version, copy, stages) {
 function checkRegistrations({ homeDir, env, execute, selection }) {
   const others = [], prior = {}, stages = stageFiles(homeDir);
   if (selection.codex) {
+    refuseLink(path.resolve(homeDir, '.agents'));
+    refuseLink(path.resolve(homeDir, '.agents', 'plugins'));
     const marketplaceName = codexMarketplacePlan(path.resolve(homeDir, '.agents', 'plugins', 'marketplace.json')).name;
     const config = codexConfig({ homeDir, env });
     // Let the native loader validate the full configuration (including scalar values and host-specific types)
@@ -1507,18 +1547,25 @@ export function installApplications(prepared, { execute = run, homeDir = os.home
 export async function main(args = process.argv.slice(2), { homeDir = os.homedir(), env = process.env,
   execute = (app, argv, options) => run(app, argv, { ...options, env }), log = console.log } = {}) {
   if (args.includes('--help') || args.includes('-h')) {
-    log('Usage: node scripts/install.mjs [--all | --claude | --codex | --antigravity] [--prepare-only]\nDefault: install for Claude and Codex, and automatically include Antigravity when ~/.gemini/config exists. Use --antigravity to install Antigravity explicitly. A normal Claude installation grants only its send MCP tool in user permissions.allow. --prepare-only stages files and local catalogs without invoking Claude or Codex CLIs or changing tool permissions.');
+    log('Usage: node scripts/install.mjs [--all | [--claude] [--codex] [--antigravity]] [--prepare-only]\nDefault (--all): install for Claude and Codex, and automatically include Antigravity when ~/.gemini/config exists. Combine individual client flags for 2-app setups (for example: --claude --antigravity, --codex --antigravity, or --claude --codex). A normal Claude installation grants only its send MCP tool in user permissions.allow. --prepare-only stages files and local catalogs without invoking Claude or Codex CLIs or changing tool permissions.');
     return;
   }
-  for (const arg of args) if (!['--all', '--codex', '--claude', '--antigravity', '--prepare-only'].includes(arg)) throw new Error(`Unknown option: ${arg}`);
+  const seenArgs = new Set();
+  for (const arg of args) {
+    if (!['--all', '--codex', '--claude', '--antigravity', '--prepare-only'].includes(arg)) throw new Error(`Unknown option: ${arg}`);
+    if (seenArgs.has(arg)) throw new Error(`Duplicate option: ${arg}`);
+    seenArgs.add(arg);
+  }
   const selected = args.filter(arg => ['--all', '--codex', '--claude', '--antigravity'].includes(arg));
-  if (selected.length > 1) throw new Error('Choose at most one of --all, --claude, --codex, or --antigravity.');
+  if (selected.includes('--all') && selected.length > 1) {
+    throw new Error('Cannot combine --all with --claude, --codex, or --antigravity.');
+  }
   checkEnvironment(env);
-  const target = selected[0] ?? '--all';
+  const useAll = selected.length === 0 || selected.includes('--all');
   const selection = {
-    codex: target === '--all' || target === '--codex',
-    claude: target === '--all' || target === '--claude',
-    antigravity: target === '--antigravity' || (target === '--all' && hasAntigravityConfigDir(homeDir)),
+    codex: useAll || selected.includes('--codex'),
+    claude: useAll || selected.includes('--claude'),
+    antigravity: selected.includes('--antigravity') || (useAll && hasAntigravityConfigDir(homeDir)),
   };
   // Read-only preflight before creating any lock directory (so a failed --antigravity preflight never creates ~/.gemini/config).
   const preflightBundle = checkManifests(projectRoot, { checkNative: false, allowConfiguredSource: true });
@@ -1620,8 +1667,21 @@ function installSelected(args, { homeDir, env, execute, log, selection }) {
   // Refuse an invalid source or route before removing a working legacy install.
   checkManifests(projectRoot, { checkNative: false, allowConfiguredSource: true });
   if (env.MULTI_AGENT_BRIDGE_SSH_HOST !== undefined) validateSshHostAlias(env.MULTI_AGENT_BRIDGE_SSH_HOST);
+  const implicitAll = !args.some(arg => ['--claude', '--codex', '--antigravity'].includes(arg));
   if (!args.includes('--prepare-only')) {
-    for (const app of ['claude', 'codex']) if (selection[app]) execute(app, ['--version']);
+    for (const app of ['claude', 'codex']) {
+      if (!selection[app]) continue;
+      try {
+        execute(app, ['--version']);
+      } catch (error) {
+        if (implicitAll) {
+          const otherFlag = app === 'claude' ? '--codex' : '--claude';
+          const appLabel = app === 'claude' ? 'Claude Code' : 'Codex';
+          throw new Error(`${error.message}\nIf you do not use ${appLabel}, select only the clients you have installed (for example: node scripts/install.mjs ${otherFlag} --antigravity).`);
+        }
+        throw error;
+      }
+    }
     if (selection.claude) grantClaudeSendPermission({ homeDir, env, preview: true });
     if (selection.claude || selection.codex) prior = checkRegistrations({ homeDir, env, execute, selection });
   }

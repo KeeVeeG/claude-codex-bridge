@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isLocalAbsolutePath, WIN32_DRIVE_ABS } from '../../child-env.mjs';
 import { failure } from '../../outcome.mjs';
 
 export const ANTIGRAVITY_MAX_ARG_UNITS = 16_000;
@@ -12,7 +13,6 @@ export const ANTIGRAVITY_MAX_WIN32_CMDLINE_UNITS = 32_000;
 const SHELL_METACHARS = /[&|<>^;!\0`]/;
 const HARMLESS_BAT_LINE = /^(?:@?echo\s+off|@?setlocal|@?endlocal|rem(?:\s.*)?|::.*)$/i;
 const BAT_COMMAND_LINE = /^@?(?:"([^"\r\n\0]+)"|([A-Za-z]:\\[^\s"\r\n\0()]+))(?:\s+(agentapi))?(?:\s+%\*)?\s*$/i;
-const WIN32_DRIVE_ABS = /^[A-Za-z]:\\/;
 
 function defaultFileProbe(platform) {
   return candidate => {
@@ -30,8 +30,12 @@ function defaultFileProbe(platform) {
 function readShim(file) {
   const descriptor = fs.openSync(file, 'r');
   try {
-    const buffer = Buffer.alloc(8192);
-    return buffer.toString('utf8', 0, fs.readSync(descriptor, buffer, 0, buffer.length, 0));
+    const stat = fs.fstatSync(descriptor);
+    if (!stat.isFile() || stat.size > 8192) return null;
+    const buffer = Buffer.alloc(8193);
+    const bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, 0);
+    if (bytesRead > 8192) return null;
+    return buffer.toString('utf8', 0, bytesRead);
   } finally {
     fs.closeSync(descriptor);
   }
@@ -86,6 +90,7 @@ export function resolveAntigravityExecutable({
   const probe = exists ?? defaultFileProbe(platform);
   const override = env.MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN;
   if (override) {
+    if (!isLocalAbsolutePath(override, platform)) return null;
     if (!probe(override)) return null;
     if (platform === 'win32' && /\.(?:bat|cmd)$/i.test(override)) {
       return parseBatShim(override, { exists: probe, read });
@@ -96,7 +101,9 @@ export function resolveAntigravityExecutable({
 
   const pathKey = Object.keys(env).find(key => key.toUpperCase() === 'PATH');
   const rawPath = String(env.PATH ?? env.Path ?? (pathKey ? env[pathKey] : '') ?? '');
-  const pathDirs = rawPath.split(platform === 'win32' ? ';' : ':').filter(Boolean);
+  const pathDirs = rawPath
+    .split(platform === 'win32' ? ';' : ':')
+    .filter(directory => isLocalAbsolutePath(directory, platform));
 
   if (platform === 'win32') {
     for (const surface of ['antigravity', 'antigravity-ide', 'antigravity-cli']) {

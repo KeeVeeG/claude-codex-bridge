@@ -299,7 +299,7 @@ test('Dead PID pruning, multi-host newest-wins failover, and partial unpublishin
   });
 
   // Pre-seed a dead PID record in antigravity-host.json.
-  fs.mkdirSync(fixture.stateDir, { recursive: true });
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
   const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
   const deadRecord = {
     schemaVersion: 1,

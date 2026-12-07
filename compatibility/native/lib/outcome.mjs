@@ -12,7 +12,7 @@ import { isCancelledError } from './call-time.mjs';
 
 const entry = (delivered, retry) => Object.freeze({ delivered, retry });
 
-export const REASONS = Object.freeze({
+export const REASONS = Object.freeze(Object.assign(Object.create(null), {
   submitted: entry(true, 'no'),
   already_submitted: entry(true, 'no'),
   // The transport took the message but its record could not be saved.
@@ -57,7 +57,7 @@ export const REASONS = Object.freeze({
   setup_incomplete: entry(false, 'after_fix'),
   version_mismatch: entry(false, 'after_fix'),
   internal_error: entry(false, 'after_fix'),
-});
+}));
 
 export const RETRIES = Object.freeze(['same_id', 'after_fix', 'new_id', 'inspect', 'no']);
 
@@ -77,7 +77,7 @@ export const OUTCOME_SCHEMA = Object.freeze({
 
 /** Build an outcome; `retry` and `delivered` override the reason's defaults only where a caller knows more. */
 export function outcome(reason, { record, retry, delivered } = {}) {
-  const known = REASONS[reason];
+  const known = typeof reason === 'string' && Object.hasOwn(REASONS, reason) ? REASONS[reason] : undefined;
   if (!known) throw new Error(`Unknown outcome reason ${reason}`);
   return {
     delivered: delivered ?? known.delivered,
@@ -89,7 +89,7 @@ export function outcome(reason, { record, retry, delivered } = {}) {
 
 /** Tag an error with its reason at the place that knows the cause. */
 export function tagged(error, reason, extra = {}) {
-  if (!REASONS[reason]) throw new Error(`Unknown outcome reason ${reason}`);
+  if (typeof reason !== 'string' || !Object.hasOwn(REASONS, reason)) throw new Error(`Unknown outcome reason ${reason}`);
   return Object.assign(error, { reason }, extra);
 }
 
@@ -99,7 +99,7 @@ export function failure(message, reason, extra) {
 
 /** The reason an error carries, or the one its standard code implies. */
 export function reasonOf(error) {
-  if (REASONS[error?.reason]) return error.reason;
+  if (typeof error?.reason === 'string' && Object.hasOwn(REASONS, error.reason)) return error.reason;
   if (error?.code === 'BRIDGE_DEADLINE') return 'deadline';
   if (isCancelledError(error)) return 'cancelled';
   return 'internal_error';

@@ -211,10 +211,10 @@ test('a send reads its ledger once to look up, once to reserve and once to settl
   await setup.send({ message_id: 'o04-first' });
   const file = path.resolve(setup.ledgerFile());
   let reads = 0;
-  const read = fs.readFileSync;
-  t.mock.method(fs, 'readFileSync', function (target, ...rest) {
+  const open = fs.openSync;
+  t.mock.method(fs, 'openSync', function (target, ...rest) {
     if (typeof target === 'string' && path.resolve(target) === file) reads++;
-    return read.call(this, target, ...rest);
+    return open.call(this, target, ...rest);
   });
   assert.equal((await setup.send({ message_id: 'o04' })).outcome.reason, 'submitted');
   assert.equal(reads, 3);

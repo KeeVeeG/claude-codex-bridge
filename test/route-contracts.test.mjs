@@ -48,10 +48,10 @@ test('local pins and recent results are deduplicated, host-filtered and independ
   assert.deepEqual(rows.map(row => [row.thread_id, row.title, row.host_id]), [['A', 'A', 'local'], ['L', 'L', 'local'], ['C', 'C', 'local']]);
 });
 
-test('SSH keeps legal cwd text, disables connection sharing, and lists only sendable targets (U202, X03)', async () => {
+test('SSH parses legal multiline cwd JSON safely, sanitizes single-line metadata, disables connection sharing, and lists only sendable targets (U202, X03, LOW-4)', async () => {
   const fixture = sshFixture({ loaded: ['busy', 'ready', 'unloaded'], statuses: { busy: 'active', unloaded: 'notLoaded' }, thread: { cwd: '/project/line\nbreak' } });
   const rows = await listSshCodexChats({ sshHostAlias: 'fixture', spawnImpl: fixture.spawnImpl });
-  assert.deepEqual(rows.map(row => [row.thread_id, row.cwd]), [['busy', '/project/line\nbreak'], ['ready', '/project/line\nbreak']]);
+  assert.deepEqual(rows.map(row => [row.thread_id, row.cwd]), [['busy', '/project/line break'], ['ready', '/project/line break']]);
   assert.ok(fixture.launches[0].args.includes('-oControlMaster=no') && fixture.launches[0].args.includes('-oControlPath=none'));
 });
 

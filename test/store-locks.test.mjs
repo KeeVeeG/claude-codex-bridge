@@ -67,17 +67,17 @@ test('simultaneous crash recovery never unlinks a replacement lock or loses upda
     // test below separately exercises the native Windows creation-time check.
     const identity = process.platform === 'win32'
       ? { probe: pid => String(133_700_000_000_000_000n + BigInt(pid) * 10_000n) } : {};
-    const originalRead = fs.readFileSync;
+    const originalOpen = fs.openSync;
     let firstStaleRead = true;
-    fs.readFileSync = function(file, ...args) {
-      const result = originalRead.call(this, file, ...args);
+    fs.openSync = function(file, ...args) {
+      const fd = originalOpen.call(this, file, ...args);
       // Every worker must have captured the stale bytes before any can recover.
-      if (firstStaleRead && file === lock && String(result).includes('dead-owner')) {
+      if (firstStaleRead && file === lock && fs.readFileSync(lock, 'utf8').includes('dead-owner')) {
         firstStaleRead = false;
         fs.writeSync(1, 'ready\\n');
         while (!fs.existsSync(gate)) Atomics.wait(sleeper, 0, 0, 5);
       }
-      return result;
+      return fd;
     };
     const deadline = performance.now() + 20_000;
     for (let count = 0; count < 25; count++) {
@@ -262,8 +262,8 @@ test('transient Windows sharing errors retry linking and reading the main lock',
               return original(source, destination);
             });
           } else {
-            const original = fs.readFileSync;
-            sub.mock.method(fs, 'readFileSync', (file, ...args) => {
+            const original = fs.openSync;
+            sub.mock.method(fs, 'openSync', (file, ...args) => {
               if (file === lock && ++attempts <= 2) {
                 throw Object.assign(new Error('Temporary main lock sharing violation'), { code });
               }
@@ -305,15 +305,14 @@ test('an old live owner is waited for and never stolen', { timeout: 15_000 }, as
     import fs from 'node:fs';
     import { loadSession, updateSession } from ${JSON.stringify(storeUrl)};
     const [stateDir, sessionKey, lock, expected] = process.argv.slice(1);
-    const read = fs.readFileSync;
+    const open = fs.openSync;
     let observations = 0;
-    fs.readFileSync = (file, ...args) => {
-      const result = read(file, ...args);
+    fs.openSync = (file, ...args) => {
       if (file === lock) {
-        assert.equal(String(result), expected);
+        assert.equal(fs.readFileSync(lock, 'utf8'), expected);
         observations++;
       }
-      return result;
+      return open(file, ...args);
     };
     assert.throws(() => updateSession(loadSession({ stateDir, sessionKey }),
       () => assert.fail('Contender entered a critical section held by the live owner'),
@@ -416,11 +415,11 @@ test('transient Windows sharing errors while reading another recovery guard do n
     const recovery = path.join(session.dir, 'state.lock.recovery');
     fs.writeFileSync(lock, JSON.stringify({ pid: DEAD_PID, token: 'dead-owner' }));
     fs.writeFileSync(recovery, JSON.stringify({ pid: process.pid, token: 'other-guard' }));
-    const read = fs.readFileSync;
+    const open = fs.openSync;
     let reads = 0;
     let callbacks = 0;
     let otherGuardGone = false;
-    t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    t.mock.method(fs, 'openSync', (file, ...args) => {
       if (file === recovery && !otherGuardGone) {
         reads++;
         assert.equal(fs.existsSync(lock), true, 'a failed guard read cannot remove the main lock');
@@ -429,7 +428,7 @@ test('transient Windows sharing errors while reading another recovery guard do n
         otherGuardGone = true;
         throw Object.assign(new Error('Other guard finished'), { code: 'ENOENT' });
       }
-      return read(file, ...args);
+      return open(file, ...args);
     });
     updateSession(session, state => { callbacks++; state.counter = (state.counter ?? 0) + 1; });
     assert.equal(reads, 3);
@@ -446,20 +445,20 @@ test('transient Windows sharing errors under the recovery guard retry a fresh ow
     const lock = path.join(session.dir, 'state.lock');
     const recovery = path.join(session.dir, 'state.lock.recovery');
     fs.writeFileSync(lock, JSON.stringify({ pid: DEAD_PID, token: 'dead-owner' }));
-    const read = fs.readFileSync;
+    const open = fs.openSync;
     const unlink = fs.unlinkSync;
     let mainReads = 0;
     let mainUnlinks = 0;
     let guardUnlinks = 0;
     let callbacks = 0;
-    t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    t.mock.method(fs, 'openSync', (file, ...args) => {
       if (file === lock) {
         mainReads++;
         if (mainReads === 2 || mainReads === 3) {
           throw Object.assign(new Error('Temporary guarded owner read contention'), { code: 'EPERM' });
         }
       }
-      return read(file, ...args);
+      return open(file, ...args);
     });
     t.mock.method(fs, 'unlinkSync', (file, ...args) => {
       if (file === lock && ++mainUnlinks === 1) {
@@ -485,15 +484,15 @@ test('transient Windows sharing errors during main lock release trigger a fresh 
     const setup = await fixture(t);
     const session = createSession({ ...setup, threadId: 'release-transient' });
     const lock = path.join(session.dir, 'state.lock');
-    const read = fs.readFileSync;
+    const open = fs.openSync;
     const unlink = fs.unlinkSync;
     let reads = 0;
     let unlinks = 0;
-    t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    t.mock.method(fs, 'openSync', (file, ...args) => {
       if (file === lock && ++reads <= 2) {
         throw Object.assign(new Error('Temporary release read contention'), { code: 'EPERM' });
       }
-      return read(file, ...args);
+      return open(file, ...args);
     });
     t.mock.method(fs, 'unlinkSync', (file, ...args) => {
       if (file === lock && ++unlinks === 1) {
@@ -623,7 +622,7 @@ test('recovery retry rereads ownership and never removes a live replacement lock
     fs.writeFileSync(lock, JSON.stringify({ pid: DEAD_PID, token: 'old-owner' }));
     const live = JSON.stringify({ pid: process.pid, token: 'live-replacement' });
     const link = fs.linkSync;
-    const read = fs.readFileSync;
+    const open = fs.openSync;
     let attempts = 0;
     let elapsed = 0;
     t.mock.method(fs, 'linkSync', (source, destination) => {
@@ -635,10 +634,9 @@ test('recovery retry rereads ownership and never removes a live replacement lock
       }
       return link(source, destination);
     });
-    t.mock.method(fs, 'readFileSync', (file, ...args) => {
-      const result = read(file, ...args);
-      if (file === lock && String(result) === live) elapsed = 1;
-      return result;
+    t.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === lock && fs.readFileSync(lock, 'utf8') === live) elapsed = 1;
+      return open(file, ...args);
     });
     assert.throws(() => updateSession(session, () => assert.fail('A live replacement cannot grant ownership'),
       { now: () => elapsed, waitMs: 1 }), { reason: 'state_busy' });

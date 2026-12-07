@@ -37,12 +37,17 @@ export function readBoundedJson(file, maxBytes, { invalid, found, validate }) {
   const before = fs.lstatSync(file);
   found?.();
   if (!regular(before) || before.size > maxBytes) throw invalid('entry');
-  const fd = fs.openSync(file, 'r');
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   try {
     const opened = fs.fstatSync(fd);
     if (!opened.isFile() || !sameFile(opened, before) || opened.size > maxBytes) throw invalid('open');
-    const data = Buffer.alloc(maxBytes + 1);
-    const bytesRead = fs.readSync(fd, data, 0, data.length, 0);
+    const data = Buffer.allocUnsafe(Math.min(maxBytes, opened.size) + 1);
+    let bytesRead = 0;
+    while (bytesRead < data.length) {
+      const n = fs.readSync(fd, data, bytesRead, data.length - bytesRead, bytesRead);
+      if (n === 0) break;
+      bytesRead += n;
+    }
     if (bytesRead > maxBytes) throw invalid('size');
     const after = fs.lstatSync(file);
     if (!regular(after) || !sameFile(after, opened)) throw invalid('read');

@@ -4,6 +4,7 @@
 // the alias names below (its optionalDependencies), which codex.js finds with Node's node_modules walk.
 import fs from 'node:fs';
 import path from 'node:path';
+import { isLocalAbsolutePath } from '../../child-env.mjs';
 
 const PLATFORMS = {
   x64: ['codex-win32-x64', 'x86_64-pc-windows-msvc'],
@@ -14,11 +15,19 @@ const LAUNCHER = /"((?:%~?dp0%?|[A-Za-z]:)[^"\r\n]*[\\/]codex\.js)"/i;
 // directory inside it depends on the package manager (npm: the root, pnpm: 5, yarn: lib).
 const VOLTA_SOURCE_DIRS = ['', '5', 'lib'];
 
+function defaultFileProbe(candidate) {
+  try { return fs.statSync(candidate).isFile(); } catch { return false; }
+}
+
 function readShim(file) {
   const descriptor = fs.openSync(file, 'r');
   try {
-    const buffer = Buffer.alloc(8192);
-    return buffer.toString('utf8', 0, fs.readSync(descriptor, buffer, 0, buffer.length, 0));
+    const stat = fs.fstatSync(descriptor);
+    if (!stat.isFile() || stat.size > 8192) return null;
+    const buffer = Buffer.alloc(8193);
+    const bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, 0);
+    if (bytesRead > 8192) return null;
+    return buffer.toString('utf8', 0, bytesRead);
   } finally { fs.closeSync(descriptor); }
 }
 
@@ -26,7 +35,11 @@ function readShim(file) {
 function packageRoots(directory, read) {
   const roots = [];
   let shim = '';
-  try { shim = read(path.join(directory, 'codex.cmd')); } catch { /* unreadable: fall back to the npm layout */ }
+  try {
+    const readResult = read(path.join(directory, 'codex.cmd'));
+    if (readResult === null) return [];
+    shim = readResult ?? '';
+  } catch { /* unreadable: fall back to the npm layout */ }
   // npm (cmd-shim) writes %dp0%\node_modules\..., pnpm (@zkochan/cmd-shim) %~dp0\... or an absolute path.
   const launcher = LAUNCHER.exec(shim)?.[1];
   if (launcher) roots.push(path.dirname(path.dirname(path.normalize(launcher.replace(/^%~?dp0%?/i, () => directory)))));
@@ -57,11 +70,16 @@ function vendored(root, arch, { exists, realpath }) {
   }
 }
 
-export function resolveCodexExecutable({ env = process.env, exists = fs.existsSync, read = readShim, realpath = fs.realpathSync,
-  arch = process.arch } = {}) {
+export function resolveCodexExecutable({ env = process.env, exists = defaultFileProbe, read = readShim, realpath = fs.realpathSync,
+  arch = process.arch, platform = process.platform } = {}) {
   const override = env.MULTI_AGENT_BRIDGE_CODEX_BIN;
-  if (override) return exists(override) ? override : null;
-  const directories = String(env.PATH ?? env.Path ?? env[Object.keys(env).find(key => key.toUpperCase() === 'PATH')] ?? '').split(path.delimiter).filter(Boolean);
+  if (override) {
+    if (!isLocalAbsolutePath(override, platform)) return null;
+    return exists(override) ? override : null;
+  }
+  const directories = String(env.PATH ?? env.Path ?? env[Object.keys(env).find(key => key.toUpperCase() === 'PATH')] ?? '')
+    .split(path.delimiter)
+    .filter(directory => isLocalAbsolutePath(directory, platform));
   for (const directory of directories) {
     const direct = path.join(directory, 'codex.exe');
     if (exists(direct)) return direct;

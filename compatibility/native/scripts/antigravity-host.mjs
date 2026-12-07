@@ -6,8 +6,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { debuglog } from 'node:util';
+import { isLocalAbsolutePath } from '../lib/child-env.mjs';
 import { isMainModule } from '../lib/entry-point.mjs';
+import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../lib/node-debug.mjs';
+import { readBoundedJson } from '../lib/state-files.mjs';
 import { defaultStateDir } from '../lib/store.mjs';
 import { startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
 
@@ -19,14 +21,17 @@ function readPinnedSidecarEnv(configUrl = STAGED_MCP_CONFIG_URL) {
   const pinned = {};
   try {
     const file = configUrl instanceof URL ? fileURLToPath(configUrl) : String(configUrl);
-    const stat = fs.lstatSync(file);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_CONFIG_BYTES) return pinned;
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    const parentStat = fs.lstatSync(path.dirname(file));
+    if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) return pinned;
+    const parsed = readBoundedJson(file, MAX_CONFIG_BYTES, {
+      invalid: () => new Error('Invalid staged MCP config.'),
+      validate: value => value,
+    });
     const serverEnv = parsed?.mcpServers?.['multi-agent-bridge']?.env;
     if (!serverEnv || typeof serverEnv !== 'object' || Array.isArray(serverEnv)) return pinned;
     for (const key of PINNED_SIDECAR_KEYS) {
       const value = serverEnv[key];
-      if (typeof value === 'string' && value.trim() && path.isAbsolute(value) && !value.includes('${')) {
+      if (typeof value === 'string' && value.trim() && isLocalAbsolutePath(value) && !value.includes('${')) {
         pinned[key] = value;
       }
     }
@@ -43,8 +48,8 @@ export async function runAntigravityHostSidecar({
   stderr = process.stderr,
   configUrl = STAGED_MCP_CONFIG_URL,
 } = {}) {
-  if (debuglog('child_process').enabled) {
-    stderr.write('Antigravity bridge host did not start: disable NODE_DEBUG child_process tracing.\n');
+  if (hasUnsafeNodeDebug(env)) {
+    stderr.write(`Antigravity bridge host did not start: ${UNSAFE_NODE_DEBUG_ADVICE}\n`);
     return 1;
   }
   const lsAddress = env.ANTIGRAVITY_LS_ADDRESS;

@@ -220,13 +220,13 @@ test('backup pruning leaves similarly named entries and links untouched without 
   assert.equal(fs.existsSync(stagedBackups[0]), true, 'A stage with an extra link is no longer a closed installer tree.');
 });
 
-test('backup pruning does not traverse a linked marketplace parent', async t => {
+test('installer refuses a linked marketplace parent without traversing backups', async t => {
   const { homeDir, marketplaceBackups } = backupFixture(t);
   const agents = path.join(homeDir, '.agents');
   const target = path.join(homeDir, 'linked-agents');
   fs.renameSync(agents, target);
   fs.symlinkSync(target, agents, process.platform === 'win32' ? 'junction' : 'dir');
-  await main(['--codex'], installationOptions(homeDir));
+  await assert.rejects(main(['--codex'], installationOptions(homeDir)), /Refusing to replace a symbolic link/);
   for (const filename of marketplaceBackups) assert.equal(fs.readFileSync(filename, 'utf8'), 'previous catalog');
 });
 

@@ -9,6 +9,7 @@ import { createClaudeModInbox } from '../lib/providers/claude/mod-inbox.mjs';
 import { claudeModReceiver } from '../lib/providers/claude/mod-receiver.mjs';
 import { stopProcessProbe } from '../lib/providers/claude/process.mjs';
 import { CALL_DEADLINE_MS, WRITE_RESERVE_MS, startCall, throwIfStopped } from '../lib/call-time.mjs';
+import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../lib/node-debug.mjs';
 import { OUTCOME_SCHEMA, REASONS, errorOutcome, outcome, sendErrorText, tagged } from '../lib/outcome.mjs';
 import { MAX_CODEX_CHAT_LIMIT } from '../lib/providers/codex/desktop.mjs';
 // Load tool modules at startup: late imports could mix versions after an in-place update.
@@ -750,9 +751,9 @@ export async function runMcpServer({ input = process.stdin, output = process.std
 
 // Node resolves the entry module through links (macOS /tmp is /private/tmp), so compare real paths.
 if (isMainModule(import.meta.url)) {
-  // Node logs child argv and environments in the parent before any child-side redaction (PR01).
-  if ((await import('node:util')).debuglog('child_process').enabled) {
-    process.stderr.write('Multi-Agent Bridge did not start: disable NODE_DEBUG child_process tracing, which logs message text and environments.\n');
+  // Node logs child argv, network headers, and environments in the parent before any child-side redaction (PR01).
+  if (hasUnsafeNodeDebug()) {
+    process.stderr.write(`Multi-Agent Bridge did not start: ${UNSAFE_NODE_DEBUG_ADVICE}\n`);
     process.exitCode = 1;
   } else {
     // Pin this worker's modules before an in-place plugin update can replace them.

@@ -133,7 +133,7 @@ for (const entrypoint of ['claude-desktop', 'cli', 'sdk-cli']) test(`doctor vali
 
 test('doctor distinguishes malformed registries and unsupported native schemas safely', windowsOnly, async t => {
   const fixture = await nativeFixture(t);
-  fs.mkdirSync(fixture.stateDir);
+  fs.mkdirSync(fixture.stateDir, { mode: 0o700 });
   fs.writeFileSync(path.join(fixture.stateDir, 'codex-host.json'), '{private malformed registry');
   const registryDir = path.join(fixture.root, 'registry-file');
   fs.writeFileSync(registryDir, 'private registry data');

@@ -179,7 +179,7 @@ test('doctor distinguishes unsupported hard links from an unusable state selecto
   const invalid = await executeBridgeTool('bridge_doctor', {}, { env: { MULTI_AGENT_BRIDGE_STATE_DIR: notDirectory } });
   assert.equal(invalid.ready, false); assert.equal(invalid.issues[0].reason, 'state_unavailable');
   assert.deepEqual(invalid.diagnosis, { reason: 'state_unavailable',
-    next_action: 'Check that both apps select the same usable shared state directory.' });
+    next_action: 'Check that all apps select the same usable shared state directory.' });
   assert.ok(!JSON.stringify(invalid).includes(notDirectory));
 });
 
@@ -211,7 +211,7 @@ test('doctor reports dead sender and manual recovery owners without changing loc
   assert.deepEqual(report.checks.find(c => c.name === 'manual_lock'), { name: 'manual_lock', status: 'fail',
     detail: 'Recovery was interrupted and its owner no longer runs.' });
   assert.deepEqual(report.diagnosis, { reason: 'state_unavailable',
-    next_action: 'Consult the README’s shared-state lock recovery guidance before sending.' });
+    next_action: 'Consult docs/REFERENCE.md’s shared-state lock recovery guidance before sending.' });
   for (const dir of [session.dir, manual]) for (const lock of ['state.lock', 'state.lock.recovery']) assert.equal(fs.readFileSync(path.join(dir, lock), 'utf8'), contents);
 });
 

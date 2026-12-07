@@ -14,10 +14,10 @@ export const COMMON_RUNTIME_FILES = [
   '.codex-plugin/plugin.json', '.claude-plugin/plugin.json',
   'hooks/antigravity-caller.mjs', 'hooks/hooks.json', 'hooks/receive.js',
   'lib/bridge-history.mjs', 'lib/bridge-service.mjs', 'lib/call-store.mjs', 'lib/call-time.mjs',
-  'lib/delivery.mjs', 'lib/entry-point.mjs', 'lib/history-ledger-reader.mjs', 'lib/ledger-worker.mjs',
-  'lib/legacy-environment.mjs', 'lib/local-socket.mjs', 'lib/manual-ledger.mjs', 'lib/manual-service.mjs',
-  'lib/outcome.mjs', 'lib/peer-framing.mjs', 'lib/state-directory.mjs', 'lib/state-files.mjs',
-  'lib/state-lock.mjs', 'lib/store.mjs',
+  'lib/child-env.mjs', 'lib/delivery.mjs', 'lib/entry-point.mjs', 'lib/history-ledger-reader.mjs',
+  'lib/ledger-worker.mjs', 'lib/legacy-environment.mjs', 'lib/local-socket.mjs', 'lib/manual-ledger.mjs',
+  'lib/manual-service.mjs', 'lib/node-debug.mjs', 'lib/outcome.mjs', 'lib/peer-framing.mjs',
+  'lib/state-directory.mjs', 'lib/state-files.mjs', 'lib/state-lock.mjs', 'lib/store.mjs',
   'lib/providers/index.mjs',
   'lib/providers/antigravity/binary.mjs', 'lib/providers/antigravity/caller.mjs',
   'lib/providers/antigravity/client.mjs', 'lib/providers/antigravity/host.mjs', 'lib/providers/antigravity/index.mjs',
@@ -28,7 +28,7 @@ export const COMMON_RUNTIME_FILES = [
   'lib/providers/codex/ssh.mjs', 'lib/providers/codex/ws-jsonrpc.mjs',
   'scripts/antigravity-host.mjs', 'scripts/install.mjs', 'scripts/manifests.mjs', 'scripts/mcp.mjs',
   'skills/bridge/SKILL.md', 'ui/bridge.html',
-  'package.json', 'README.md', 'LICENSE', 'SECURITY.md', 'docs/PRIVACY.md', 'docs/PUBLISHING.md', 'docs/TERMS.md',
+  'package.json', 'README.md', 'LICENSE', 'SECURITY.md', 'docs/PRIVACY.md', 'docs/PUBLISHING.md', 'docs/REFERENCE.md', 'docs/TERMS.md',
   'assets/bridge.svg', 'assets/bridge-dark.svg',
 ];
 export const NATIVE_RUNTIME_FILES = ['config/plugin-source.json', 'config/mcp-source.json', ...COMMON_RUNTIME_FILES];
@@ -49,11 +49,19 @@ export const LOCAL_CONFIG_ENV_VARS = [
   'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST',
 ];
 const PINNED_CONFIG_ENV_VARS = ['MULTI_AGENT_BRIDGE_INSTALL_ROOT', 'MULTI_AGENT_BRIDGE_CLIENT'];
+export const LEGACY_CODEX_ENV_VARS = [
+  'CLAUDE_CODEX_BRIDGE_STATE_DIR', 'CODEX_CLAUDE_BRIDGE_STATE_DIR',
+  'CLAUDE_CODEX_BRIDGE_REGISTRY_DIR', 'CODEX_CLAUDE_BRIDGE_REGISTRY_DIR',
+  'CLAUDE_CODEX_BRIDGE_CODEX_BIN', 'CODEX_CLAUDE_BRIDGE_CODEX_BIN',
+  'CLAUDE_CODEX_BRIDGE_DAEMON', 'CODEX_CLAUDE_BRIDGE_DAEMON',
+  'CLAUDE_CODEX_BRIDGE_SSH_HOST', 'CODEX_CLAUDE_BRIDGE_SSH_HOST',
+];
 export const CODEX_CONTEXT_ENV_VARS = [
   'CODEX_APP_TOOLS_PIPE_PATH', 'CODEX_THREAD_ID', 'CODEX_HOME', 'USERPROFILE', 'HOME', 'PATH',
   'CLAUDE_CONFIG_DIR', 'MULTI_AGENT_BRIDGE_STATE_DIR', 'MULTI_AGENT_BRIDGE_REGISTRY_DIR',
   'MULTI_AGENT_BRIDGE_CODEX_BIN', 'MULTI_AGENT_BRIDGE_DAEMON', 'MULTI_AGENT_BRIDGE_SSH_HOST',
   'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST',
+  ...LEGACY_CODEX_ENV_VARS,
 ];
 export const CLAUDE_CONTEXT_ENV_VARS = ['CLAUDE_CODE_MESSAGING_SOCKET', ...LOCAL_CONFIG_ENV_VARS];
 // Runtime-injected by Antigravity itself; never written as static values or forwarded in Claude/Codex manifests.

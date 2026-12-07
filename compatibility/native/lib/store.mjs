@@ -6,7 +6,7 @@ import { withStateLock, processAlive } from './state-lock.mjs';
 export { withStateLock, withStateLockAsync, processAlive, macLockOwnerAlive, readMacProcessStart } from './state-lock.mjs';
 import { performance } from 'node:perf_hooks';
 import { REASONS, failure, outcome } from './outcome.mjs';
-import { replaceTextSync } from './state-files.mjs';
+import { readBoundedJson, replaceTextSync } from './state-files.mjs';
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 // New attempts carry elapsed time since boot. Civil timestamps are audit fields, not ownership evidence.
 export function interruptedSend(record) {
@@ -70,11 +70,16 @@ export function allocateOrder(session, { lock = withStateLock, save = atomicJson
     const file = path.join(directory, 'clock.json');
     let previous = 0;
     try {
-      const stat = fs.lstatSync(file);
-      if (!stat.isFile() || stat.size > 64) throw new Error();
-      previous = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (!Number.isSafeInteger(previous) || previous < 0 || previous >= Number.MAX_SAFE_INTEGER) throw new Error();
-    } catch (e) { if (e.code !== 'ENOENT') throw failure('The delivery ordering clock cannot be read. Stop both apps and check the shared state before sending.', 'state_unavailable'); }
+      const dirStat = fs.lstatSync(directory);
+      if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) throw new Error();
+      previous = readBoundedJson(file, 64, {
+        invalid: () => new Error(),
+        validate(value) {
+          if (!Number.isSafeInteger(value) || value < 0 || value >= Number.MAX_SAFE_INTEGER) throw new Error();
+          return value;
+        },
+      });
+    } catch (e) { if (e.code !== 'ENOENT') throw failure('The delivery ordering clock cannot be read. Stop all apps and check the shared state before sending.', 'state_unavailable'); }
     const order = Math.max(Math.floor(performance.timeOrigin + performance.now()), previous + 1);
     const saved = save(file, order, { signal });
     return saved ? saved.then(() => order) : order;
@@ -85,8 +90,10 @@ function withLock(session, fn, options) { return withStateLock(session.dir, fn, 
 
 export function readSession(session) {
   const file = session.stateFile || path.join(session.dir, 'state.json');
-  const raw = fs.readFileSync(file, 'utf8');
-  let state; try { state = JSON.parse(raw); } catch { throw failure('Invalid bridge state: the saved delivery records could not be read. Run bridge_doctor before sending.', 'state_unavailable'); }
+  const invalidRead = () => failure('Invalid bridge state: the saved delivery records could not be read. Run bridge_doctor before sending.', 'state_unavailable');
+  const dirStat = fs.lstatSync(path.dirname(file));
+  if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) throw invalidRead();
+  const state = readBoundedJson(file, 32 * 1024 * 1024, { invalid: invalidRead, validate: value => value });
   if (!state || typeof state !== 'object' || state.schemaVersion !== 1 || state.key !== session.key ||
       typeof state.threadId !== 'string' || hash(state.threadId) !== state.key || (session.threadId !== undefined && session.threadId !== state.threadId) || typeof state.cwd !== 'string') {
     throw failure('Invalid bridge state: the saved delivery ledger does not match its owner or format. Check the configured state directory and run bridge_doctor.', 'state_unavailable');
@@ -191,7 +198,8 @@ function messageKey(id, pairId, route) {
 // A failed record written by this version names its reason; one that proves nothing was delivered
 // may be attempted again under the same ID (FB03). Older failed records carry no reason and stay final.
 export function retryableFailure(record) {
-  return record.status === 'failed' && record.retry !== 'new_id' && record.reason !== 'queued_message_too_long' && REASONS[record.reason]?.delivered === false;
+  return record.status === 'failed' && record.retry !== 'new_id' && record.reason !== 'queued_message_too_long' &&
+    typeof record.reason === 'string' && Object.hasOwn(REASONS, record.reason) && REASONS[record.reason].delivered === false;
 }
 
 function validRecord(key, record) {
@@ -335,7 +343,7 @@ export function finishMessage(session, id, { status, error, receipt, pairId, rou
   const savedRoute = validateRoute(route);
   const key = messageKey(id, pairId, savedRoute);
   if (!['submitted', 'failed', 'uncertain'].includes(status)) throw new Error('status must be submitted, failed, or uncertain');
-  if (reason !== undefined && (status !== 'failed' || REASONS[reason]?.delivered !== false)) {
+  if (reason !== undefined && (status !== 'failed' || typeof reason !== 'string' || !Object.hasOwn(REASONS, reason) || REASONS[reason].delivered !== false)) {
     throw new Error('Only a failed record names a reason, and only one that proves no delivery');
   }
   const savedError = jsonValue(error, 'error');

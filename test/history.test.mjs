@@ -13,7 +13,7 @@ import { mockPipe, nativeFixture } from './native-helpers.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 function ledger(fixture, owner) {
-  fs.mkdirSync(fixture.stateDir, { recursive: true });
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
   return createSession({ stateDir: fixture.stateDir, threadId: owner, cwd: fixture.cwd });
 }
 function message(session, from, to, id, text, status = 'submitted', manual = false) {

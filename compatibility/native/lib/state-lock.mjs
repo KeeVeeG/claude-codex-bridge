@@ -9,6 +9,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { readProcessStart } from './providers/claude/process.mjs';
 import { inquire, remainingMs, throwIfStopped } from './call-time.mjs';
 import { ensureStateDirectory } from './state-directory.mjs';
+import { readBoundedJson } from './state-files.mjs';
+import { pinnedPowerShellPath, scrubChildEnv } from './child-env.mjs';
 import { failure } from './outcome.mjs';
 
 const sleep = new Int32Array(new SharedArrayBuffer(4));
@@ -27,7 +29,7 @@ export function processAlive(pid) {
 export function readMacProcessStart(pid, { spawnImpl = spawnSync } = {}) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
   try {
-    const r = spawnImpl('/bin/ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 1000, maxBuffer: 16384, env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } });
+    const r = spawnImpl('/bin/ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 1000, maxBuffer: 16384, env: { ...scrubChildEnv(process.env), LC_ALL: 'C', TZ: 'UTC' } });
     return !r.error && r.status === 0 && typeof r.stdout === 'string' ? iso(r.stdout.trim()) : null;
   } catch { return null; }
 }
@@ -40,8 +42,10 @@ export function macLockOwnerAlive(owner, { isAlive = processAlive, readStart = r
 function syncStart(pid) {
   if (process.platform === 'darwin') return readMacProcessStart(pid);
   if (process.platform !== 'win32') return null;
-  const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToFileTimeUtc().ToString()`], { encoding: 'utf8', windowsHide: true, timeout: 2500, maxBuffer: 16384 });
-  return !r.error && r.status === 0 && isFt(r.stdout?.trim()) ? r.stdout.trim() : null;
+  try {
+    const r = spawnSync(pinnedPowerShellPath(process.env), ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToFileTimeUtc().ToString()`], { encoding: 'utf8', windowsHide: true, timeout: 2500, maxBuffer: 16384, env: scrubChildEnv(process.env) });
+    return !r.error && r.status === 0 && isFt(r.stdout?.trim()) ? r.stdout.trim() : null;
+  } catch { return null; }
 }
 async function asyncStart(pid, { signal, until }) {
   if (!['win32', 'darwin'].includes(process.platform)) return null;
@@ -62,15 +66,20 @@ function publish(file, owner) {
   } finally { try { fs.unlinkSync(tmp); } catch {} }
 }
 function readOwner(file) {
-  const stat = fs.lstatSync(file);
-  const data = stat.isFile() && stat.size < 8192 ? fs.readFileSync(file, 'utf8') : undefined;
-  let value; try { value = JSON.parse(data); } catch {}
-  if (!Number.isSafeInteger(value?.pid) || value.pid <= 0) throw failure('The saved bridge records have an unverifiable lock owner. Quit both apps, stop all bridge servers and installers, back up the complete state and follow the README’s offline lock recovery steps.', 'state_unavailable', { code: 'LOCK_INCOMPLETE' });
-  return value;
+  const incomplete = () => failure('The saved bridge records have an unverifiable lock owner. Quit all apps, stop all bridge servers and installers, back up the complete state and follow the offline lock recovery steps in docs/REFERENCE.md.', 'state_unavailable', { code: 'LOCK_INCOMPLETE' });
+  const parentStat = fs.lstatSync(path.dirname(file));
+  if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) throw incomplete();
+  return readBoundedJson(file, 8192, {
+    invalid: incomplete,
+    validate(value) {
+      if (!value || typeof value !== 'object' || Array.isArray(value) || !Number.isSafeInteger(value.pid) || value.pid <= 0) throw incomplete();
+      return value;
+    },
+  });
 }
 // Read-only doctor check. Never acquire, remove or refresh either lock while diagnosing it.
 export async function inspectStateLocks(directory, { signal, probe = pid => asyncStart(pid, { signal, until: mono() + 750 }) } = {}) {
-  const offline = 'Quit both apps, stop every bridge server and installer, and back up the complete state. Follow the offline lock recovery steps in the README; do not resend to reconstruct a receipt.';
+  const offline = 'Quit all apps, stop every bridge server and installer, and back up the complete state. Follow the offline lock recovery steps in docs/REFERENCE.md; do not resend to reconstruct a receipt.';
   try {
     const stat = fs.lstatSync(directory);
     if (!stat.isDirectory() || stat.isSymbolicLink()) return { status: 'fail', detail: 'The lock location cannot be verified. Check the configured state directory.' };
@@ -193,7 +202,7 @@ function* transaction(directory, callback, io) {
       if (e.code !== 'EEXIST') { yield* retry(e); continue; }
       let guardian;
       try { guardian = readOwner(guard); } catch (e) { if (e.code !== 'ENOENT') yield* retry(e); continue; }
-      if (!(yield* alive(guardian, io))) throw failure('Bridge lock recovery was interrupted. Quit both apps, stop all bridge servers and installers, back up the complete state and follow the README’s offline lock recovery steps.', 'state_unavailable', { code: 'LOCK_RECOVERY_INTERRUPTED' });
+      if (!(yield* alive(guardian, io))) throw failure('Bridge lock recovery was interrupted. Quit all apps, stop all bridge servers and installers, back up the complete state and follow the offline lock recovery steps in docs/REFERENCE.md.', 'state_unavailable', { code: 'LOCK_RECOVERY_INTERRUPTED' });
       yield io.pause(15, true); continue;
     }
     try {

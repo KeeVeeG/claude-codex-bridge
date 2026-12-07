@@ -61,7 +61,10 @@ function registryPaths(stateDir) {
 
 function checkDirectory(directory) {
   const stat = fs.lstatSync(directory);
-  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Codex host registry must use a real local state directory.');
+  if (!stat.isDirectory() || stat.isSymbolicLink() ||
+      (process.platform !== 'win32' && typeof process.getuid === 'function' && (stat.uid !== process.getuid() || (stat.mode & 0o077)))) {
+    throw new Error('Codex host registry must use a private real local state directory.');
+  }
 }
 
 /** Publish an endpoint from verified Codex context. This is a local address

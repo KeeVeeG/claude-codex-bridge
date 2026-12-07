@@ -22,8 +22,8 @@ test('R3P04: recorded after_fix names the exact retry flag; an unrecorded refusa
   assert.doesNotMatch(sendErrorText(message, outcome(reason)), /retry_failed/);
 });
 
-test('EC09: README documents each outcome code once, with a cause and a repair', () => {
-  const section = fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8').split('### Outcome reasons\n')[1]?.split('\n### ')[0] ?? '';
+test('EC09: docs/REFERENCE.md documents each outcome code once, with a cause and a repair', () => {
+  const section = fs.readFileSync(new URL('../docs/REFERENCE.md', import.meta.url), 'utf8').split('### Outcome reasons\n')[1]?.split('\n### ')[0] ?? '';
   const codes = [...section.matchAll(/^\| `([a-z_]+)` \| [^|\n]+ \| [^|\n]+ \|$/gm)].map(match => match[1]);
   assert.deepEqual(codes.sort(), Object.keys(REASONS).sort());
 });
@@ -183,7 +183,7 @@ test('EC06: an unverifiable lock owner is repaired offline, not through the stop
   const f = await nativeFixture(t); fs.writeFileSync(path.join(f.root, 'state.lock'), '{}');
   const { withStateLockAsync } = await import('../lib/store.mjs');
   await assert.rejects(withStateLockAsync(f.root, () => {}), error => /offline lock recovery steps/.test(error.message) && !/bridge_doctor/.test(error.message));
-  assert.match(fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8'), /^### Offline lock recovery$/m);
+  assert.match(fs.readFileSync(new URL('../docs/REFERENCE.md', import.meta.url), 'utf8'), /^### Offline lock recovery$/m);
   assert.equal(fs.existsSync(path.join(f.root, 'state.lock')), true);
   assert.equal(fs.readFileSync(path.join(f.root, 'state.lock'), 'utf8'), '{}');
 });

@@ -745,7 +745,7 @@
   }
 
   // Words. "Handed to Claude Code" is what the bridge proves: a write, not a read (V03).
-  const SEND_REASONS = {
+  const SEND_REASONS = Object.assign(Object.create(null), {
     target_unavailable: ['The Claude Code inbox is unavailable.', 'Check its Peer address in Claude Code, then refresh the list.', 'refresh'],
     target_changed: ['The Claude Code conversation restarted or changed.', 'Refresh the list, check the conversation, then send again.', 'refresh'],
     target_busy: ['Claude Code was busy.', 'Send again.'],
@@ -775,20 +775,22 @@
     ssh_executable_missing: ['The remote shell could not find Codex.', 'Check its login PATH.'],
     queued_message_too_long: ['The message exceeds the queue limit.', 'Shorten the text before sending.'],
     internal_error: ['The bridge failed before sending.', 'Send again; if it repeats, ask Codex to run bridge_doctor.'],
-  };
-  const NOTICE_REASONS = { state_unavailable: 'the bridge could not write its local state', target_busy: 'Codex was busy', request_rejected: 'Codex refused it',
+  });
+  const NOTICE_REASONS = Object.assign(Object.create(null), { state_unavailable: 'the bridge could not write its local state', target_busy: 'Codex was busy', request_rejected: 'Codex refused it',
     route_unavailable: 'this Codex chat could not be reached', protocol_incompatible: 'this Codex version does not accept it', deadline: 'it ran out of time',
-    cancelled: 'it was cancelled', setup_incomplete: 'the bridge is not fully set up', target_unavailable: 'this Codex chat was not available' };
+    cancelled: 'it was cancelled', setup_incomplete: 'the bridge is not fully set up', target_unavailable: 'this Codex chat was not available' });
   // Only bridge-owned copy repairs; raw transport diagnostics can contain private data.
   function copyRepair(row) {
-    const fixes = { protocol_incompatible: 'Use a Codex Desktop build with target-host support before posting the copy.',
+    const fixes = Object.assign(Object.create(null), { protocol_incompatible: 'Use a Codex Desktop build with target-host support before posting the copy.',
       state_unavailable: 'Restore write access and refresh.', target_unavailable: 'Open the owning chat in Codex Desktop.',
       route_unavailable: 'Check the route to the owning Codex chat.', setup_incomplete: 'Run bridge_doctor and fix the reported setup issue.',
-      access_denied: 'Check authorization for this Codex chat.', request_rejected: 'Check why Codex refused the copy before posting it again.' };
-    return fixes[row.notice_reason] || (row.notice_retry === 'after_fix' ? 'Resolve the reported bridge problem before posting the copy.' : '');
+      access_denied: 'Check authorization for this Codex chat.', request_rejected: 'Check why Codex refused the copy before posting it again.' });
+    const knownFix = typeof row.notice_reason === 'string' && Object.hasOwn(fixes, row.notice_reason) ? fixes[row.notice_reason] : '';
+    return knownFix || (row.notice_retry === 'after_fix' ? 'Resolve the reported bridge problem before posting the copy.' : '');
   }
   function failureText(pending, sessionId) {
-    const [what, step, extra] = SEND_REASONS[pending.reason] ?? ['The bridge did not send it.', 'Send again.', 'detail'];
+    const known = typeof pending.reason === 'string' && Object.hasOwn(SEND_REASONS, pending.reason) ? SEND_REASONS[pending.reason] : null;
+    const [what, step, extra] = known ?? ['The bridge did not send it.', 'Send again.', 'detail'];
     if (!state.chats.get(sessionId)?.live && ['same_id','after_fix'].includes(pending.retry)) return [what, 'Open this conversation in Claude Code, then refresh the list.', 'refresh'];
     return [extra === 'detail' && pending.detail ? `${what} ${pending.detail.slice(0, 300)}` : what, step, extra];
   }
@@ -808,11 +810,14 @@
     if (row.notice_note === 'retry_refused') return ['The copy could not be posted again. Check this Codex chat; Claude Code did not get the message again.', 'failed'];
     if (row.notice_delivered === true || row.notice_status === 'submitted') return ['Copy posted in this Codex chat', ''];
     if (row.notice_omitted) return ['No copy in this Codex chat: the notice ledger shared with older bridge versions is full. Do not resend the message to Claude Code.', 'warning'];
-    if (row.notice_delivered === false) return [[`Copy not posted: ${NOTICE_REASONS[row.notice_reason] ?? 'the copy was refused'}.`, copyRepair(row)].filter(Boolean).join(' '), 'failed'];
+    if (row.notice_delivered === false) {
+      const knownReason = typeof row.notice_reason === 'string' && Object.hasOwn(NOTICE_REASONS, row.notice_reason) ? NOTICE_REASONS[row.notice_reason] : null;
+      return [[`Copy not posted: ${knownReason ?? 'the copy was refused'}.`, copyRepair(row)].filter(Boolean).join(' '), 'failed'];
+    }
     if (row.notice_status === 'pending') return row.notice_retryable ? ['No copy in this Codex chat yet: the send stopped before posting it.', 'warning'] : ['Posting a copy in this Codex chat…', ''];
     if (row.notice_status === 'uncertain') return ['The copy for this Codex chat may not have been posted. Check this chat; it is not posted again automatically.', 'warning'];
     if (row.notice_status === 'failed') {
-      const reason = NOTICE_REASONS[row.notice_reason];
+      const reason = typeof row.notice_reason === 'string' && Object.hasOwn(NOTICE_REASONS, row.notice_reason) ? NOTICE_REASONS[row.notice_reason] : undefined;
       return row.notice_retryable ? [[`Copy for this Codex chat not posted${reason ? `: ${reason}` : ''}.`, copyRepair(row)].filter(Boolean).join(' '), 'failed']
         : ['Copy for this Codex chat not posted. Check this chat; do not resend the message to Claude Code.', 'failed'];
     }

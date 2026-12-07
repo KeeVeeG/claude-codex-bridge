@@ -531,14 +531,15 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
   assert.equal(externalProbe.binaryAvailable, true);
 
   // Run real hooks/antigravity-caller.mjs child process to record active conversation
+  const hookEnv = cleanBaseEnv({ MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir });
   const hookRes = await runHookSubprocess(
     { hookEventName: 'PreInvocation', conversationId: 'ag-caller-9', cwd: fixture.cwd },
-    { env: cleanBaseEnv({ MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir }) },
+    { env: hookEnv },
   );
   assert.equal(hookRes.code, 0, hookRes.stderr);
   assert.equal(hookRes.stdout, '{}\n');
 
-  // Antigravity -> Claude (list_conversations + send via hook identity + send via _meta identity)
+  // Antigravity -> Claude (list_conversations + PreInvocation-only fail closed + PreToolUse hook + _meta)
   const agListClaude = await agMcp.request('tools/call', {
     name: 'list_conversations',
     arguments: { app: 'claude' },
@@ -546,14 +547,37 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
   assert.equal(agListClaude.result.isError, undefined, JSON.stringify(agListClaude.result));
   assert.equal(agListClaude.result.structuredContent.conversations.some(c => c.id === claudeSessionId), true);
 
+  const agSendClaudeArgs = {
+    app: 'claude',
+    target_id: claudeSessionId,
+    message: 'Hello Claude from Antigravity via hook!',
+    message_id: 'int-ag-claude-hook',
+  };
+  // PreInvocation alone MUST fail closed for send (HIGH-1)
+  const agSendWithoutPtu = await agMcp.request('tools/call', {
+    name: 'send',
+    arguments: agSendClaudeArgs,
+  });
+  assert.equal(agSendWithoutPtu.result.isError, true);
+  assert.equal(agSendWithoutPtu.result._meta['multi-agent-bridge/outcome'].outcome.reason, 'caller_unverified');
+
+  const ptuClaude = await runHookSubprocess(
+    {
+      hookEventName: 'PreToolUse',
+      conversationId: 'ag-caller-9',
+      toolCall: {
+        id: 'call_int_ag_claude',
+        name: 'call_mcp_tool',
+        args: { ServerName: 'multi-agent-bridge', ToolName: 'send', Arguments: agSendClaudeArgs },
+      },
+    },
+    { env: hookEnv },
+  );
+  assert.equal(ptuClaude.code, 0, ptuClaude.stderr);
+
   const agSendClaudeViaHook = await agMcp.request('tools/call', {
     name: 'send',
-    arguments: {
-      app: 'claude',
-      target_id: claudeSessionId,
-      message: 'Hello Claude from Antigravity via hook!',
-      message_id: 'int-ag-claude-hook',
-    },
+    arguments: agSendClaudeArgs,
   });
   assert.equal(agSendClaudeViaHook.result.isError, undefined, JSON.stringify(agSendClaudeViaHook.result));
   assert.deepEqual(agSendClaudeViaHook.result.structuredContent.delivery.from, { app: 'antigravity', id: 'ag-caller-9' });
@@ -584,14 +608,29 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
     assert.equal(agListCodex.result.isError, undefined, JSON.stringify(agListCodex.result));
     assert.equal(agListCodex.result.structuredContent.conversations.some(c => c.id === codexThreadId), true);
 
+    const agSendCodexArgs = {
+      app: 'codex',
+      target_id: codexThreadId,
+      message: 'Hello Codex from Antigravity!',
+      message_id: 'int-ag-codex-1',
+    };
+    const ptuCodex = await runHookSubprocess(
+      {
+        hookEventName: 'PreToolUse',
+        conversationId: 'ag-caller-9',
+        toolCall: {
+          id: 'call_int_ag_codex',
+          name: 'call_mcp_tool',
+          args: { ServerName: 'multi-agent-bridge', ToolName: 'send', Arguments: agSendCodexArgs },
+        },
+      },
+      { env: hookEnv },
+    );
+    assert.equal(ptuCodex.code, 0, ptuCodex.stderr);
+
     const agSendCodex = await agMcp.request('tools/call', {
       name: 'send',
-      arguments: {
-        app: 'codex',
-        target_id: codexThreadId,
-        message: 'Hello Codex from Antigravity!',
-        message_id: 'int-ag-codex-1',
-      },
+      arguments: agSendCodexArgs,
     });
     assert.equal(agSendCodex.result.isError, undefined, JSON.stringify(agSendCodex.result));
     assert.deepEqual(agSendCodex.result.structuredContent.delivery.from, { app: 'antigravity', id: 'ag-caller-9' });
@@ -606,7 +645,21 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
     assert.equal(macCodexList.result._meta['multi-agent-bridge/outcome'].outcome.reason, 'setup_incomplete');
   }
 
-  // list_deliveries for Antigravity caller (resolved via hook -> ag-caller-9, isolated from ag-idle-1)
+  // list_deliveries for Antigravity caller (requires PreToolUse hook -> ag-caller-9, isolated from ag-idle-1)
+  const ptuDeliveries = await runHookSubprocess(
+    {
+      hookEventName: 'PreToolUse',
+      conversationId: 'ag-caller-9',
+      toolCall: {
+        id: 'call_int_ag_deliv',
+        name: 'call_mcp_tool',
+        args: { ServerName: 'multi-agent-bridge', ToolName: 'list_deliveries', Arguments: {} },
+      },
+    },
+    { env: hookEnv },
+  );
+  assert.equal(ptuDeliveries.code, 0, ptuDeliveries.stderr);
+
   const agDeliveries = await agMcp.request('tools/call', {
     name: 'list_deliveries',
     arguments: {},

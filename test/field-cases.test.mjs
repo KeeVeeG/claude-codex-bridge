@@ -289,7 +289,7 @@ test('the conversation catalog offers a Claude registration as live only with a 
 
 test('the saved conversation catalog finds a conversation by its generated Claude title when it has no custom one (L05)', async t => {
   const setup = await world(t);
-  fs.mkdirSync(setup.stateDir, { recursive: true });
+  fs.mkdirSync(setup.stateDir, { recursive: true, mode: 0o700 });
   const project = path.join(setup.root, 'projects', 'encoded-project');
   fs.mkdirSync(project, { recursive: true });
   const write = (sessionId, records) => fs.writeFileSync(path.join(project, `${sessionId}.jsonl`),

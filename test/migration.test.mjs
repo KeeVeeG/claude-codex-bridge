@@ -181,7 +181,7 @@ test('an existing Windows case alias selects the exact same real default', { ski
   if (!fs.existsSync(configured)) return t.skip('The test volume does not resolve a case alias');
   const env = { MULTI_AGENT_BRIDGE_STATE_DIR: configured };
   assert.equal(defaultStateDir({ homeDir: f.homeDir, env }), destination);
-  fs.mkdirSync(f.oldState);
+  fs.mkdirSync(f.oldState, { mode: 0o700 });
   assert.throws(() => defaultStateDir({ homeDir: f.homeDir, env }), /separate/);
 });
 

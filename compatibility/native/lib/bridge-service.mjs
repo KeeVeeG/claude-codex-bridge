@@ -76,6 +76,14 @@ function shouldUseAntigravityCaller(context, config, meta) {
   return ambientAntigravityHint(config.env) && !codexHint(config.env) && !hasRegisteredClaudeParent(context, config);
 }
 
+const hasReason = reason => typeof reason === 'string' && Object.hasOwn(REASONS, reason);
+
+function assertNotClaudeSubagent(meta) {
+  if (meta && (Object.hasOwn(meta, 'claudecode/agentId') || Object.hasOwn(meta, 'claudecode/parentToolUseId'))) {
+    throw failure('Only main Claude Code conversations may use bridge tools; subagent calls are refused.', 'access_denied');
+  }
+}
+
 async function identifyCaller(context, config, toolCallInfo) {
   const meta = context.metadata || {};
   const hasCodexMetadata = hasCodexCallerMetadata(meta);
@@ -100,8 +108,10 @@ async function identifyCaller(context, config, toolCallInfo) {
       antigravity: config.antigravity,
       antigravityClient: Boolean(context.antigravityClient),
       verify: Boolean(toolCallInfo?.verify),
+      allowSessionFallback: !['send', 'list_deliveries'].includes(toolCallInfo?.name),
     });
   }
+  assertNotClaudeSubagent(meta);
   const endpoint = await resolveClaudeCaller({
     registryDir: config.registryDir,
     parentPid: context.parentPid ?? process.ppid,
@@ -156,7 +166,7 @@ function inspectStateDirectory(stateDir) {
     try {
       fs.writeFileSync(file, '', { flag: 'wx', mode: 0o600 });
       try { fs.linkSync(file, link); } catch {
-        return { status: 'fail', detail: 'The state directory cannot create the hard links required for writer locks. Use a private writable local volume with hard-link support in both apps; stop all bridge sessions before moving state.' };
+        return { status: 'fail', detail: 'The state directory cannot create the hard links required for writer locks. Use a private writable local volume with hard-link support in all apps; stop all bridge sessions before moving state.' };
       }
     } finally {
       for (const entry of [link, file]) try { fs.unlinkSync(entry); } catch (e) { if (e.code !== 'ENOENT') throw e; }
@@ -245,15 +255,15 @@ async function bridgeDoctor(context, config) {
       callerDiagnosis = { reason: 'caller_unverified', next_action: 'Run bridge_doctor again from the same conversation when it responds.' };
     } else {
       if (error.application) application = error.application;
-      const specific = error.missingTaskContext || ['caller_invalid', 'caller_changed', 'identity_check_unavailable'].includes(error.reason);
+      const specific = error.missingTaskContext || ['access_denied', 'caller_invalid', 'caller_changed', 'identity_check_unavailable'].includes(error.reason);
       add('caller', 'fail', specific ? error.message : application === 'unknown'
-        ? 'No caller identity is available. Run this tool from the intended Claude Code or Codex conversation.'
+        ? 'No caller identity is available. Run this tool from the intended Claude Code, Codex, or Antigravity conversation.'
         : application === 'codex'
         ? 'This call has no valid Codex task context. Run the tool from an open Codex task with the bridge enabled.'
         : application === 'antigravity'
         ? 'The calling Antigravity conversation could not be verified. Check Antigravity hooks or conversation metadata.'
         : 'The direct Claude parent session could not be verified. Open the bridge in the intended Claude Code session.',
-      REASONS[error.reason] ? error.reason : 'caller_invalid');
+      hasReason(error.reason) ? error.reason : 'caller_invalid');
       const next_action = error.missingTaskContext ? 'Run bridge_doctor from the intended open conversation with the bridge enabled.' : {
         caller_invalid: 'Run bridge_doctor from the intended open conversation with the bridge enabled.',
         caller_changed: 'Run bridge_doctor from the conversation you intended to use.',
@@ -285,7 +295,7 @@ async function bridgeDoctor(context, config) {
       const outbound = name === 'host_lock' ? desktopCaller : who && name !== 'manual_lock';
       add(name, issue.status, outbound ? issue.detail : doctorFact(issue.detail), 'state_unavailable');
       if (outbound && issue.status === 'fail') stateDiagnosis ??= {
-        reason: 'state_unavailable', next_action: 'Consult the README’s shared-state lock recovery guidance before sending.',
+        reason: 'state_unavailable', next_action: 'Consult docs/REFERENCE.md’s shared-state lock recovery guidance before sending.',
       };
     }
   }
@@ -299,13 +309,12 @@ async function bridgeDoctor(context, config) {
       add('codex_registration', busy ? 'warning' : 'fail', 'The verified Codex Desktop task could not be registered.', busy ? 'state_busy' : 'state_unavailable');
     }
   }
+  const agRelevant = await antigravityProvider.isRelevant(config, { who, application, signal });
   const [permissions, codex, claude, antigravity] = await Promise.all([
     privacy,
     codexProvider.doctor(context, config, { who, signal }),
     claudeProvider.doctor(context, config, { who, callerProbeError: application === 'claude' ? callerProbeError : undefined, signal, budgetMs: DOCTOR_BUDGETS.claudeInboxMs }),
-    antigravityProvider.isRelevant(config, { who, application })
-      ? antigravityProvider.doctor(context, config, { who, signal })
-      : Promise.resolve(null),
+    agRelevant ? antigravityProvider.doctor(context, config, { who, signal }) : Promise.resolve(null),
   ]);
   if (registrationError && (registrationError.reason === 'state_unavailable' ||
       ['EACCES', 'EROFS', 'ENOSPC', 'EDQUOT'].includes(registrationError.code) ||
@@ -315,28 +324,55 @@ async function bridgeDoctor(context, config) {
   if (permissions) checks.splice(privacyAt, 0, { name: 'state_permissions', status: 'warning', detail: permissions, reason: 'setup_incomplete' });
   const codexReachable = codex.reachable;
   const claudeReachable = claude.reachable;
-  const codexChecks = who?.kind === 'antigravity' && claudeReachable && !codexReachable
-    ? codex.checks.map(check => (check.status === 'fail' && check.reason !== 'state_unavailable' ? { ...check, status: 'warning' } : check))
+  const antigravityReady = Boolean(antigravity?.reachable) && Boolean(antigravity?.binaryAvailable);
+  const downgradePeer = peerChecks => peerChecks.map(check => (
+    check.status === 'fail' && check.reason !== 'state_unavailable' ? { ...check, status: 'warning' } : check
+  ));
+  const codexChecks = ((who?.kind === 'antigravity' && claudeReachable) || (who?.kind === 'claude' && antigravityReady)) && !codexReachable
+    ? downgradePeer(codex.checks)
     : codex.checks;
-  const claudeChecks = who?.kind === 'antigravity' && codexReachable && !claudeReachable
-    ? claude.checks.map(check => (check.status === 'fail' && check.reason !== 'state_unavailable' ? { ...check, status: 'warning' } : check))
+  const claudeChecks = ((who?.kind === 'antigravity' && codexReachable) || (who?.kind === 'codex' && antigravityReady)) && !claudeReachable
+    ? downgradePeer(claude.checks)
     : claude.checks;
-  checks.push(...codexChecks, ...claudeChecks, ...(antigravity ? antigravity.checks : []));
-  const outboundDiagnosis = who?.kind === 'claude' ? codex.diagnosis
-    : who?.kind === 'codex' ? claude.diagnosis
-    : who?.kind === 'antigravity'
-      ? (antigravity?.diagnosis ?? (!claudeReachable && !codexReachable
-        ? { reason: 'route_unavailable', next_action: 'Start a live Claude Code session or Codex task so Antigravity has a reachable peer.' }
-        : undefined))
-      : undefined;
+  const antigravityChecks = antigravity
+    ? (((who?.kind === 'claude' && codexReachable) || (who?.kind === 'codex' && claudeReachable)) && !antigravityReady
+        ? downgradePeer(antigravity.checks)
+        : antigravity.checks)
+    : [];
+  checks.push(...codexChecks, ...claudeChecks, ...antigravityChecks);
+  let outboundDiagnosis;
+  if (who?.kind === 'claude') {
+    if (!codexReachable && !antigravityReady) {
+      const codexUnused = !codex.checks.some(c => c.name === 'codex_registry' && c.status === 'pass') &&
+        codex.diagnosis?.reason !== 'protocol_incompatible' &&
+        codex.diagnosis?.reason !== 'state_unavailable';
+      outboundDiagnosis = (antigravity?.diagnosis && (!codex.diagnosis || codexUnused))
+        ? antigravity.diagnosis
+        : (codex.diagnosis ?? antigravity?.diagnosis);
+    }
+  } else if (who?.kind === 'codex') {
+    if (!claudeReachable && !antigravityReady) {
+      const claudeUnused = claude.checks.some(c => c.name === 'claude_registry' && c.status === 'fail' && c.reason === 'target_unavailable');
+      outboundDiagnosis = (antigravity?.diagnosis && (!claude.diagnosis || claudeUnused))
+        ? antigravity.diagnosis
+        : (claude.diagnosis ?? antigravity?.diagnosis);
+    }
+  } else if (who?.kind === 'antigravity') {
+    outboundDiagnosis = antigravity?.diagnosis ?? (!claudeReachable && !codexReachable
+      ? (codex.diagnosis ?? { reason: 'route_unavailable', next_action: 'Start a live Claude Code session or Codex task so Antigravity has a reachable peer.' })
+      : undefined);
+  }
   const diagnosis = stateDiagnosis ?? callerDiagnosis ?? outboundDiagnosis;
-  // Keep the 1.0 overall readiness contract for Claude/Codex callers. Antigravity requires
-  // its own host+binary and at least one reachable peer side (Claude or Codex).
-  const ready = who?.kind === 'antigravity'
-    ? Boolean(antigravity?.reachable) && Boolean(antigravity?.binaryAvailable) && (claudeReachable || codexReachable) &&
-      checks.every(check => check.status !== 'fail')
-    : Boolean(who) && !registrationError && codexReachable && claudeReachable &&
-      checks.every(check => check.status !== 'fail');
+  // Symmetric 2-app readiness: each caller needs its own side plus at least one reachable peer.
+  const ready = !who || registrationError || !checks.every(check => check.status !== 'fail')
+    ? false
+    : who.kind === 'antigravity'
+      ? antigravityReady && (claudeReachable || codexReachable)
+      : who.kind === 'claude'
+        ? claudeReachable && (codexReachable || antigravityReady)
+        : who.kind === 'codex'
+          ? codexReachable && (claudeReachable || antigravityReady)
+          : false;
   const client = who ? getProvider(who.kind).clientName(who) : 'unknown';
   return {
     application,
@@ -350,7 +386,7 @@ async function bridgeDoctor(context, config) {
 
 /** Errors a transport adapter raised without naming a reason, classified by their typed fields. */
 function transportReason(error, signal, provider) {
-  if (REASONS[error.reason]) return error.reason;
+  if (hasReason(error.reason)) return error.reason;
   if (signal?.reason?.code === 'BRIDGE_OUTPUT_BUSY') return 'server_busy';
   if (error.code === 'BRIDGE_DEADLINE') return 'deadline';
   // An adapter's own abort error does not say whether the client cancelled or the deadline passed.
@@ -367,7 +403,7 @@ const explicitRouteAdvice = 'Confirm with the user whether the session is open i
 /** The answer for an exact earlier attempt with this message_id; only a submitted one is a result. */
 function replay(record) {
   if (record.status === 'submitted') return { delivery: publicDelivery(record), outcome: outcome('already_submitted', { record }) };
-  if (record.status === 'failed' && REASONS[record.reason]?.delivered === false) {
+  if (record.status === 'failed' && hasReason(record.reason) && REASONS[record.reason].delivered === false) {
     const repair = record.retry === 'new_id' ? explicitRouteAdvice : record.reason === 'queued_message_too_long' ? 'Shorten the message and use a new ID.' : 'To retry after fixing the cause, use retry_failed: true with the original ID, route and text.';
     throw failure(`No new send was made. This ID has a recorded no-write failure. ${repair}`, record.reason, { outcome: outcome(record.reason, { record }) });
   }
@@ -385,7 +421,31 @@ async function listConversations(args, context, config) {
   if (args.limit !== undefined && (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > provider.maxListLimit)) {
     throw failure(`limit must be an integer from 1 to ${provider.maxListLimit}${args.app === 'codex' ? ' for codex' : ''}.`, 'invalid_argument');
   }
-  const who = provider.listRequiresCaller
+  const meta = context.metadata || {};
+  assertNotClaudeSubagent(meta);
+  const notClaude = !config.env.CLAUDE_CODE_MESSAGING_SOCKET && context.claudeClient !== true;
+  // Best-effort consume a matching Antigravity PreToolUse entry so it doesn't linger,
+  // without failing read-only listings of another app when caller identity isn't needed.
+  if (notClaude && shouldUseAntigravityCaller(context, config, meta)) {
+    try {
+      await resolveAntigravityCaller({
+        metadata: meta,
+        env: config.env,
+        stateDir: config.stateDir,
+        toolName: 'list_conversations',
+        args,
+        signal: context.signal,
+        antigravity: config.antigravity,
+        antigravityClient: Boolean(context.antigravityClient),
+        verify: false,
+        allowSessionFallback: false,
+      });
+    } catch {
+      // Listing another app does not require verified Antigravity caller identity.
+    }
+  }
+  const needsCodexCaller = provider.listRequiresCaller && notClaude && (hasCodexCallerMetadata(meta) || codexHint(config.env));
+  const who = needsCodexCaller
     ? await caller(context, config, { publish: false, toolCallInfo: { name: 'list_conversations', args, verify: false } })
     : undefined;
   return provider.list(args, who ? { ...context, who } : context, config);
@@ -414,6 +474,14 @@ async function sendMessage(args, context, config, who) {
   const prior = await repairSettlement(lookup.session, lookup.prior, signal);
   const retryFailed = args.retry_failed === true && typeof args.message_id === 'string';
   if (args.retry_failed === true && !prior) throw failure('Retry requires an existing explicit message_id with a recorded no-write failure on this route. No new send was made.', 'invalid_argument');
+  if (prior && retryFailed && prior.retryable && prior.requestedTransport !== draft.requestedTransport) {
+    const bound = prior.requestedTransport ?? 'auto';
+    throw failure(
+      `No new send was made. This message_id is bound to transport "${bound}". Switching transport requires a fresh message_id without retry_failed.`,
+      'invalid_argument',
+      { record: prior },
+    );
+  }
   if (prior && !(retryFailed && prior.retryable && prior.requestedTransport === draft.requestedTransport)) {
     if (prior.interrupted) {
       let current;
@@ -452,7 +520,7 @@ async function sendMessage(args, context, config, who) {
       } catch (error) {
         // Only a proven non-delivery is failed; anything that may have written stays uncertain.
         const reason = error.deliveryUnknown === true ? 'delivery_unconfirmed' : transportReason(error, signal, provider);
-        const status = REASONS[reason].delivered === false ? 'failed' : 'uncertain';
+        const status = hasReason(reason) && REASONS[reason].delivered === false ? 'failed' : 'uncertain';
         let saved = true;
         const terminal = { status, route, attemptId: reserved.message.attemptId, error: error.message, ...(status === 'failed' ? { reason, ...(error.retry === 'new_id' ? { retry: 'new_id' } : {}) } : {}) };
         try { await waitForSettlement(finishMessage(session, messageId, terminal), signal); }
@@ -512,7 +580,7 @@ async function runBridgeTool(name, args, context) {
     if (name !== 'bridge_doctor' || error.reason !== 'state_unavailable') throw error;
     const checks = [{ name: 'state_directory', status: 'fail', detail: error.message }];
     return { application: 'unknown', ready: false, checks, issues: issuesOf([{ ...checks[0], reason: error.reason }]),
-      diagnosis: { reason: error.reason, next_action: 'Check that both apps select the same usable shared state directory.' } };
+      diagnosis: { reason: error.reason, next_action: 'Check that all apps select the same usable shared state directory.' } };
   }
   if (name === 'bridge_doctor') return bridgeDoctor(context, config);
   if (name === 'list_conversations') return listConversations(args, context, config);
