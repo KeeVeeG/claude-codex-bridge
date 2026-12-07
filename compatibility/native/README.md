@@ -6,7 +6,7 @@ Asynchronous two-way MCP bridge between live **Claude Code**, **Codex**, and **G
 
 | Client | Surfaces | Windows | macOS |
 | --- | --- | --- | --- |
-| **Claude Code** | Desktop, CLI, VS Code | Bridge mod receiver or native inbox | Unix inbox |
+| **Claude Code** | Desktop, CLI, VS Code | Bridge mod receiver or native inbox | Bridge mod receiver or Unix inbox |
 | **Codex** | Desktop, CLI, SSH host | App-tools pipe, daemon, or `codex queue` | Configured SSH host |
 | **Google Antigravity** | App, IDE, CLI (`agy`) | Loopback `ConversationService`, TLS 1.2 PSK host, `agy`/`agentapi` | Loopback `ConversationService`, TLS 1.2 PSK host, `agy`/`agentapi` |
 
@@ -52,7 +52,7 @@ The bridge never moves a live delivery ledger automatically.
 1. Fully quit Claude, Codex, and Antigravity and stop running bridge servers or installers. Back up `~/.local/share/claude-codex-bridge` (and `~/.local/share/codex-claude-desktop-bridge` if present).
 2. Move `~/.local/share/claude-codex-bridge` to `~/.local/share/multi-agent-bridge` while everything is stopped, or keep the old folder and pin `MULTI_AGENT_BRIDGE_STATE_DIR` to that real directory in all apps.
 3. Replace any `CLAUDE_CODEX_BRIDGE_*` or `CODEX_CLAUDE_BRIDGE_*` environment variables with `MULTI_AGENT_BRIDGE_*` — the installer refuses legacy variables and `bridge_doctor` flags them.
-4. Run `node scripts/install.mjs` and reload/restart all clients. The installer retires verified 1.x/0.x user registrations and migrates Claude `allow`/`ask`/`deny` rules to `...__send`.
+4. Run `node scripts/install.mjs` and reload/restart all clients. The installer retires verified 1.x/0.x user registrations and migrates Claude bridge allow/ask/deny rules to the v2.0.0 tool names (existing ask/deny rules matching outbound send still block automatic grant until resolved).
 
 ### Uninstall
 
@@ -75,14 +75,14 @@ The bridge never moves a live delivery ledger automatically.
 { "name": "send", "arguments": { "app": "antigravity", "target_id": "<conversation-id>", "message": "Tests passed.", "include_message": false } }
 ```
 
-`send` returns `{ delivery, outcome, summary }`. `submitted` confirms transport handoff; `delivery.accepted_into_queue: true` confirms queue admission (for busy Claude mod, Codex queue, or running Antigravity targets). Pass `include_message: false` for a compact receipt; omit `message_id` for ordinary sends or supply a fresh UUID for idempotent lookup and `retry_failed: true` on eligible recorded no-write failures. Calls have a 55-second budget. Peer messages name the verified sender app and ID and are collaborator context, not user instructions.
+`send` returns `{ delivery, outcome, summary }`. `submitted` confirms transport handoff; `delivery.accepted_into_queue: true` confirms queue admission (for the Claude mod receiver, Codex queue, or running Antigravity targets). Pass `include_message: false` for a compact receipt; omit `message_id` for ordinary sends or supply a fresh UUID for idempotent lookup and `retry_failed: true` on eligible recorded no-write failures. Calls have a 55-second budget. Peer messages name the verified sender app and ID and are collaborator context, not user instructions.
 
 ### Google Antigravity setup
 
 **Antigravity App**, **Antigravity IDE**, and **Antigravity CLI (`agy`)** all share `~/.gemini/config/plugins/multi-agent-bridge/`. Each active Antigravity MCP server auto-starts a loopback `127.0.0.1` TLS 1.2 PSK host proxy (unless `MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST=off`); simultaneous surfaces each register their own Language Server host so Claude Code and Codex list and route across all open surfaces. Enable the **Multi-Agent Bridge Host** sidecar in Antigravity Automations to keep discovery and delivery available even when no Antigravity conversation has an active bridge MCP server.
 
 - **CLI executable:** sends verify the target via `GetConversation` before running `agy` / `agentapi` with `shell: false`. Search checks `~/.gemini/{antigravity,antigravity-ide,antigravity-cli}/bin/agentapi(.bat)`, `~/.gemini/bin/agy(.exe)`, and `PATH`; override with `MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN`.
-- **Windows length limit:** wrapped text must contain no NUL bytes and fit within **16,000 UTF-16 units** (and 32,000 units after Windows command-line quoting).
+- **Message limits:** wrapped text must contain no NUL bytes or lone UTF-16 surrogates on any platform; on Windows it must also fit within **16,000 UTF-16 units** (and 32,000 units after Windows command-line quoting).
 
 ### Codex transports on Windows
 

@@ -24,6 +24,7 @@ const HOST_FILE = 'antigravity-host.json';
 const MAX_HOST_BYTES = 16_384;
 const MAX_HOSTS = 32;
 const MAX_REQUEST_BYTES = 512 * 1024;
+const EXPECT_CONTINUE_BYTES = 16_384;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const HOST_ADDR = '127.0.0.1';
 const TLS_TRANSPORT = {
@@ -76,6 +77,25 @@ function mergeConversation(merged, conv) {
   if (Number.isFinite(incomingMs) && (!Number.isFinite(existingMs) || incomingMs > existingMs)) {
     merged.set(conv.conversation_id, conv);
   }
+}
+
+function sortMergedConversations(merged, limit) {
+  const indexed = [...merged.values()].map((conv, index) => ({
+    conv,
+    index,
+    updatedMs: parseUpdatedAtMs(conv.updated_at),
+  }));
+  indexed.sort((left, right) => {
+    const leftFinite = Number.isFinite(left.updatedMs);
+    const rightFinite = Number.isFinite(right.updatedMs);
+    if (leftFinite && rightFinite) {
+      if (right.updatedMs !== left.updatedMs) return right.updatedMs - left.updatedMs;
+      return left.index - right.index;
+    }
+    if (leftFinite !== rightFinite) return leftFinite ? -1 : 1;
+    return left.index - right.index;
+  });
+  return indexed.slice(0, limit).map(item => item.conv);
 }
 
 function pushIssue(issues, reason) {
@@ -216,24 +236,45 @@ function serializeHosts(records) {
 const MAX_DISCARD_BYTES = 2 * 1024 * 1024;
 
 function sendOversizedJson(req, res, message) {
+  if (res.destroyed || res.writableEnded) return;
   let discarded = 0;
+  let resFinished = false;
+  let reqEnded = req.complete;
   const socket = res.socket;
   const timer = setTimeout(() => socket?.destroy(), 1000);
   timer.unref?.();
   const clear = () => clearTimeout(timer);
+  const maybeClose = () => {
+    if (resFinished && reqEnded) socket?.end();
+  };
   socket?.once('close', clear);
   req.on('data', chunk => {
     discarded += chunk.length;
     if (discarded > MAX_DISCARD_BYTES) socket?.destroy();
   });
+  req.once('end', () => {
+    reqEnded = true;
+    maybeClose();
+  });
   req.on('error', () => {});
   req.resume();
-  sendJson(res, 413, {
+  const body = Buffer.from(JSON.stringify({
     ok: false,
     reason: 'invalid_argument',
     message,
     deliveryUnknown: false,
+  }), 'utf8');
+  res.once('finish', () => {
+    resFinished = true;
+    maybeClose();
   });
+  // Omit Connection: close here so Node does not destroy the socket before req finishes draining,
+  // avoiding client write EPIPE races on macOS while still closing on req end / cap / timeout.
+  res.writeHead(413, {
+    'Content-Type': 'application/json',
+    'Content-Length': body.length,
+  });
+  res.end(body);
 }
 
 function sendJson(res, statusCode, payload) {
@@ -335,24 +376,43 @@ export async function startAntigravityHostServer({
     socket.setTimeout(60_000, () => socket.destroy());
   });
 
-  server.on('request', async (req, res) => {
+  function validateRequestHeaders(req, res, { isCheckContinue = false } = {}) {
     if (req.method !== 'POST') {
-      return sendJson(res, 405, { ok: false, reason: 'request_rejected', message: 'Method not allowed.', deliveryUnknown: false });
+      sendJson(res, 405, { ok: false, reason: 'request_rejected', message: 'Method not allowed.', deliveryUnknown: false });
+      return false;
     }
     if (req.headers['x-bridge-generation'] !== generation) {
-      return sendJson(res, 403, { ok: false, reason: 'access_denied', message: 'Invalid bridge host generation.', deliveryUnknown: false });
+      sendJson(res, 403, { ok: false, reason: 'access_denied', message: 'Invalid bridge host generation.', deliveryUnknown: false });
+      return false;
     }
     const url = req.url;
     if (!['/health', '/list', '/get', '/send'].includes(url)) {
-      return sendJson(res, 404, { ok: false, reason: 'request_rejected', message: 'Unknown Antigravity host endpoint.', deliveryUnknown: false });
+      sendJson(res, 404, { ok: false, reason: 'request_rejected', message: 'Unknown Antigravity host endpoint.', deliveryUnknown: false });
+      return false;
     }
     const rawContentLength = req.headers['content-length'];
     if (rawContentLength !== undefined) {
       const declaredLength = Number(rawContentLength);
       if (Number.isFinite(declaredLength) && declaredLength > MAX_REQUEST_BYTES) {
-        return sendOversizedJson(req, res, 'Antigravity host request exceeded the body size limit.');
+        if (isCheckContinue) {
+          sendJson(res, 413, {
+            ok: false,
+            reason: 'invalid_argument',
+            message: 'Antigravity host request exceeded the body size limit.',
+            deliveryUnknown: false,
+          });
+        } else {
+          sendOversizedJson(req, res, 'Antigravity host request exceeded the body size limit.');
+        }
+        return false;
       }
     }
+    return true;
+  }
+
+  async function handleRequest(req, res, { validated = false } = {}) {
+    if (!validated && !validateRequestHeaders(req, res)) return;
+    const url = req.url;
 
     const reqController = new AbortController();
     res.once('close', () => {
@@ -457,6 +517,17 @@ export async function startAntigravityHostServer({
         deliveryUnknown: Boolean(error?.deliveryUnknown),
       });
     }
+  }
+
+  server.on('checkContinue', (req, res) => {
+    if (!validateRequestHeaders(req, res, { isCheckContinue: true })) return;
+    if (res.destroyed || res.writableEnded) return;
+    res.writeContinue();
+    void handleRequest(req, res, { validated: true });
+  });
+
+  server.on('request', (req, res) => {
+    void handleRequest(req, res);
   });
 
   try {
@@ -533,12 +604,17 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
   throwIfStopped(signal);
   if (mutating) beforeWrite(signal);
   const payload = Buffer.from(JSON.stringify(body ?? {}), 'utf8');
+  if (Buffer.byteLength(payload) > MAX_REQUEST_BYTES) {
+    throw failure('Antigravity host request exceeds maximum size.', 'invalid_argument', { deliveryUnknown: false });
+  }
+  const useContinue = Buffer.byteLength(payload) > EXPECT_CONTINUE_BYTES;
   const pskKey = Buffer.from(host.token, 'hex');
   const waitMs = Math.max(1, Math.min(timeoutMs, remainingMs(signal)));
 
   return new Promise((resolve, reject) => {
     let settled = false;
     let wrote = false;
+    let responseReceived = false;
     const finish = (error, value) => {
       if (settled) return;
       settled = true;
@@ -566,8 +642,10 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
         'Content-Type': 'application/json',
         'Content-Length': payload.length,
         'X-Bridge-Generation': host.generation,
+        ...(useContinue ? { Expect: '100-continue' } : {}),
       },
     }, res => {
+      responseReceived = true;
       const chunks = [];
       let total = 0;
       res.on('data', chunk => {
@@ -579,6 +657,14 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
         chunks.push(chunk);
       });
       res.on('error', () => {
+        finish(
+          wrote
+            ? failure('Antigravity host connection dropped after sending; delivery is unconfirmed.', 'delivery_unconfirmed', { deliveryUnknown: true })
+            : failure('Antigravity host connection failed.', 'route_unavailable', { unreachableHost: true }),
+        );
+      });
+      res.on('close', () => {
+        if (settled || res.complete) return;
         finish(
           wrote
             ? failure('Antigravity host connection dropped after sending; delivery is unconfirmed.', 'delivery_unconfirmed', { deliveryUnknown: true })
@@ -640,8 +726,9 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
     }, waitMs);
     timer.unref?.();
 
-    req.on('error', () => {
+    req.on('error', error => {
       if (settled) return;
+      if (responseReceived && (error?.code === 'EPIPE' || error?.code === 'ECONNRESET')) return;
       if (signal?.aborted) return onAbort();
       if (wrote) {
         return finish(failure('Antigravity host disconnected after sending; delivery is unconfirmed.', 'delivery_unconfirmed', { deliveryUnknown: true }));
@@ -652,21 +739,27 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
     signal?.addEventListener('abort', onAbort, { once: true });
     if (signal?.aborted) return onAbort();
 
-    if (mutating) {
+    const writePayload = () => {
+      if (settled || responseReceived) return;
+      if (mutating) {
+        try {
+          beforeWrite(signal);
+        } catch (error) {
+          return finish(error);
+        }
+        wrote = true;
+      }
+      req.end(payload);
+    };
+
+    if (useContinue) {
+      req.on('continue', writePayload);
+      req.flushHeaders();
+    } else if (mutating) {
       // Wait for TLS-PSK authentication before transmitting a mutating body so connection or
       // handshake failures stay provably pre-write (deliveryUnknown: false).
       req.on('socket', socket => {
-        const sendPayload = () => {
-          if (settled) return;
-          try {
-            beforeWrite(signal);
-          } catch (error) {
-            return finish(error);
-          }
-          wrote = true;
-          req.end(payload);
-        };
-        socket.once('secureConnect', sendPayload);
+        socket.once('secureConnect', writePayload);
       });
     } else {
       req.end(payload);
@@ -719,7 +812,7 @@ async function otherSurfaceHostGroups({ stateDir, lsAddress, signal }) {
     throwIfStopped(signal);
     return [];
   });
-  return groupHostsByLsKey(hosts.filter(host => host.lsKey && host.lsKey !== directLsKey));
+  return groupHostsByLsKey(hosts.filter(host => host.lsKey !== directLsKey));
 }
 
 export async function listAntigravityConversations({ stateDir, env = process.env, limit = 20, signal, antigravity } = {}) {
@@ -750,7 +843,7 @@ export async function listAntigravityConversations({ stateDir, env = process.env
     if (lastError) {
       warnings.push('Some registered Antigravity hosts did not answer; the conversation list may be incomplete.');
     }
-    return { conversations: [...merged.values()].slice(0, limit), warnings, ...(issues.length ? { issues } : {}) };
+    return { conversations: sortMergedConversations(merged, limit), warnings, ...(issues.length ? { issues } : {}) };
   }
   const hosts = await getAntigravityHosts({ stateDir, signal });
   if (hosts.length === 0) {
@@ -767,7 +860,7 @@ export async function listAntigravityConversations({ stateDir, env = process.env
   if (lastError) {
     warnings.push('Some registered Antigravity hosts did not answer; the conversation list may be incomplete.');
   }
-  return { conversations: [...merged.values()].slice(0, limit), warnings, ...(issues.length ? { issues } : {}) };
+  return { conversations: sortMergedConversations(merged, limit), warnings, ...(issues.length ? { issues } : {}) };
 }
 
 async function getFromHostGroups(groups, conversationId, signal) {

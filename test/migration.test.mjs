@@ -456,6 +456,34 @@ test('Installer H2 & M4: send_to_claude deny does not block future installs, and
   await assert.doesNotReject(() => main(['--claude'], options));
 });
 
+test('2B-L3: 0.x list_codex_chats permission rules migrate to list_conversations', async t => {
+  const f = oldInstallation(t);
+  // Keep only user-scoped 0.x registrations so the old plugin retires and rules migrate in place.
+  put(f.stateFile, {
+    calls: [],
+    claude: {
+      plugins: [{ id: `${oldPlugin}@${oldLocal}`, scope: 'user' }],
+      marketplaces: [{ name: oldLocal, source: { source: 'directory', path: f.staging } }],
+    },
+  });
+  put(f.settingsPath, {
+    enabledPlugins: { [`${oldPlugin}@${oldLocal}`]: true },
+    permissions: {
+      allow: ['Read', `${oldPrefix}__list_codex_chats`, `${oldPrefix}__send_to_codex`],
+      ask: [`${oldPrefix}__list_codex_chats(suffix)`],
+      deny: ['Bash(rm *)'],
+    },
+  });
+
+  await main(['--claude'], f.options);
+  const migrated = JSON.parse(fs.readFileSync(f.settingsPath, 'utf8'));
+  assert.deepEqual(migrated.permissions, {
+    allow: ['Read', `${newPrefix}__list_conversations`, CLAUDE_SEND_PERMISSION],
+    ask: [`${newPrefix}__list_conversations(suffix)`],
+    deny: ['Bash(rm *)'],
+  });
+});
+
 test('H5 (win32): lowercase drive-letter state override cannot bypass existingLegacy check, and case-differing legacy pin is enforced', { skip: process.platform !== 'win32' }, t => {
   const f = fixture(t);
   const destination = defaultStatePath(f.homeDir);

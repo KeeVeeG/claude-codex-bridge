@@ -533,3 +533,67 @@ test('H6: ENAMETOOLONG and E2BIG spawn errors map to queued_message_too_long wit
     );
   }
 });
+
+test('2A-M6: HTTP 404 decodes JSON first so unimplemented, non-JSON, empty, and ListConversations 404 map to protocol_incompatible', async t => {
+  let responseBody = '';
+  let contentType = 'application/json';
+  const server = await mockConnectServer(t, (_info, _req, res) => {
+    res.writeHead(404, { 'Content-Type': contentType });
+    res.end(responseBody);
+  });
+
+  // 1. {"code":"unimplemented"} on HTTP 404 -> protocol_incompatible (both GetConversation and ListConversations).
+  responseBody = JSON.stringify({ code: 'unimplemented', message: 'method not implemented' });
+  contentType = 'application/json';
+  await assert.rejects(
+    getAntigravityConversationDirect({ lsAddress: server.lsAddress, csrfToken: 'tok', conversationId: 'conv-1' }),
+    err => err.reason === 'protocol_incompatible',
+  );
+  await assert.rejects(
+    listAntigravityConversationsDirect({ lsAddress: server.lsAddress, csrfToken: 'tok' }),
+    err => err.reason === 'protocol_incompatible',
+  );
+
+  // 2. Non-JSON 404 -> protocol_incompatible (both methods).
+  responseBody = '404 page not found';
+  contentType = 'text/plain';
+  await assert.rejects(
+    getAntigravityConversationDirect({ lsAddress: server.lsAddress, csrfToken: 'tok', conversationId: 'conv-1' }),
+    err => err.reason === 'protocol_incompatible',
+  );
+  await assert.rejects(
+    listAntigravityConversationsDirect({ lsAddress: server.lsAddress, csrfToken: 'tok' }),
+    err => err.reason === 'protocol_incompatible',
+  );
+
+  // 3. Empty 404 -> protocol_incompatible (both methods).
+  responseBody = '';
+  contentType = 'application/json';
+  await assert.rejects(
+    getAntigravityConversationDirect({ lsAddress: server.lsAddress, csrfToken: 'tok', conversationId: 'conv-1' }),
+    err => err.reason === 'protocol_incompatible',
+  );
+  await assert.rejects(
+    listAntigravityConversationsDirect({ lsAddress: server.lsAddress, csrfToken: 'tok' }),
+    err => err.reason === 'protocol_incompatible',
+  );
+
+  // 4. Bare JSON 404 {} -> protocol_incompatible for ListConversations, target_unavailable for GetConversation.
+  responseBody = '{}';
+  contentType = 'application/json';
+  await assert.rejects(
+    listAntigravityConversationsDirect({ lsAddress: server.lsAddress, csrfToken: 'tok' }),
+    err => err.reason === 'protocol_incompatible',
+  );
+  await assert.rejects(
+    getAntigravityConversationDirect({ lsAddress: server.lsAddress, csrfToken: 'tok', conversationId: 'conv-1' }),
+    err => err.reason === 'target_unavailable',
+  );
+
+  // 5. GetConversation HTTP 404 with {"code":"not_found"} -> target_unavailable.
+  responseBody = JSON.stringify({ code: 'not_found', message: 'conversation not found' });
+  await assert.rejects(
+    getAntigravityConversationDirect({ lsAddress: server.lsAddress, csrfToken: 'tok', conversationId: 'conv-1' }),
+    err => err.reason === 'target_unavailable',
+  );
+});

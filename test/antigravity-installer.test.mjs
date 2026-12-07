@@ -326,6 +326,17 @@ test('Antigravity upgrade/re-install is idempotent and failure rolls back both p
     );
     assert.equal(fs.existsSync(pluginDir), false, 'fresh Antigravity plugin must be rolled back on failure');
     assert.equal(fs.existsSync(sidecarPath), false, 'fresh Antigravity sidecar must be rolled back on failure');
+    assert.equal(fs.existsSync(path.dirname(sidecarPath)), false, 'fresh Antigravity sidecar directory must be removed completely on rollback');
+
+    // A subsequent --antigravity install in the same homeDir must succeed cleanly (no unmarked leftover directory).
+    const retry = await main(['--antigravity'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('--antigravity must not invoke CLIs'); },
+    });
+    assert.equal(fs.existsSync(path.join(retry.antigravityDestination, 'plugin.json')), true);
+    assert.equal(fs.existsSync(retry.antigravitySidecarPath), true);
   }
 
   // 2. Re-install idempotency + upgrade rollback restores previous plugin and previous sidecar
@@ -364,21 +375,31 @@ test('Antigravity upgrade/re-install is idempotent and failure rolls back both p
     assert.equal(fs.readFileSync(first.antigravitySidecarPath, 'utf8'), priorSidecar, 'prior sidecar.json must be restored on rollback');
   }
 
-  // 3. prepareInstallation rollback when sidecar write itself fails inside writeJsonAtomic
+  // 3. prepareInstallation rollback when sidecar write itself fails inside writeJsonAtomic after plugin staging
   {
     const { homeDir } = installerFixture(t);
     const agConfigDir = path.join(homeDir, '.gemini', 'config');
-    const sidecarBackupDir = path.join(agConfigDir, 'sidecars', 'multi-agent-bridge-host', '.multi-agent-bridge-backups');
-    // Unmarked backup folder causes privateBackupFolder inside writeJsonAtomic to fail after plugin staging.
+    const sidecarDir = path.join(agConfigDir, 'sidecars', 'multi-agent-bridge-host');
+    const sidecarBackupDir = path.join(sidecarDir, '.multi-agent-bridge-backups');
+    // Seed sidecarDir/.bridge-installed so assertSidecarDirectoryOwned passes and plugin staging runs first,
+    // while leaving .multi-agent-bridge-backups unmarked so privateBackupFolder inside writeJsonAtomic fails post-staging.
     fs.mkdirSync(sidecarBackupDir, { recursive: true });
+    fs.writeFileSync(path.join(sidecarDir, '.bridge-installed'), 'multi-agent-bridge installer v2\n');
     assert.throws(
       () => prepareInstallation({ homeDir, env: {}, codex: false, claude: false, antigravity: true, log() {} }),
       /not installer-owned/,
     );
+    const agPluginsDir = path.join(agConfigDir, 'plugins');
+    assert.equal(fs.existsSync(agPluginsDir), true, 'plugin staging must have run before writeJsonAtomic failed');
     assert.equal(
-      fs.existsSync(path.join(agConfigDir, 'plugins', PLUGIN_NAME)),
+      fs.existsSync(path.join(agPluginsDir, PLUGIN_NAME)),
       false,
       'Antigravity plugin stage must be rolled back when sidecar write fails',
+    );
+    assert.deepEqual(
+      fs.readdirSync(agPluginsDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)),
+      [],
+      'rollback must leave no .stage-* directories behind',
     );
   }
 });
@@ -476,20 +497,37 @@ test('Installer H3 / M5 / M6: unmanaged sidecar refused, no Claude hooks in Anti
     assert.equal(fs.existsSync(path.join(prepared.antigravityDestination, 'hooks', 'antigravity-caller.mjs')), true);
   }
 
-  // M6: Failed --antigravity preflight must NOT create ~/.gemini/config/ or ~/.gemini/.
-  for (const [label, badEnv] of [
-    ['invalid SSH alias', { MULTI_AGENT_BRIDGE_SSH_HOST: '-bad-option' }],
-    ['legacy env var', { CLAUDE_CODEX_BRIDGE_STATE_DIR: '/tmp/legacy' }],
+  // M6 + 2B-L1: Failed --antigravity preflight (including ${...} env overrides) must NOT create ~/.gemini/config/ or ~/.gemini/.
+  for (const [label, makeEnv] of [
+    ['invalid SSH alias', () => ({ MULTI_AGENT_BRIDGE_SSH_HOST: '-bad-option' })],
+    ['legacy env var', () => ({ CLAUDE_CODEX_BRIDGE_STATE_DIR: '/tmp/legacy' })],
+    ['${...} stateDir override', homeDir => ({ MULTI_AGENT_BRIDGE_STATE_DIR: path.join(homeDir, '${SECRET}', 'state') })],
+    ['${...} antigravity bin override', homeDir => ({ MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: path.join(homeDir, '${SECRET}', 'agy') })],
   ]) {
     const { homeDir } = installerFixture(t);
     const geminiDir = path.join(homeDir, '.gemini');
     assert.equal(fs.existsSync(geminiDir), false);
     await assert.rejects(
-      main(['--antigravity'], { homeDir, env: badEnv, log() {}, execute() { assert.fail('must not run CLIs'); } }),
+      main(['--antigravity'], { homeDir, env: makeEnv(homeDir), log() {}, execute() { assert.fail('must not run CLIs'); } }),
       undefined,
       `expected --antigravity preflight failure for ${label}`,
     );
     assert.equal(fs.existsSync(path.join(geminiDir, 'config')), false, `failed preflight (${label}) must not create ~/.gemini/config`);
     assert.equal(fs.existsSync(geminiDir), false, `failed preflight (${label}) must not create ~/.gemini`);
+  }
+
+  // 2B-L2: ~/.gemini existing as a regular file must not crash --all (skips Antigravity cleanly).
+  {
+    const { homeDir } = installerFixture(t);
+    fs.writeFileSync(path.join(homeDir, '.gemini'), 'regular file, not a directory');
+    const prepared = await main(['--all', '--prepare-only'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('--prepare-only must not run CLIs'); },
+    });
+    assert.equal(prepared.antigravity, false);
+    assert.equal(prepared.antigravityDestination, null);
+    assert.equal(fs.existsSync(path.join(prepared.destination, 'package.json')), true);
   }
 });

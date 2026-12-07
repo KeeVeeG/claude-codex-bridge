@@ -482,3 +482,54 @@ test('the native archive installer stages an inline Claude server that starts fr
   assert.throws(() => buildPackages({ sourceRoot: unpacked, outputDir: forbiddenOutput }), /clean source checkout/);
   assert.equal(fs.existsSync(forbiddenOutput), false);
 });
+
+test('the native archive installer stages an Antigravity plugin and sidecar whose MCP starts from an unrelated cwd', t => {
+  const { directory, source } = copySource(t);
+  const built = buildPackages({ sourceRoot: source, outputDir: path.join(directory, 'output') });
+  const unpacked = path.join(directory, 'unpacked antigravity café');
+  const profile = path.join(directory, 'antigravity profile');
+  fs.mkdirSync(profile);
+  for (const [relative, data] of unzipStored(fs.readFileSync(built.archives[0]))) {
+    const target = path.join(unpacked, relative);
+    fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, data);
+  }
+  const env = isolatedEnv(profile);
+  const installedRun = spawnSync(process.execPath, [path.join(unpacked, 'scripts/install.mjs'), '--antigravity'],
+    { cwd: directory, env, encoding: 'utf8', timeout: 15_000, windowsHide: true });
+  assert.ifError(installedRun.error);
+  assert.equal(installedRun.status, 0, installedRun.stderr);
+
+  const agConfigDir = path.join(profile, '.gemini', 'config');
+  const agPluginDir = path.join(agConfigDir, 'plugins', PLUGIN_NAME);
+  const agSidecarPath = path.join(agConfigDir, 'sidecars', 'multi-agent-bridge-host', 'sidecar.json');
+  assert.equal(fs.existsSync(path.join(agConfigDir, 'config.json')), false);
+  assert.equal(fs.existsSync(path.join(agConfigDir, 'user_config.json')), false);
+
+  const agPlugin = JSON.parse(fs.readFileSync(path.join(agPluginDir, 'plugin.json'), 'utf8'));
+  assert.equal(agPlugin.name, PLUGIN_NAME);
+  assert.equal(agPlugin.version, built.version);
+  assert.equal(agPlugin.displayName, 'Multi-Agent Bridge');
+  assert.equal(agPlugin.logo, 'assets/bridge.svg');
+
+  const agMcp = JSON.parse(fs.readFileSync(path.join(agPluginDir, 'mcp_config.json'), 'utf8'));
+  const agServer = agMcp.mcpServers[PLUGIN_NAME];
+  assert.equal(agServer.command, 'node');
+  assert.deepEqual(agServer.args, ['${PLUGIN_ROOT}/scripts/mcp.mjs']);
+  assert.equal(agServer.env.MULTI_AGENT_BRIDGE_CLIENT, 'antigravity');
+  assert.equal(agServer.env.MULTI_AGENT_BRIDGE_INSTALL_ROOT, agPluginDir);
+
+  const agHooks = JSON.parse(fs.readFileSync(path.join(agPluginDir, 'hooks.json'), 'utf8'));
+  assert.equal(agHooks['multi-agent-bridge-caller'].SessionStart[0].command, 'node ./hooks/antigravity-caller.mjs');
+  assert.equal(agHooks['multi-agent-bridge-caller'].PreInvocation[0].command, 'node ./hooks/antigravity-caller.mjs');
+
+  const agSidecar = JSON.parse(fs.readFileSync(agSidecarPath, 'utf8'));
+  assert.equal(agSidecar.command, 'node');
+  assert.equal(agSidecar.args[0], `${agPluginDir.replace(/\\/g, '/')}/scripts/antigravity-host.mjs`);
+  assert.equal(fs.existsSync(agSidecar.args[0]), true);
+
+  const resolvedArgs = agServer.args.map(arg => arg.replaceAll('${PLUGIN_ROOT}', agPluginDir));
+  assert.equal(
+    probeInitialize(agServer.command, resolvedArgs, { cwd: directory, env: { ...env, ...agServer.env } }),
+    built.version,
+  );
+});

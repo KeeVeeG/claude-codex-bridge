@@ -10,7 +10,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runAntigravityCallerHook } from '../hooks/antigravity-caller.mjs';
-import { antigravityConversationId, recordAntigravityCaller, resolveAntigravityCaller } from '../lib/providers/antigravity/caller.mjs';
+import { antigravityConversationId, lookupAntigravityCaller, recordAntigravityCaller, resolveAntigravityCaller } from '../lib/providers/antigravity/caller.mjs';
 import { startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
 import { getBridgeConversation } from '../lib/bridge-history.mjs';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
@@ -988,7 +988,8 @@ test('H1: Claude Code with inherited ANTIGRAVITY_LS_ADDRESS & ANTIGRAVITY_CSRF_T
   await parentMatchedMcp.close();
 
   // 2. Now start a real Antigravity host and verify Claude (both via claudeClient:true AND via registered <parentPid>.json
-  //    without CLAUDE_CODE_MESSAGING_SOCKET) stays identified as Claude and can send({ app: 'antigravity' }).
+  //    without CLAUDE_CODE_MESSAGING_SOCKET) stays identified as Claude and delivers through the real agHost & fake CLI.
+  const inheritedLs = await mockLsServer(t, { csrfToken: 'csrf-inherited-surface', conversations: new Map() });
   const agHost = await startAntigravityHostServer({
     stateDir: fixture.stateDir,
     lsAddress: ls.lsAddress,
@@ -1000,8 +1001,8 @@ test('H1: Claude Code with inherited ANTIGRAVITY_LS_ADDRESS & ANTIGRAVITY_CSRF_T
 
   const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
   const inheritedEnv = {
-    ANTIGRAVITY_LS_ADDRESS: ls.lsAddress,
-    ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+    ANTIGRAVITY_LS_ADDRESS: inheritedLs.lsAddress,
+    ANTIGRAVITY_CSRF_TOKEN: 'csrf-inherited-surface',
     MULTI_AGENT_BRIDGE_DAEMON: 'off',
   };
 
@@ -1020,16 +1021,16 @@ test('H1: Claude Code with inherited ANTIGRAVITY_LS_ADDRESS & ANTIGRAVITY_CSRF_T
       parentPid: process.pid,
       processProbe: claude.processProbe,
       env: inheritedEnv,
-      antigravity: {
-        get: async () => ({ conversation_id: 'ag-target', title: 'Target AG', status: 'idle', archived: false }),
-        send: async ({ conversationId, text }) => ({ status: 'submitted', method: 'agentapi', recipientId: conversationId, targetStatus: 'idle', text }),
-      },
       ...extraContext,
     });
     assert.equal(sent.delivery.status, 'submitted', label);
     assert.deepEqual(sent.delivery.from, { app: 'claude', id: claude.sessionId }, label);
     assert.deepEqual(sent.delivery.to, { app: 'antigravity', id: 'ag-target' }, label);
   }
+  const deliveredCalls = readJsonl(logFile);
+  assert.equal(deliveredCalls.length, 2, 'real agHost + fake CLI must receive both Claude sends');
+  assert.match(deliveredCalls[0].content, /Hello from Claude \(claudeClient:true\)/);
+  assert.match(deliveredCalls[1].content, /Hello from Claude \(registered <ppid>\.json\)/);
 });
 
 test('H2: cross-conversation PreToolUse + PreInvocation fails closed with caller_unverified; empty-arg PreToolUse hashes {} and matches', async t => {
@@ -1254,4 +1255,193 @@ test('3-surface lsKey merge via executeBridgeTool merges listings and routes sen
   assert.equal(sentToIde.delivery.status, 'submitted');
   assert.equal(sentToIde.delivery.accepted_into_queue, true);
   assert.equal(readJsonl(ideLog).length, 1);
+});
+
+test('2A-H2 / 2A-M4 / 2A-H3: session hook conflict with env, duplicate toolCallId across conversations, and bounded caller store', async t => {
+  // 2A-H2: Cross-surface PreInvocation session match conflicting with explicit ANTIGRAVITY_CONVERSATION_ID fails closed.
+  {
+    const fixture = await nativeFixture(t);
+    await invokeCallerHook(
+      { hookEventName: 'PreInvocation', conversationId: 'conv-surface-hook', cwd: fixture.cwd },
+      { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir },
+    );
+
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'conv-surface-env' },
+        toolName: 'send',
+        args: { app: 'claude', target_id: 'c1', message: 'hi' },
+      }),
+      err => err.reason === 'caller_unverified' && err.application === 'antigravity',
+    );
+
+    // Matching session hook and env succeeds cleanly.
+    const same = await resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'conv-surface-hook' },
+      toolName: 'send',
+      args: { app: 'claude', target_id: 'c1', message: 'hi' },
+    });
+    assert.equal(same.conversationId, 'conv-surface-hook');
+    assert.equal(same.source, 'hook');
+
+    // Exact PreToolUse toolCallId or toolArgs match may still supersede startup ANTIGRAVITY_CONVERSATION_ID.
+    const exactArgs = { app: 'claude', target_id: 'c1', message: 'exact match' };
+    await invokeCallerHook(
+      {
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-surface-hook',
+        toolCallId: 'tc-exact-1',
+        toolName: 'mcp__multi-agent-bridge__send',
+        toolInput: exactArgs,
+      },
+      { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir },
+    );
+    const byCallId = await resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: { 'antigravity/toolCallId': 'tc-exact-1' },
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'conv-surface-env' },
+      toolName: 'send',
+      args: { app: 'claude', target_id: 'c1', message: 'other' },
+    });
+    assert.equal(byCallId.conversationId, 'conv-surface-hook');
+
+    const byArgs = await resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'conv-surface-env' },
+      toolName: 'send',
+      args: exactArgs,
+    });
+    assert.equal(byArgs.conversationId, 'conv-surface-hook');
+  }
+
+  // 2A-M4: Same toolCallId recorded by two distinct conversations retains both and fails closed with caller_unverified.
+  {
+    const fixture = await nativeFixture(t);
+    const now = Date.now();
+    recordAntigravityCaller({
+      stateDir: fixture.stateDir,
+      conversationId: 'conv-alpha',
+      toolCallId: 'shared-call-id-7',
+      toolName: 'send',
+      event: 'PreToolUse',
+      now,
+    });
+    recordAntigravityCaller({
+      stateDir: fixture.stateDir,
+      conversationId: 'conv-beta',
+      toolCallId: 'shared-call-id-7',
+      toolName: 'send',
+      event: 'PreToolUse',
+      now: now + 1,
+    });
+
+    const stored = JSON.parse(fs.readFileSync(path.join(fixture.stateDir, 'antigravity-callers.json'), 'utf8'));
+    assert.deepEqual(
+      stored.entries.filter(e => e.toolCallId === 'shared-call-id-7').map(e => e.conversationId).sort(),
+      ['conv-alpha', 'conv-beta'],
+    );
+    assert.throws(
+      () => lookupAntigravityCaller({ stateDir: fixture.stateDir, toolCallId: 'shared-call-id-7', now: now + 2 }),
+      err => err.reason === 'caller_unverified' && err.application === 'antigravity',
+    );
+  }
+
+  // 2A-H3: 64 huge caller entries serialize compactly and trim oldest entries to stay <= 65,536 bytes and readable.
+  {
+    const fixture = await nativeFixture(t);
+    const baseNow = Date.now();
+    const hugeCwd = `/workspace/${'d'.repeat(1000)}`;
+    const hugeTool = `tool_${'t'.repeat(120)}`;
+    const hash = 'a'.repeat(64);
+    for (let i = 0; i < 64; i++) {
+      const convId = `conv-${String(i).padStart(2, '0')}-${'x'.repeat(470)}`;
+      recordAntigravityCaller({
+        stateDir: fixture.stateDir,
+        conversationId: convId,
+        toolCallId: `tc-${String(i).padStart(2, '0')}-${'y'.repeat(240)}`,
+        toolName: hugeTool,
+        argsHash: hash,
+        cwd: hugeCwd,
+        event: 'PreToolUse',
+        now: baseNow + i,
+      });
+    }
+    const callersFile = path.join(fixture.stateDir, 'antigravity-callers.json');
+    const rawBytes = fs.readFileSync(callersFile);
+    assert.ok(rawBytes.length <= 65_536, `antigravity-callers.json exceeded 65,536 bytes: ${rawBytes.length}`);
+    const parsed = JSON.parse(rawBytes.toString('utf8'));
+    assert.ok(parsed.entries.length > 0 && parsed.entries.length < 64, 'oldest huge entries must be trimmed to stay within byte cap');
+    assert.equal(parsed.entries[0].toolCallId, `tc-63-${'y'.repeat(240)}`, 'newest entry must be retained');
+
+    const latestMatch = lookupAntigravityCaller({
+      stateDir: fixture.stateDir,
+      toolCallId: `tc-63-${'y'.repeat(240)}`,
+      now: baseNow + 100,
+    });
+    assert.equal(latestMatch?.match, 'toolCallId');
+    assert.equal(latestMatch?.conversationId, `conv-63-${'x'.repeat(470)}`);
+  }
+});
+
+test('2A-M5: Antigravity caller_unverified in bridge_doctor does not corrupt claude_inbox check or leak Claude prose', async t => {
+  const fixture = await nativeFixture(t);
+  const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+  const emptyRegistry = path.join(fixture.root, 'empty-claude-reg-m5');
+  fs.mkdirSync(emptyRegistry, { recursive: true });
+
+  // Seed two active Antigravity conversations so caller identification returns caller_unverified.
+  await invokeCallerHook(
+    { hookEventName: 'PreInvocation', conversationId: 'ag-m5-a', cwd: fixture.cwd },
+    { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir },
+  );
+  await invokeCallerHook(
+    { hookEventName: 'PreInvocation', conversationId: 'ag-m5-b', cwd: fixture.cwd },
+    { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir },
+  );
+
+  // 1. With a live Claude session registered (even matching parentPid), claude_inbox stays 'pass' (not skipped/corrupted).
+  const docLiveClaude = await executeBridgeTool('bridge_doctor', {}, {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    parentPid: process.pid,
+    processProbe: claude.processProbe,
+    platform: 'win32',
+    env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    antigravity: { probe: async () => ({ configured: true, reachable: true, mode: 'direct', binaryAvailable: true, detail: 'ok' }) },
+  });
+  assert.equal(docLiveClaude.application, 'antigravity');
+  assert.equal(docLiveClaude.checks.find(c => c.name === 'caller')?.status, 'warning');
+  assert.equal(docLiveClaude.checks.find(c => c.name === 'claude_inbox')?.status, 'pass');
+  assert.match(docLiveClaude.checks.find(c => c.name === 'platform')?.detail, /Claude Code, Codex, and Google Antigravity/);
+
+  // 2. With NO Claude sessions registered, claude_inbox is 'fail' (target_unavailable), NOT 'warning' (target_unverified).
+  const docNoClaude = await executeBridgeTool('bridge_doctor', {}, {
+    stateDir: fixture.stateDir,
+    registryDir: emptyRegistry,
+    platform: 'win32',
+    env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    antigravity: { probe: async () => ({ configured: true, reachable: true, mode: 'direct', binaryAvailable: true, detail: 'ok' }) },
+  });
+  assert.equal(docNoClaude.application, 'antigravity');
+  assert.equal(docNoClaude.checks.find(c => c.name === 'caller')?.status, 'warning');
+  assert.equal(docNoClaude.checks.find(c => c.name === 'claude_inbox')?.status, 'fail');
+  assert.equal(docNoClaude.issues.find(i => i.check === 'claude_inbox')?.reason, 'target_unavailable');
+
+  // 3. Corrupted antigravity-callers.json (state_unavailable during Antigravity caller lookup) gives Antigravity-specific next_action.
+  const badStateFixture = await nativeFixture(t);
+  fs.mkdirSync(badStateFixture.stateDir, { recursive: true });
+  fs.writeFileSync(path.join(badStateFixture.stateDir, 'antigravity-callers.json'), '{not-json');
+  const docBadStore = await executeBridgeTool('bridge_doctor', {}, {
+    stateDir: badStateFixture.stateDir,
+    registryDir: emptyRegistry,
+    platform: 'win32',
+    env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    antigravity: { probe: async () => ({ configured: true, reachable: true, mode: 'direct', binaryAvailable: true, detail: 'ok' }) },
+  });
+  assert.equal(docBadStore.application, 'antigravity');
+  assert.equal(docBadStore.diagnosis?.reason, 'state_unavailable');
+  assert.match(docBadStore.diagnosis?.next_action ?? '', /Antigravity caller correlation store/i);
+  assert.doesNotMatch(docBadStore.diagnosis?.next_action ?? '', /Claude session registry/i);
 });

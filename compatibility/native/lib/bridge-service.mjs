@@ -203,8 +203,8 @@ async function bridgeDoctor(context, config) {
   const add = (name, status, detail, reason) => checks.push({ name, status, detail, ...(status === 'pass' ? {} : { reason }) });
   const supportedPlatform = ['win32', 'darwin'].includes(config.platform);
   add('platform', supportedPlatform ? 'pass' : 'fail',
-    config.platform === 'win32' ? 'Claude Code and Codex transports are supported on Windows.'
-      : config.platform === 'darwin' ? 'macOS uses Claude Unix inboxes and an operator-configured Codex SSH host.'
+    config.platform === 'win32' ? 'Claude Code, Codex, and Google Antigravity transports are supported on Windows.'
+      : config.platform === 'darwin' ? 'macOS uses Claude Unix inboxes, Google Antigravity loopback hosts, and an operator-configured Codex SSH host.'
       : 'Claude process identity verification is supported on Windows and macOS.', 'setup_incomplete');
   const state = inspectStateDirectory(config.stateDir);
   checks.push({ name: 'state_directory', ...state, ...(state.status === 'pass' ? {}
@@ -236,7 +236,10 @@ async function bridgeDoctor(context, config) {
       const ambiguous = codexHint(config.env) && !hasCodexCallerMetadata(context.metadata);
       if (!ambiguous && !error.application && application !== 'antigravity') application = 'claude';
       callerProbeError = error.reason === 'caller_unverified' ? error
-        : failure(ambiguous ? missingCodexContext : 'Could not verify this Claude Code conversation within the diagnostic time budget. Retry the same call.', 'caller_unverified');
+        : failure(ambiguous ? missingCodexContext
+          : application === 'antigravity'
+            ? 'Could not verify this Antigravity conversation within the diagnostic time budget. Retry the same call.'
+            : 'Could not verify this Claude Code conversation within the diagnostic time budget. Retry the same call.', 'caller_unverified');
       add('caller', 'warning', callerProbeError.message, 'caller_unverified');
       callerDiagnosis = { reason: 'caller_unverified', next_action: 'Run bridge_doctor again from the same conversation when it responds.' };
     } else {
@@ -254,7 +257,9 @@ async function bridgeDoctor(context, config) {
         caller_invalid: 'Run bridge_doctor from the intended open conversation with the bridge enabled.',
         caller_changed: 'Run bridge_doctor from the conversation you intended to use.',
         identity_check_unavailable: 'Check that the bridge can read the Claude Code process identity on this system.',
-        state_unavailable: 'Check read access to the Claude session registry configured for the bridge.',
+        state_unavailable: application === 'antigravity'
+          ? 'Check read access to the shared state directory and Antigravity caller correlation store.'
+          : 'Check read access to the Claude session registry configured for the bridge.',
       }[error.reason];
       if (typeof next_action === 'string') callerDiagnosis = { reason: error.reason, next_action };
     }
@@ -296,7 +301,7 @@ async function bridgeDoctor(context, config) {
   const [permissions, codex, claude, antigravity] = await Promise.all([
     privacy,
     codexProvider.doctor(context, config, { who, signal }),
-    claudeProvider.doctor(context, config, { who, callerProbeError, signal, budgetMs: DOCTOR_BUDGETS.claudeInboxMs }),
+    claudeProvider.doctor(context, config, { who, callerProbeError: application === 'claude' ? callerProbeError : undefined, signal, budgetMs: DOCTOR_BUDGETS.claudeInboxMs }),
     antigravityProvider.isRelevant(config, { who, application })
       ? antigravityProvider.doctor(context, config, { who, signal })
       : Promise.resolve(null),

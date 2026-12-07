@@ -71,9 +71,11 @@ async function mockLsServer(t, { csrfToken, conversations }) {
   return { lsAddress: `127.0.0.1:${server.address().port}`, close };
 }
 
-function rawPskRequest({ port, identity, tokenHex, method = 'POST', url = '/list', generationHeader, body = '{}' }) {
+function rawPskRequest({ port, identity, tokenHex, method = 'POST', url = '/list', generationHeader, body = '{}', expectContinue = false }) {
   return new Promise((resolve, reject) => {
     const payload = Buffer.from(body, 'utf8');
+    let responseStarted = false;
+    let bodyWritten = false;
     const req = https.request({
       minVersion: 'TLSv1.2',
       maxVersion: 'TLSv1.2',
@@ -89,22 +91,40 @@ function rawPskRequest({ port, identity, tokenHex, method = 'POST', url = '/list
       headers: {
         'Content-Type': 'application/json',
         ...(method === 'POST' ? { 'Content-Length': payload.length } : {}),
+        ...(expectContinue ? { Expect: '100-continue' } : {}),
         ...(generationHeader !== undefined ? { 'X-Bridge-Generation': generationHeader } : {}),
       },
     }, res => {
+      responseStarted = true;
       const chunks = [];
       res.on('data', chunk => chunks.push(chunk));
       res.on('end', () => {
         const text = Buffer.concat(chunks).toString('utf8');
         let json = null;
         try { json = JSON.parse(text); } catch {}
-        resolve({ statusCode: res.statusCode, text, json });
+        resolve({ statusCode: res.statusCode, text, json, bodyWritten });
       });
     });
     req.setTimeout(5000, () => req.destroy(new Error('PSK request timed out')));
-    req.on('error', reject);
-    if (method === 'POST') req.end(payload);
-    else req.end();
+    req.on('error', err => {
+      if (responseStarted && (err.code === 'EPIPE' || err.code === 'ECONNRESET')) return;
+      reject(err);
+    });
+    if (method === 'POST') {
+      if (expectContinue) {
+        req.on('continue', () => {
+          if (responseStarted) return;
+          bodyWritten = true;
+          req.end(payload);
+        });
+        req.flushHeaders();
+      } else {
+        bodyWritten = true;
+        req.end(payload);
+      }
+    } else {
+      req.end();
+    }
   });
 }
 
@@ -367,7 +387,7 @@ test('Dead PID pruning, multi-host newest-wins failover, and partial unpublishin
   assert.equal(fs.existsSync(hostFile), false);
 });
 
-test('M1: oversized /send (> 512 KiB) returns clean HTTP 413 with deliveryUnknown: false (invalid_argument), not ECONNRESET', async t => {
+test('M1: oversized /send (> 512 KiB) returns clean HTTP 413 with deliveryUnknown: false (invalid_argument), not ECONNRESET/EPIPE', async t => {
   const fixture = await nativeFixture(t);
   const csrfToken = 'csrf-oversized-test';
   const logFile = path.join(fixture.root, 'oversized-cli.jsonl');
@@ -388,7 +408,7 @@ test('M1: oversized /send (> 512 KiB) returns clean HTTP 413 with deliveryUnknow
   const published = JSON.parse(fs.readFileSync(path.join(fixture.stateDir, 'antigravity-host.json'), 'utf8'));
   const bigText = 'x'.repeat(600 * 1024);
 
-  // 1. Raw PSK request with declared Content-Length > 512 KiB gets clean HTTP 413 JSON.
+  // 1. Raw PSK request with Expect: 100-continue + declared Content-Length > 512 KiB gets clean HTTP 413 without writing body.
   const declared = await rawPskRequest({
     port: host.port,
     identity: published.generation,
@@ -397,14 +417,18 @@ test('M1: oversized /send (> 512 KiB) returns clean HTTP 413 with deliveryUnknow
     method: 'POST',
     url: '/send',
     body: JSON.stringify({ conversationId: 'conv-1', text: bigText }),
+    expectContinue: true,
   });
   assert.equal(declared.statusCode, 413);
+  assert.equal(declared.bodyWritten, false, 'server checkContinue must reject oversized Content-Length before 100 Continue');
   assert.equal(declared.json?.ok, false);
   assert.equal(declared.json?.reason, 'invalid_argument');
   assert.equal(declared.json?.deliveryUnknown, false);
 
-  // 2. Chunked transfer (no Content-Length header) exceeding 512 KiB mid-stream also returns clean HTTP 413 JSON.
+  // 2. Chunked transfer (no Content-Length header) exceeding 512 KiB mid-stream also returns clean HTTP 413 JSON
+  //    (gracefully ignoring late EPIPE/ECONNRESET on macOS after the 413 response starts).
   const chunked = await new Promise((resolve, reject) => {
+    let responseStarted = false;
     const req = https.request({
       minVersion: 'TLSv1.2',
       maxVersion: 'TLSv1.2',
@@ -423,32 +447,60 @@ test('M1: oversized /send (> 512 KiB) returns clean HTTP 413 with deliveryUnknow
         'X-Bridge-Generation': published.generation,
       },
     }, res => {
+      responseStarted = true;
       const chunks = [];
       res.on('data', c => chunks.push(c));
       res.on('end', () => {
         const text = Buffer.concat(chunks).toString('utf8');
+        req.destroy();
         resolve({ statusCode: res.statusCode, json: JSON.parse(text) });
       });
     });
     req.setTimeout(5000, () => req.destroy(new Error('chunked PSK request timed out')));
-    req.on('error', reject);
+    req.on('error', err => {
+      if (responseStarted && (err.code === 'EPIPE' || err.code === 'ECONNRESET')) return;
+      reject(err);
+    });
     const payload = Buffer.from(JSON.stringify({ conversationId: 'conv-1', text: bigText }), 'utf8');
-    for (let offset = 0; offset < payload.length; offset += 64 * 1024) {
-      req.write(payload.subarray(offset, offset + 64 * 1024));
-    }
-    req.end();
+    const chunkSize = 64 * 1024;
+    let offset = 0;
+    const pump = () => {
+      while (!responseStarted && !req.destroyed && offset < payload.length) {
+        const slice = payload.subarray(offset, offset + chunkSize);
+        offset += slice.length;
+        if (!req.write(slice)) {
+          req.once('drain', pump);
+          return;
+        }
+      }
+      if (!responseStarted && !req.destroyed) req.end();
+    };
+    pump();
   });
   assert.equal(chunked.statusCode, 413);
   assert.equal(chunked.json?.ok, false);
   assert.equal(chunked.json?.reason, 'invalid_argument');
   assert.equal(chunked.json?.deliveryUnknown, false);
 
-  // 3. sendToAntigravity client over host proxy receives clean invalid_argument with deliveryUnknown: false (not ECONNRESET / delivery_unconfirmed).
+  // 3. sendToAntigravity client path rejects cleanly pre-write with invalid_argument and deliveryUnknown: false.
   await assert.rejects(
     sendToAntigravity({ stateDir: fixture.stateDir, env: {}, conversationId: 'conv-1', text: bigText }),
     err => err.reason === 'invalid_argument' && err.deliveryUnknown === false,
   );
   assert.equal(readJsonl(logFile).length, 0, 'CLI must never run for oversized /send requests');
+
+  // 4. Valid >16 KiB UTF-8 payload exercises Expect: 100-continue -> checkContinue -> writeContinue() end-to-end.
+  //    10,000 'é' characters = 20,000 UTF-8 bytes (> 16 KiB) while staying <= 16,000 UTF-16 units on Windows.
+  const mediumUtf8Text = 'é'.repeat(10_000);
+  const mediumSent = await sendToAntigravity({
+    stateDir: fixture.stateDir,
+    env: {},
+    conversationId: 'conv-1',
+    text: mediumUtf8Text,
+  });
+  assert.equal(mediumSent.status, 'submitted');
+  assert.equal(readJsonl(logFile).length, 1);
+  assert.equal(readJsonl(logFile)[0].content, mediumUtf8Text);
 });
 
 test('3-surface lsKey merge: simultaneous App LS + IDE LS merge listings and route sends to owning LS across 404s', async t => {
@@ -523,4 +575,122 @@ test('3-surface lsKey merge: simultaneous App LS + IDE LS merge listings and rou
   assert.equal(crossSurfaceSend.targetStatus, 'running');
   assert.equal(readJsonl(ideLog).length, 1);
   assert.equal(readJsonl(appLog).length, 0);
+});
+
+test('2A-H1: listAntigravityConversations sorts merged surfaces newest-first before slicing to limit', async t => {
+  const fixture = await nativeFixture(t);
+  const binary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
+
+  // App LS has 20 older conversations; IDE LS has 3 newer conversations plus 2 undated conversations.
+  const appConvs = new Map();
+  for (let i = 20; i >= 1; i--) {
+    const id = `app-old-${String(i).padStart(2, '0')}`;
+    const minute = String(i).padStart(2, '0');
+    appConvs.set(id, {
+      conversationId: id,
+      annotations: { title: `App Old ${i}` },
+      state: { runState: 'RUN_STATE_IDLE' },
+      updatedAt: `2026-12-01T00:${minute}:00Z`,
+    });
+  }
+  const ideConvs = new Map([
+    ['ide-undated-1', { conversationId: 'ide-undated-1', annotations: { title: 'IDE Undated 1' }, state: { runState: 'RUN_STATE_IDLE' } }],
+    ['ide-new-1', { conversationId: 'ide-new-1', annotations: { title: 'IDE New 1' }, state: { runState: 'RUN_STATE_IDLE' }, updatedAt: '2026-12-06T10:01:00Z' }],
+    ['ide-new-3', { conversationId: 'ide-new-3', annotations: { title: 'IDE New 3' }, state: { runState: 'RUN_STATE_RUNNING' }, updatedAt: '2026-12-06T10:03:00Z' }],
+    ['ide-new-2', { conversationId: 'ide-new-2', annotations: { title: 'IDE New 2' }, state: { runState: 'RUN_STATE_IDLE' }, updatedAt: '2026-12-06T10:02:00Z' }],
+    ['ide-undated-2', { conversationId: 'ide-undated-2', annotations: { title: 'IDE Undated 2' }, state: { runState: 'RUN_STATE_IDLE' }, updatedAt: 'not-a-timestamp' }],
+  ]);
+
+  const ideLs = await mockLsServer(t, { csrfToken: 'tok-ide-h1', conversations: ideConvs });
+  const appLs = await mockLsServer(t, { csrfToken: 'tok-app-h1', conversations: appConvs });
+
+  // Start IDE host first (older publishedAt), then App host second (newer publishedAt -> queried first in host-proxy mode).
+  const ideHost = await startAntigravityHostServer({ stateDir: fixture.stateDir, lsAddress: ideLs.lsAddress, csrfToken: 'tok-ide-h1', binary });
+  t.after(() => ideHost.close());
+  await delay(25);
+  const appHost = await startAntigravityHostServer({ stateDir: fixture.stateDir, lsAddress: appLs.lsAddress, csrfToken: 'tok-app-h1', binary });
+  t.after(() => appHost.close());
+
+  // 1. Host-proxy mode with limit: 20 returns the 3 newer IDE conversations FIRST (never dropped behind 20 older App ones).
+  const hostListed = await listAntigravityConversations({ stateDir: fixture.stateDir, env: {}, limit: 20 });
+  assert.equal(hostListed.conversations.length, 20);
+  assert.deepEqual(
+    hostListed.conversations.slice(0, 5).map(c => c.conversation_id),
+    ['ide-new-3', 'ide-new-2', 'ide-new-1', 'app-old-20', 'app-old-19'],
+  );
+
+  // 2. Direct-env mode (inside App LS) with limit: 20 ALSO returns the 3 newer IDE conversations FIRST.
+  const directListed = await listAntigravityConversations({
+    stateDir: fixture.stateDir,
+    env: { ANTIGRAVITY_LS_ADDRESS: appLs.lsAddress, ANTIGRAVITY_CSRF_TOKEN: 'tok-app-h1' },
+    limit: 20,
+  });
+  assert.equal(directListed.conversations.length, 20);
+  assert.deepEqual(
+    directListed.conversations.slice(0, 5).map(c => c.conversation_id),
+    ['ide-new-3', 'ide-new-2', 'ide-new-1', 'app-old-20', 'app-old-19'],
+  );
+
+  // 3. Undated/invalid-timestamp conversations appear after all finite timestamps in deterministic order.
+  const allListed = await listAntigravityConversations({ stateDir: fixture.stateDir, env: {}, limit: 30 });
+  assert.equal(allListed.conversations.length, 25);
+  assert.deepEqual(
+    allListed.conversations.slice(-2).map(c => c.conversation_id),
+    ['ide-undated-1', 'ide-undated-2'],
+  );
+});
+
+test('2A-L7: registered host record without lsKey is included in direct-env merge and routing', async t => {
+  const fixture = await nativeFixture(t);
+  const otherLog = path.join(fixture.root, 'no-lskey-host.jsonl');
+  const binary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
+
+  const directLs = await mockLsServer(t, {
+    csrfToken: 'tok-direct-l7',
+    conversations: new Map([
+      ['conv-direct-l7', { conversationId: 'conv-direct-l7', annotations: { title: 'Direct L7' }, state: { runState: 'RUN_STATE_IDLE' }, updatedAt: '2026-12-06T01:00:00Z' }],
+    ]),
+  });
+  const otherLs = await mockLsServer(t, {
+    csrfToken: 'tok-other-l7',
+    conversations: new Map([
+      ['conv-no-lskey', { conversationId: 'conv-no-lskey', annotations: { title: 'From Legacy Host Record' }, state: { runState: 'RUN_STATE_IDLE' }, updatedAt: '2026-12-06T02:00:00Z' }],
+    ]),
+  });
+
+  const otherHost = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: otherLs.lsAddress,
+    csrfToken: 'tok-other-l7',
+    binary,
+    env: { ...process.env, FAKE_ANTIGRAVITY_LOG_FILE: otherLog, FAKE_ANTIGRAVITY_MODE: 'ok' },
+  });
+  t.after(() => otherHost.close());
+
+  // Strip lsKey from the published antigravity-host.json to simulate a registered host lacking lsKey.
+  const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
+  const record = JSON.parse(fs.readFileSync(hostFile, 'utf8'));
+  delete record.lsKey;
+  fs.writeFileSync(hostFile, `${JSON.stringify(record, null, 2)}\n`);
+
+  const directEnv = {
+    ANTIGRAVITY_LS_ADDRESS: directLs.lsAddress,
+    ANTIGRAVITY_CSRF_TOKEN: 'tok-direct-l7',
+  };
+
+  const merged = await listAntigravityConversations({ stateDir: fixture.stateDir, env: directEnv });
+  assert.deepEqual(
+    merged.conversations.map(c => c.conversation_id),
+    ['conv-no-lskey', 'conv-direct-l7'],
+  );
+
+  const routed = await sendToAntigravity({
+    stateDir: fixture.stateDir,
+    env: directEnv,
+    conversationId: 'conv-no-lskey',
+    text: 'routed to host without lsKey',
+    binary,
+  });
+  assert.equal(routed.status, 'submitted');
+  assert.equal(readJsonl(otherLog).length, 1);
 });

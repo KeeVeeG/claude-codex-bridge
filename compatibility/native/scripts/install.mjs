@@ -134,7 +134,7 @@ function antigravityConfigDir(homeDir) { return path.resolve(homeDir, '.gemini',
 function hasAntigravityConfigDir(homeDir) {
   const dir = antigravityConfigDir(homeDir);
   try { return fs.lstatSync(dir).isDirectory(); }
-  catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return false; throw error; }
 }
 function antigravityStageKind(directory) {
   const allowed = new Set([...antigravityRuntimeFiles, stageMarker]);
@@ -399,7 +399,7 @@ function mapLegacyPermissionRule(rule) {
   let mapped = tool;
   if (tool === 'send_to_codex') mapped = 'send';
   else if (tool === 'send_to_claude') mapped = null;
-  else if (tool === 'list_codex_threads' || tool === 'list_claude_sessions') mapped = 'list_conversations';
+  else if (tool === 'list_codex_threads' || tool === 'list_codex_chats' || tool === 'list_claude_sessions') mapped = 'list_conversations';
   return { legacy, next: mapped ? `${TOOL_PREFIX}__${mapped}${argsSuffix}` : null };
 }
 
@@ -869,10 +869,12 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
   const sidecarDir = path.join(sidecarsDir, ANTIGRAVITY_SIDECAR_ID);
   const sidecarPath = path.join(sidecarDir, 'sidecar.json');
   const sidecarMarkerPath = path.join(sidecarDir, stageMarker);
+  const sidecarBackupDir = path.join(sidecarDir, backupFolder);
   // Never read, write, or touch ~/.gemini/config/config.json or user_config.json.
-  for (const target of [geminiDir, configDir, agPluginsDir, agDestination, sidecarsDir, sidecarDir, sidecarPath, sidecarMarkerPath]) refuseLink(target);
+  for (const target of [geminiDir, configDir, agPluginsDir, agDestination, sidecarsDir, sidecarDir, sidecarPath, sidecarMarkerPath, sidecarBackupDir]) refuseLink(target);
   assertSidecarDirectoryOwned(sidecarDir);
   const sidecarDirExisted = fs.existsSync(sidecarDir);
+  const sidecarBackupDirExisted = fs.existsSync(sidecarBackupDir);
   const priorSidecar = readRawIfPresent(sidecarPath);
   const priorSidecarMarker = readRawIfPresent(sidecarMarkerPath);
   const sources = antigravityCopiedFiles.map(relative => ({ relative, filename: checkedSource(root, relative) }));
@@ -969,10 +971,33 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
         }
       }
     }
+    if (!sidecarBackupDirExisted && sidecarBackup === null && fs.existsSync(sidecarBackupDir)) {
+      refuseLink(sidecarBackupDir);
+      if (fs.lstatSync(sidecarBackupDir).isDirectory()) {
+        const backupEntries = fs.readdirSync(sidecarBackupDir, { withFileTypes: true });
+        if (backupEntries.length === 0) {
+          fs.rmdirSync(sidecarBackupDir);
+        } else if (backupEntries.length === 1 && backupEntries[0].name === stageMarker &&
+            backupEntries[0].isFile() && !backupEntries[0].isSymbolicLink()) {
+          const backupMarkerPath = path.join(sidecarBackupDir, stageMarker);
+          refuseLink(backupMarkerPath);
+          if (readRawIfPresent(backupMarkerPath) === markerText) {
+            fs.unlinkSync(backupMarkerPath);
+            fs.rmdirSync(sidecarBackupDir);
+          }
+        }
+      }
+    }
     if (sidecarMarkerCreated && priorSidecarMarker === null) {
-      refuseLink(sidecarMarkerPath);
-      if (readRawIfPresent(sidecarMarkerPath) === markerText) {
-        try { fs.unlinkSync(sidecarMarkerPath); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+      refuseLink(sidecarDir);
+      const entries = fs.existsSync(sidecarDir) && fs.lstatSync(sidecarDir).isDirectory()
+        ? fs.readdirSync(sidecarDir)
+        : [];
+      if (entries.length === 0 || (entries.length === 1 && entries[0] === stageMarker)) {
+        refuseLink(sidecarMarkerPath);
+        if (readRawIfPresent(sidecarMarkerPath) === markerText) {
+          try { fs.unlinkSync(sidecarMarkerPath); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+        }
       }
     }
     if (!sidecarDirExisted) {
@@ -1015,12 +1040,7 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
   };
 }
 
-/** Prepare local files only. This function never runs an application command. */
-export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.homedir(), env = process.env, codex = true, claude = true, antigravity = false, log = console.log } = {}) {
-  checkEnvironment(env);
-  if (!codex && !claude && !antigravity) throw new Error('Select Claude, Codex, Antigravity, or --all.');
-  const root = fs.realpathSync(sourceRoot);
-  const bundle = checkManifests(root, { checkNative: false, allowConfiguredSource: true });
+function resolveInstallEnv({ bundle, homeDir, env, log = () => {} }) {
   const sshAlias = env.MULTI_AGENT_BRIDGE_SSH_HOST === undefined ? undefined
     : validateSshHostAlias(env.MULTI_AGENT_BRIDGE_SSH_HOST);
   const supplied = bundle.mcp.mcpServers[PLUGIN_NAME].env;
@@ -1029,10 +1049,6 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
   delete rawSourceConfig.MULTI_AGENT_BRIDGE_CLIENT;
   const sourceConfig = rawSourceConfig;
   const stateDir = path.resolve(defaultStateDir({ homeDir, env: { ...sourceConfig, ...env }, log }));
-  const publisherName = bundle.manifest.author?.name;
-  if (typeof publisherName !== 'string' || !publisherName.trim()) {
-    throw new Error('The Claude plugin manifest must declare the actual publisher name before installation.');
-  }
   const baseEnv = { ...sourceConfig, MULTI_AGENT_BRIDGE_STATE_DIR: stateDir };
   if (sshAlias !== undefined) baseEnv.MULTI_AGENT_BRIDGE_SSH_HOST = sshAlias;
   for (const key of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'MULTI_AGENT_BRIDGE_REGISTRY_DIR', 'MULTI_AGENT_BRIDGE_CODEX_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN']) {
@@ -1040,6 +1056,23 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
   }
   if (env.MULTI_AGENT_BRIDGE_DAEMON === 'off') baseEnv.MULTI_AGENT_BRIDGE_DAEMON = 'off';
   if (env.MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST === 'off') baseEnv.MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST = 'off';
+  if (stateDir.includes('${') || Object.values(baseEnv).some(value => typeof value !== 'string' || value.includes('${'))) {
+    throw new Error('Invalid local MCP environment: only supported nonsecret bridge configuration may be supplied as literals.');
+  }
+  return { stateDir, baseEnv };
+}
+
+/** Prepare local files only. This function never runs an application command. */
+export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.homedir(), env = process.env, codex = true, claude = true, antigravity = false, log = console.log } = {}) {
+  checkEnvironment(env);
+  if (!codex && !claude && !antigravity) throw new Error('Select Claude, Codex, Antigravity, or --all.');
+  const root = fs.realpathSync(sourceRoot);
+  const bundle = checkManifests(root, { checkNative: false, allowConfiguredSource: true });
+  const { stateDir, baseEnv } = resolveInstallEnv({ bundle, homeDir, env, log });
+  const publisherName = bundle.manifest.author?.name;
+  if (typeof publisherName !== 'string' || !publisherName.trim()) {
+    throw new Error('The Claude plugin manifest must declare the actual publisher name before installation.');
+  }
   const build = timestamp();
 
   const hasPrimary = Boolean(codex || claude);
@@ -1489,11 +1522,24 @@ export async function main(args = process.argv.slice(2), { homeDir = os.homedir(
   };
   // Read-only preflight before creating any lock directory (so a failed --antigravity preflight never creates ~/.gemini/config).
   const preflightBundle = checkManifests(projectRoot, { checkNative: false, allowConfiguredSource: true });
-  if (env.MULTI_AGENT_BRIDGE_SSH_HOST !== undefined) validateSshHostAlias(env.MULTI_AGENT_BRIDGE_SSH_HOST);
-  const preflightSupplied = preflightBundle.mcp.mcpServers[PLUGIN_NAME].env;
-  const preflightSourceConfig = preflightBundle.native && preflightSupplied?.MULTI_AGENT_BRIDGE_INSTALL_ROOT ? {} : { ...(preflightSupplied ?? {}) };
-  delete preflightSourceConfig.MULTI_AGENT_BRIDGE_CLIENT;
-  defaultStateDir({ homeDir, env: { ...preflightSourceConfig, ...env }, log: () => {} });
+  const { stateDir: preflightStateDir, baseEnv: preflightBaseEnv } = resolveInstallEnv({
+    bundle: preflightBundle,
+    homeDir,
+    env,
+    log: () => {},
+  });
+  if (selection.antigravity) {
+    const agDestination = path.join(antigravityConfigDir(homeDir), 'plugins', PLUGIN_NAME);
+    const agManifest = { ...preflightBundle.manifest, version: preflightBundle.manifest.version.split('+')[0] };
+    const agPortableMcp = structuredClone(preflightBundle.mcp);
+    agPortableMcp.mcpServers[PLUGIN_NAME].env = {
+      ...preflightBaseEnv,
+      MULTI_AGENT_BRIDGE_INSTALL_ROOT: agDestination,
+      MULTI_AGENT_BRIDGE_CLIENT: 'antigravity',
+    };
+    antigravityPluginFiles(agManifest, agPortableMcp, { stateDir: preflightStateDir, installRoot: agDestination });
+    antigravitySidecarConfig({ installRoot: agDestination });
+  }
   const runLocked = () => installSelected(args, { homeDir, env, execute, log, selection });
   const runWithAntigravityLock = () => {
     if (!selection.antigravity) return runLocked();

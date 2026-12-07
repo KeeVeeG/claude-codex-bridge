@@ -480,3 +480,39 @@ test('H5 (win32): lowercase drive-letter MULTI_AGENT_BRIDGE_STATE_DIR cannot byp
     );
     assert.equal(fs.existsSync(legacyV1), false);
   });
+
+test('2A-L8: rejected legacy pin does not pollute legacyPins after offline reconciliation', async t => {
+  const setup = await fixture(t);
+  const homeDir = path.join(setup.root, 'l8-home');
+  const legacyV1 = path.join(homeDir, '.local', 'share', 'claude-codex-bridge');
+  const destination = defaultStatePath(homeDir);
+  fs.mkdirSync(legacyV1, { recursive: true });
+  fs.mkdirSync(destination, { recursive: true });
+
+  // 1. Separate legacy + current default rejects via verifyLegacyPeers and must NOT pin legacyV1's inode.
+  assert.throws(
+    () => defaultStateDir({ homeDir, env: { MULTI_AGENT_BRIDGE_STATE_DIR: legacyV1 } }),
+    err => err.reason === 'state_unavailable' && /separate/.test(err.message),
+  );
+
+  // 2. Mismatched old state env var rejects via oldVariables loop and must NOT pin legacyV1's inode either.
+  fs.rmdirSync(destination);
+  assert.throws(
+    () => defaultStateDir({
+      homeDir,
+      env: {
+        MULTI_AGENT_BRIDGE_STATE_DIR: legacyV1,
+        CLAUDE_CODEX_BRIDGE_STATE_DIR: path.join(homeDir, 'other-dir'),
+      },
+    }),
+    err => err.reason === 'state_unavailable' && /points away/.test(err.message),
+  );
+
+  // 3. Offline reconciliation replaces legacyV1 with a freshly reconciled directory (new inode; keep old dir alive to prevent inode reuse).
+  const archivedOld = path.join(homeDir, 'archived-legacy-v1');
+  fs.renameSync(legacyV1, archivedOld);
+  fs.mkdirSync(legacyV1, { recursive: true });
+
+  // Must succeed cleanly instead of falsely throwing movedPin() from the earlier rejected calls.
+  assert.equal(defaultStateDir({ homeDir, env: { MULTI_AGENT_BRIDGE_STATE_DIR: legacyV1 } }), legacyV1);
+});
