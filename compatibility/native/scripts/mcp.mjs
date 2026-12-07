@@ -353,14 +353,14 @@ function publishHostOnInitialize(env) {
   } catch { /* Registration is best effort here; bridge_doctor verifies and reports it. */ }
 }
 
-function startAntigravityHostOnInitialize(env, { claudeClient = false } = {}) {
+function startAntigravityHostOnInitialize(env, { claudeClient = false, antigravityClient = false } = {}) {
   try {
     if (!env.ANTIGRAVITY_LS_ADDRESS || !env.ANTIGRAVITY_CSRF_TOKEN ||
       env.MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST === 'off' ||
       claudeClient ||
       env.CLAUDE_CODE_MESSAGING_SOCKET ||
       env.CODEX_APP_TOOLS_PIPE_PATH) return null;
-    if (env.MULTI_AGENT_BRIDGE_CLIENT !== 'antigravity') {
+    if (!antigravityClient && env.MULTI_AGENT_BRIDGE_CLIENT !== 'antigravity') {
       if (env.CODEX_THREAD_ID || callerSessionId({ registryDir: registryOf(env), parentPid: process.ppid }) !== null) return null;
     }
     const stateDir = defaultStateDir({ env });
@@ -379,6 +379,7 @@ function startAntigravityHostOnInitialize(env, { claudeClient = false } = {}) {
 export async function runMcpServer({ input = process.stdin, output = process.stdout, executor = executeDefault, env = process.env, deadlineMs } = {}) {
   let protocolVersion;
   let claudeClient = false;
+  let antigravityClient = false;
   let antigravityHostPromise = null;
   const receiver = claudeModReceiver({
     resolve: signal => resolveClaudeCaller({ registryDir: registryOf(env), socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET, signal }),
@@ -476,8 +477,9 @@ export async function runMcpServer({ input = process.stdin, output = process.std
       if (protocolVersion) return invalidRequest(id, 'This connection is already initialized.');
       if (typeof params?.protocolVersion !== 'string') return rpcError(id, -32602, 'initialize requires a protocolVersion string.');
       claudeClient = params.clientInfo?.name === 'claude-code';
+      antigravityClient = params.clientInfo?.name === 'antigravity-client';
       const publishing = publishHostOnInitialize(env);
-      const startingAgHost = startAntigravityHostOnInitialize(env, { claudeClient });
+      const startingAgHost = startAntigravityHostOnInitialize(env, { claudeClient, antigravityClient });
       if (startingAgHost) {
         antigravityHostPromise = startingAgHost.then(host => {
           if (stopped && host) return host.close().then(() => null);
@@ -498,8 +500,11 @@ export async function runMcpServer({ input = process.stdin, output = process.std
       const initTasks = [publishing, antigravityHostPromise].filter(Boolean);
       return initTasks.length ? Promise.all(initTasks).then(() => reply) : reply;
     }
-    if (!initialized) return rpcError(id, -32000, 'Complete MCP initialization before making requests.',
-      method === 'tools/call' ? 'setup_incomplete' : undefined);
+    if (!initialized) {
+      if (method === 'server/discover') return rpcError(id, -32601, 'Method not found.');
+      return rpcError(id, -32000, 'Complete MCP initialization before making requests.',
+        method === 'tools/call' ? 'setup_incomplete' : undefined);
+    }
     if (method === 'resources/list') {
       return respond({ resources: [{ uri: panelUri, name: 'claude-conversations',
         title: 'Claude conversations', description: 'Search, bridge history, and manual messaging.',
@@ -530,14 +535,14 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     try {
       throwIfStopped(request.call.signal);
       try { validateArguments(args, tool); } catch (error) { throw tagged(error, 'invalid_argument'); }
-      const context = { metadata: params._meta ?? {}, env, signal: request.call.signal, callerSessionId: request.callerSessionId, claudeClient };
+      const context = { metadata: params._meta ?? {}, env, signal: request.call.signal, callerSessionId: request.callerSessionId, claudeClient, antigravityClient };
       if (tool === modInboxTool) {
         if (hasCodexCallerMetadata(context.metadata)) {
           throw tagged(new Error('Codex callers cannot claim a Claude receiver.'), 'access_denied');
         }
         let agMeta = false;
         try { agMeta = hasAntigravityCallerMetadata(context.metadata); } catch { agMeta = true; }
-        if (agMeta) {
+        if (agMeta || antigravityClient) {
           throw tagged(new Error('Antigravity callers cannot claim a Claude receiver.'), 'access_denied');
         }
       }
@@ -614,7 +619,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
       let hasAgMeta = false;
       try { hasAgMeta = hasAntigravityCallerMetadata(params?._meta); } catch { hasAgMeta = true; }
       const hasCodexMeta = hasCodexCallerMetadata(params?._meta);
-      const explicitNonClaude = hasCodexMeta || hasAgMeta || env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity';
+      const explicitNonClaude = hasCodexMeta || hasAgMeta || antigravityClient || env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity';
       if (claudeClient || env.CLAUDE_CODE_MESSAGING_SOCKET || !explicitNonClaude) {
         request.callerSessionId = callerSessionId({ registryDir: registryOf(env), parentPid: process.ppid });
       }

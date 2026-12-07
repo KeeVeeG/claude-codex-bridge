@@ -135,7 +135,7 @@ export async function doctor(context, config, state = {}) {
         reason: hostReason,
         next_action: hostReason === 'state_unavailable'
           ? 'Check the shared state directory and its saved Antigravity host records.'
-          : 'Start an Antigravity session with the bridge enabled or run the Antigravity host sidecar.',
+          : 'Enable the Multi-Agent Bridge Host sidecar in Antigravity Automations so Claude Code and Codex can list and message Antigravity conversations (outbound sends from Antigravity to Claude Code and Codex still work via hooks without the sidecar).',
       };
     } else if (!probe.binaryAvailable) {
       diagnosis = {

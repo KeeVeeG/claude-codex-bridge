@@ -1445,3 +1445,220 @@ test('2A-M5: Antigravity caller_unverified in bridge_doctor does not corrupt cla
   assert.match(docBadStore.diagnosis?.next_action ?? '', /Antigravity caller correlation store/i);
   assert.doesNotMatch(docBadStore.diagnosis?.next_action ?? '', /Claude session registry/i);
 });
+
+test('Live Antigravity PreToolUse call_mcp_tool unwrapping ignores unrelated servers and matches bridge tool args', async t => {
+  const fixture = await nativeFixture(t);
+  const hookEnv = { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir };
+  const callersFile = path.join(fixture.stateDir, 'antigravity-callers.json');
+
+  // Unrelated MCP servers and missing ToolName emit `{}\n` and write NOTHING to antigravity-callers.json.
+  for (const payload of [
+    {
+      hookEventName: 'PreToolUse',
+      conversationId: 'ag-noise-1',
+      toolCall: {
+        id: 'call_unrelated_1',
+        name: 'call_mcp_tool',
+        args: { ServerName: 'github_github', ToolName: 'list_issues', Arguments: { repo: 'foo/bar' } },
+      },
+    },
+    {
+      hookEventName: 'PreToolUse',
+      conversationId: 'ag-noise-2',
+      toolCall: {
+        id: 'call_unrelated_2',
+        name: 'call_mcp_tool',
+        args: { serverName: 'other-multi-agent-bridge', toolName: 'send', arguments: { app: 'claude' } },
+      },
+    },
+    {
+      hookEventName: 'PreToolUse',
+      conversationId: 'ag-noise-3',
+      toolCall: {
+        id: 'call_missing_tool',
+        name: 'call_mcp_tool',
+        args: { ServerName: 'multi-agent-bridge_multi-agent-bridge', Arguments: {} },
+      },
+    },
+  ]) {
+    await invokeCallerHook(payload, hookEnv);
+  }
+  assert.equal(fs.existsSync(callersFile), false, 'unrelated or malformed call_mcp_tool calls must not write callers store');
+
+  // Seed two active conversations so caller resolution requires exact PreToolUse disambiguation.
+  await invokeCallerHook({ hookEventName: 'PreInvocation', conversationId: 'ag-conv-1', cwd: fixture.cwd }, hookEnv);
+  await invokeCallerHook({ hookEventName: 'PreInvocation', conversationId: 'ag-conv-2', cwd: fixture.cwd }, hookEnv);
+
+  // Exact live Antigravity 2.0 PreToolUse call_mcp_tool payload unwraps ServerName/ToolName/Arguments.
+  const sendArgs = { app: 'codex', target_id: 'codex-thread-42', message: 'Hello via call_mcp_tool' };
+  await invokeCallerHook({
+    hookEventName: 'PreToolUse',
+    conversationId: 'ag-conv-2',
+    toolCall: {
+      id: 'call_5267353022856026277',
+      name: 'call_mcp_tool',
+      args: {
+        ServerName: 'multi-agent-bridge_multi-agent-bridge',
+        ToolName: 'send',
+        Arguments: sendArgs,
+      },
+    },
+  }, hookEnv);
+
+  const storedAfterSend = JSON.parse(fs.readFileSync(callersFile, 'utf8'));
+  assert.equal(storedAfterSend.entries[0].toolName, 'send');
+  assert.equal(storedAfterSend.entries[0].toolCallId, 'call_5267353022856026277');
+  assert.equal(storedAfterSend.entries[0].conversationId, 'ag-conv-2');
+
+  const resolvedSend = await resolveAntigravityCaller({
+    stateDir: fixture.stateDir,
+    env: {},
+    antigravityClient: true,
+    toolName: 'send',
+    args: sendArgs,
+  });
+  assert.equal(resolvedSend.conversationId, 'ag-conv-2');
+  assert.equal(resolvedSend.source, 'hook');
+
+  // Without antigravityClient / MULTI_AGENT_BRIDGE_CLIENT / ANTIGRAVITY_LS_ADDRESS, hook store is NOT consulted.
+  await assert.rejects(
+    resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      env: {},
+      toolName: 'send',
+      args: sendArgs,
+    }),
+    err => err.reason === 'caller_invalid',
+  );
+
+  // Exact ServerName "multi-agent-bridge" + omitted/null/whitespace Arguments hashes `{}` to match list_deliveries({}).
+  await invokeCallerHook({
+    hookEventName: 'PreToolUse',
+    conversationId: 'ag-conv-1',
+    toolCall: {
+      id: 'call_empty_args',
+      name: 'call_mcp_tool',
+      args: { serverName: 'multi-agent-bridge', toolName: 'list_deliveries', arguments: '   ' },
+    },
+  }, hookEnv);
+  const resolvedEmpty = await resolveAntigravityCaller({
+    stateDir: fixture.stateDir,
+    env: {},
+    antigravityClient: true,
+    toolName: 'list_deliveries',
+    args: {},
+  });
+  assert.equal(resolvedEmpty.conversationId, 'ag-conv-1');
+
+  // Non-wrapped direct PreToolUse payload still works.
+  const directArgs = { app: 'claude', target_id: 'c-direct', message: 'direct payload' };
+  await invokeCallerHook({
+    hookEventName: 'PreToolUse',
+    conversationId: 'ag-conv-1',
+    toolCall: { id: 'call_direct_1', name: 'send', args: directArgs },
+  }, hookEnv);
+  const resolvedDirect = await resolveAntigravityCaller({
+    stateDir: fixture.stateDir,
+    env: {},
+    antigravityClient: true,
+    toolName: 'send',
+    args: directArgs,
+  });
+  assert.equal(resolvedDirect.conversationId, 'ag-conv-1');
+});
+
+test('runMcpServer handles pre-init server/discover -> -32601 and detects antigravity-client clientInfo without MULTI_AGENT_BRIDGE_CLIENT', async t => {
+  const fixture = await nativeFixture(t);
+  const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const serverDone = runMcpServer({
+    input,
+    output,
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+      MULTI_AGENT_BRIDGE_REGISTRY_DIR: claude.registryDir,
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    },
+  });
+  t.after(async () => {
+    input.end();
+    await serverDone;
+  });
+
+  const pending = new Map();
+  let buffer = '';
+  output.setEncoding('utf8');
+  output.on('data', chunk => {
+    buffer += chunk;
+    for (;;) {
+      const nl = buffer.indexOf('\n');
+      if (nl < 0) break;
+      const line = buffer.slice(0, nl).trim();
+      buffer = buffer.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const resolve = pending.get(msg.id);
+        pending.delete(msg.id);
+        resolve(msg);
+      }
+    }
+  });
+  let nextId = 1;
+  const request = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`timeout on ${method}`)); }, 10_000);
+    pending.set(id, msg => { clearTimeout(timer); resolve(msg); });
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+  });
+  const notify = (method, params = {}) => {
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+  };
+
+  // 1. Pre-init server/discover returns clean JSON-RPC -32601 (Method not found.)
+  const discover = await request('server/discover', {});
+  assert.equal(discover.error?.code, -32601);
+  assert.equal(discover.error?.message, 'Method not found.');
+
+  // 2. Other pre-init requests still return -32000
+  const preInitList = await request('tools/list', {});
+  assert.equal(preInitList.error?.code, -32000);
+
+  // 3. Initialize with live Antigravity clientInfo (NO MULTI_AGENT_BRIDGE_CLIENT, NO ANTIGRAVITY_* env!)
+  const initReply = await request('initialize', {
+    protocolVersion: '2025-11-25',
+    capabilities: {},
+    clientInfo: { name: 'antigravity-client', version: 'v1.0.0' },
+  });
+  assert.equal(initReply.error, undefined, JSON.stringify(initReply.error));
+  notify('notifications/initialized', {});
+
+  // 4. claude_mod_inbox is not exposed to antigravity-client
+  const toolsList = await request('tools/list', {});
+  assert.equal(toolsList.result.tools.some(tool => tool.name === 'claude_mod_inbox'), false);
+
+  // 5. Record caller via PreToolUse (call_mcp_tool) hook -> list_deliveries and bridge_doctor identify Antigravity cleanly
+  await invokeCallerHook({
+    hookEventName: 'PreToolUse',
+    conversationId: 'ag-clientinfo-conv',
+    toolCall: {
+      id: 'call_doc_1',
+      name: 'call_mcp_tool',
+      args: { ServerName: 'multi-agent-bridge_multi-agent-bridge', ToolName: 'list_deliveries' },
+    },
+  }, { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir });
+
+  const deliveries = await request('tools/call', { name: 'list_deliveries', arguments: {} });
+  assert.equal(deliveries.result.isError, undefined, JSON.stringify(deliveries.result));
+  assert.equal(deliveries.result.structuredContent.application, 'antigravity');
+  assert.equal(deliveries.result.structuredContent.sender_id, 'ag-clientinfo-conv');
+
+  const doctor = await request('tools/call', { name: 'bridge_doctor', arguments: {} });
+  assert.equal(doctor.result.isError, undefined, JSON.stringify(doctor.result));
+  assert.equal(doctor.result.structuredContent.application, 'antigravity');
+  assert.equal(doctor.result.structuredContent.ready, false);
+  assert.equal(doctor.result.structuredContent.diagnosis?.reason, 'route_unavailable');
+  assert.match(doctor.result.structuredContent.diagnosis?.next_action ?? '', /Multi-Agent Bridge Host.*Automations/i);
+});

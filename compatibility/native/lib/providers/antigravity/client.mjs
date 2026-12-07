@@ -200,7 +200,7 @@ function connectRpc({ lsAddress, csrfToken, method, payload, signal, timeoutMs =
         if (statusCode < 200 || statusCode >= 300) {
           const reason = statusCode === 502 || statusCode === 503 || statusCode === 504
             ? 'route_unavailable'
-            : parsed.code === 'invalid_argument' ? 'request_rejected' : 'request_rejected';
+            : 'request_rejected';
           return finish(failure(`Antigravity Language Server rejected the request (HTTP ${statusCode}).`, reason));
         }
         finish(null, parsed);

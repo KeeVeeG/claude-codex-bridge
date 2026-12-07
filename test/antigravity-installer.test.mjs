@@ -148,14 +148,19 @@ test('antigravityPluginFiles and antigravitySidecarConfig produce exact Antigrav
   assert.equal(server.env.MULTI_AGENT_BRIDGE_STATE_DIR, '/tmp/bridge-state');
   assert.equal(server.env.MULTI_AGENT_BRIDGE_INSTALL_ROOT, '/Users/alice/.gemini/config/plugins/multi-agent-bridge');
 
-  // Root hooks.json declares SessionStart and PreInvocation command hooks
+  // Root hooks.json declares SessionStart, PreInvocation, and PreToolUse (call_mcp_tool) command hooks
   const hooks = files['hooks.json']['multi-agent-bridge-caller'];
   assert.ok(Array.isArray(hooks.SessionStart) && hooks.SessionStart.length === 1);
   assert.ok(Array.isArray(hooks.PreInvocation) && hooks.PreInvocation.length === 1);
+  assert.ok(Array.isArray(hooks.PreToolUse) && hooks.PreToolUse.length === 1);
   assert.equal(hooks.SessionStart[0].type, 'command');
   assert.equal(hooks.SessionStart[0].command, 'node ./hooks/antigravity-caller.mjs');
   assert.equal(hooks.PreInvocation[0].type, 'command');
   assert.equal(hooks.PreInvocation[0].command, 'node ./hooks/antigravity-caller.mjs');
+  assert.equal(hooks.PreToolUse[0].matcher, 'call_mcp_tool');
+  assert.deepEqual(hooks.PreToolUse[0].hooks, [
+    { type: 'command', command: 'node ./hooks/antigravity-caller.mjs', timeout: 10 },
+  ]);
 
   // Sidecar config converts Windows backslashes to POSIX forward slashes
   const winSidecar = antigravitySidecarConfig({

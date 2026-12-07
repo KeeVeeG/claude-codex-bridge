@@ -1699,7 +1699,7 @@ function installSelected(args, { homeDir, env, execute, log, selection }) {
   }
   if (prepared.claude) log('In Claude CLI, run /reload-plugins and check /mcp. If it warns that the conversation would be re-read, the reload is held: run /reload-plugins --force. In Claude Desktop, fully quit and reopen the app when convenient so its MCP process loads this version.');
   if (prepared.codex) log('Fully quit Codex Desktop, not only its window, and reopen it: until then new tasks still start the old version. Restart terminal Codex sessions when convenient to load updated tools.');
-  if (prepared.antigravity) log('Restart Antigravity (App, IDE, or CLI) or reload its plugins/MCP connection to load Multi-Agent Bridge from ~/.gemini/config/plugins/multi-agent-bridge. Optionally enable the Multi-Agent Bridge Host sidecar in Antigravity Automations so Claude Code and Codex can reach Antigravity even when no Antigravity conversation has an active bridge MCP server.');
+  if (prepared.antigravity) log('Restart Antigravity (App, IDE, or CLI) or reload its plugins/MCP connection to load Multi-Agent Bridge from ~/.gemini/config/plugins/multi-agent-bridge. In Antigravity Desktop, enable the Multi-Agent Bridge Host sidecar in Antigravity Automations — it is required for inbound Claude/Codex -> Antigravity messaging and list_conversations({ app: "antigravity" }) (outbound sends from Antigravity still work via hooks).');
   log(`Apps were not restarted.${prepared.claude ? ' Only the exact Claude send tool received a user-level allow rule.' : ' Claude tool permissions were not changed.'}`);
   finishCleanup(prepared, homeDir, env, log);
   return prepared;

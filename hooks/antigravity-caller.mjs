@@ -101,24 +101,48 @@ export async function runAntigravityCallerHook({
               ? payload.tool_call
               : undefined;
           const toolCallId = toolCall?.id ?? payload.toolCallId ?? payload.tool_call_id ?? payload.toolUseId ?? payload.tool_use_id;
-          const toolName = toolCall?.name ?? payload.toolName ?? payload.tool_name;
-          const rawArgs = toolCall?.args ?? toolCall?.arguments ?? payload.toolInput ?? payload.tool_input;
-          const parsedArgs = parseArgs(rawArgs);
-          const isEmptyRawArgs = rawArgs === undefined || rawArgs === null || (typeof rawArgs === 'string' && !rawArgs.trim());
-          const argsHash = parsedArgs !== undefined
-            ? hashAntigravityArgs(parsedArgs)
-            : (event === 'PreToolUse' && isEmptyRawArgs ? hashAntigravityArgs({}) : undefined);
-          const stateDir = resolveHookStateDir(env, configUrl);
-          recordAntigravityCaller({
-            stateDir,
-            conversationId,
-            toolCallId: typeof toolCallId === 'string' ? toolCallId : undefined,
-            toolName: typeof toolName === 'string' ? toolName : undefined,
-            argsHash,
-            cwd,
-            event,
-            now,
-          });
+          let toolName = toolCall?.name ?? payload.toolName ?? payload.tool_name;
+          let rawArgs = toolCall?.args ?? toolCall?.arguments ?? payload.toolInput ?? payload.tool_input;
+          let shouldRecord = true;
+          if (event === 'PreToolUse' && toolName === 'call_mcp_tool') {
+            const wrapperArgs = parseArgs(rawArgs);
+            if (!wrapperArgs || typeof wrapperArgs !== 'object' || Array.isArray(wrapperArgs)) {
+              shouldRecord = false;
+            } else {
+              const serverName = wrapperArgs.ServerName ?? wrapperArgs.serverName;
+              if (typeof serverName === 'string' &&
+                  serverName !== 'multi-agent-bridge' &&
+                  !serverName.endsWith('_multi-agent-bridge')) {
+                shouldRecord = false;
+              } else {
+                const unwrappedTool = wrapperArgs.ToolName ?? wrapperArgs.toolName;
+                if (typeof unwrappedTool !== 'string' || !unwrappedTool.trim()) {
+                  shouldRecord = false;
+                } else {
+                  toolName = unwrappedTool.trim();
+                  rawArgs = wrapperArgs.Arguments ?? wrapperArgs.arguments;
+                }
+              }
+            }
+          }
+          if (shouldRecord) {
+            const parsedArgs = parseArgs(rawArgs);
+            const isEmptyRawArgs = rawArgs === undefined || rawArgs === null || (typeof rawArgs === 'string' && !rawArgs.trim());
+            const argsHash = parsedArgs !== undefined
+              ? hashAntigravityArgs(parsedArgs)
+              : (event === 'PreToolUse' && isEmptyRawArgs ? hashAntigravityArgs({}) : undefined);
+            const stateDir = resolveHookStateDir(env, configUrl);
+            recordAntigravityCaller({
+              stateDir,
+              conversationId,
+              toolCallId: typeof toolCallId === 'string' ? toolCallId : undefined,
+              toolName: typeof toolName === 'string' ? toolName : undefined,
+              argsHash,
+              cwd,
+              event,
+              now,
+            });
+          }
         }
       }
     }

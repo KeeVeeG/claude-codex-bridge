@@ -333,6 +333,7 @@ export async function resolveAntigravityCaller({
   args,
   signal,
   antigravity,
+  antigravityClient = false,
   verify = false,
   now = Date.now(),
 } = {}) {
@@ -347,7 +348,8 @@ export async function resolveAntigravityCaller({
   }
 
   // Priority 2: Hook correlation store (only when explicitly configured as Antigravity client or LS env present)
-  if (!conversationId && (env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity' || Boolean(env.ANTIGRAVITY_LS_ADDRESS))) {
+  const allowHookStore = Boolean(antigravityClient || env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity' || env.ANTIGRAVITY_LS_ADDRESS);
+  if (!conversationId && allowHookStore) {
     const toolCallId = metaToolCallId(metadata);
     const argsHash = toolName && args && typeof args === 'object' ? hashAntigravityArgs(args) : undefined;
     const matched = lookupAntigravityCaller({ stateDir, toolCallId, toolName, argsHash, now, signal });

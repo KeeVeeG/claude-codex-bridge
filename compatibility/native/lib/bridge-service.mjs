@@ -59,10 +59,10 @@ const codexHint = env => !env.CLAUDE_CODE_MESSAGING_SOCKET && Boolean(env.CODEX_
 const ambientAntigravityHint = env => !env.CLAUDE_CODE_MESSAGING_SOCKET && Boolean(
   env.ANTIGRAVITY_CONVERSATION_ID || (env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN),
 );
-function hasExplicitAntigravityCaller(meta, env) {
+function hasExplicitAntigravityCaller(meta, env, context = {}) {
   let hasAgMeta = false;
   try { hasAgMeta = hasAntigravityCallerMetadata(meta); } catch { hasAgMeta = true; }
-  return hasAgMeta || env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity';
+  return hasAgMeta || Boolean(context.antigravityClient) || env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity';
 }
 function hasRegisteredClaudeParent(context, config) {
   return context.claudeClient === true ||
@@ -72,7 +72,7 @@ function hasRegisteredClaudeParent(context, config) {
 }
 function shouldUseAntigravityCaller(context, config, meta) {
   if (config.env.CLAUDE_CODE_MESSAGING_SOCKET || context.claudeClient === true) return false;
-  if (hasExplicitAntigravityCaller(meta, config.env)) return true;
+  if (hasExplicitAntigravityCaller(meta, config.env, context)) return true;
   return ambientAntigravityHint(config.env) && !codexHint(config.env) && !hasRegisteredClaudeParent(context, config);
 }
 
@@ -98,6 +98,7 @@ async function identifyCaller(context, config, toolCallInfo) {
       args: toolCallInfo?.args,
       signal: context.signal,
       antigravity: config.antigravity,
+      antigravityClient: Boolean(context.antigravityClient),
       verify: Boolean(toolCallInfo?.verify),
     });
   }

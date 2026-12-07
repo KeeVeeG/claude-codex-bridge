@@ -261,6 +261,14 @@ export function antigravityPluginFiles(manifest, mcp, { stateDir, installRoot, e
         PreInvocation: [
           { type: 'command', command: 'node ./hooks/antigravity-caller.mjs', timeout: 10 },
         ],
+        PreToolUse: [
+          {
+            matcher: 'call_mcp_tool',
+            hooks: [
+              { type: 'command', command: 'node ./hooks/antigravity-caller.mjs', timeout: 10 },
+            ],
+          },
+        ],
       },
     },
   };

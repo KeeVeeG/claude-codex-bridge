@@ -43,7 +43,7 @@ Reload each client after installing or updating:
 
 - **Claude Code:** run `/reload-plugins` (use `--force` if held) and verify `/mcp`; for Claude Desktop, fully quit including background instances and reopen.
 - **Codex:** fully quit Codex Desktop (not just its window) and reopen; restart Codex CLI sessions.
-- **Google Antigravity:** restart Antigravity App, IDE, or CLI (`agy`) so it loads the shared `~/.gemini/config/plugins/multi-agent-bridge/` plugin; optionally enable **Multi-Agent Bridge Host** in Antigravity Automations.
+- **Google Antigravity:** restart Antigravity App, IDE, or CLI (`agy`) so it loads the shared `~/.gemini/config/plugins/multi-agent-bridge/` plugin, and enable **Multi-Agent Bridge Host** in Antigravity Automations (required in Antigravity Desktop for inbound Claude/Codex messaging and `list_conversations({ app: "antigravity" })`).
 
 ### Upgrading from 1.x or 0.x
 
@@ -79,7 +79,7 @@ The bridge never moves a live delivery ledger automatically.
 
 ### Google Antigravity setup
 
-**Antigravity App**, **Antigravity IDE**, and **Antigravity CLI (`agy`)** all share `~/.gemini/config/plugins/multi-agent-bridge/`. Each active Antigravity MCP server auto-starts a loopback `127.0.0.1` TLS 1.2 PSK host proxy (unless `MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST=off`); simultaneous surfaces each register their own Language Server host so Claude Code and Codex list and route across all open surfaces. Enable the **Multi-Agent Bridge Host** sidecar in Antigravity Automations to keep discovery and delivery available even when no Antigravity conversation has an active bridge MCP server.
+**Antigravity App**, **Antigravity IDE**, and **Antigravity CLI (`agy`)** all share `~/.gemini/config/plugins/multi-agent-bridge/`. Because Antigravity Desktop passes `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` only to sidecars (not plugin MCP servers or hooks), enable the **Multi-Agent Bridge Host** sidecar in Antigravity Automations for inbound Claude/Codex → Antigravity messaging and `list_conversations({ app: "antigravity" })`; outbound sends from Antigravity still work via hooks without it. In CLI or environments that export those variables directly to the MCP process, the server also auto-starts a loopback `127.0.0.1` TLS 1.2 PSK host proxy (unless `MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST=off`), and simultaneous surfaces each register their own Language Server host so peers list and route across all open surfaces.
 
 - **CLI executable:** sends verify the target via `GetConversation` before running `agy` / `agentapi` with `shell: false`. Search checks `~/.gemini/{antigravity,antigravity-ide,antigravity-cli}/bin/agentapi(.bat)`, `~/.gemini/bin/agy(.exe)`, and `PATH`; override with `MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN`.
 - **Message limits:** wrapped text must contain no NUL bytes or lone UTF-16 surrogates on any platform; on Windows it must also fit within **16,000 UTF-16 units** (and 32,000 units after Windows command-line quoting).
@@ -105,7 +105,7 @@ If inbound policy (`crossSessionInbound`) switches to `hold`/`refuse`, or the mo
 Run `bridge_doctor` once for unexplained setup, identity, or transport failures (never sends messages).
 
 - **Codex Desktop unreachable:** open a Codex Desktop task with the bridge enabled and run `bridge_doctor` there to refresh registration.
-- **Antigravity unreachable or CLI missing:** open an Antigravity App/IDE/CLI conversation with the plugin active or enable the Automations host sidecar; set `MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN` if `agy`/`agentapi` is not found.
+- **Antigravity unreachable or CLI missing:** enable the **Multi-Agent Bridge Host** sidecar in Antigravity Automations (required in Antigravity Desktop for inbound messaging and listing); set `MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN` if `agy`/`agentapi` is not found.
 - **Split state directories:** all apps must share one real directory (default `~/.local/share/multi-agent-bridge`). Follow [Upgrading from 1.x or 0.x](#upgrading-from-1x-or-0x) before retrying sends.
 - **Claude blocks `send` or misses messages:** allow `mcp__plugin_multi-agent-bridge_multi-agent-bridge__send` in `permissions.allow`, check `Peer address` in `/status`, `/mcp`, and `receiveCodexMessages` (`--bare` sessions have no inbox).
 - **Server refuses to start:** unset `NODE_DEBUG` `child_process` tracing (blocked because Node logs message text and credentials).
