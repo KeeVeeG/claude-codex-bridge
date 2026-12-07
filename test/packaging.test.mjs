@@ -101,9 +101,9 @@ test('manifest and catalog texts name every supported client or none', () => {
     claudeCatalog.description, claudeCatalog.plugins[0].description, catalog('.agents/plugins/marketplace.json').interface.displayName,
   ]) assert.doesNotMatch(text, /desktop|terminal|\bcli\b|vs ?code/i, text);
   for (const text of [face.longDescription, codex.interface.longDescription]) {
-    for (const client of [/desktop apps/, /terminals/]) assert.match(text, client, text);
+    for (const client of [/desktop apps/, /IDEs/, /terminals/]) assert.match(text, client, text);
   }
-  assert.ok(['desktop', 'terminal'].every(keyword => manifest.keywords.includes(keyword)));
+  assert.ok(['claude-code', 'codex', 'antigravity'].every(keyword => manifest.keywords.includes(keyword)));
 });
 
 test('portable configuration rejects native-only fields, unknown schemas, and reserved environment overrides', () => {
@@ -140,7 +140,7 @@ test('packaging stops on manifest identity/version drift or generated native run
   }
   await t.test('native source drift', sub => {
     const { directory, source } = copySource(sub);
-    fs.appendFileSync(path.join(source, 'compatibility/native/lib/codex-desktop.mjs'), '\n// stale copy\n');
+    fs.appendFileSync(path.join(source, 'compatibility/native/lib/providers/codex/desktop.mjs'), '\n// stale copy\n');
     assert.throws(() => buildPackages({ sourceRoot: source, outputDir: path.join(directory, 'output') }), /differs/);
   });
 });
@@ -170,11 +170,14 @@ test('release ZIPs contain exactly the native or portable allowlist and reproduc
     assert.deepEqual(fs.readFileSync(first.archives[index]), fs.readFileSync(second.archives[index]));
   }
   const native = unzipStored(fs.readFileSync(first.archives[0]));
-  assert.equal(first.entries, 56);
-  assert.equal(NATIVE_RUNTIME_FILES.length, 56);
+  assert.equal(first.entries, 60);
+  assert.equal(NATIVE_RUNTIME_FILES.length, 60);
   assert.deepEqual([...native.keys()].sort(), [...NATIVE_RUNTIME_FILES].sort());
-  for (const agFile of ['hooks/antigravity-caller.mjs', 'lib/antigravity-binary.mjs', 'lib/antigravity-caller.mjs',
-    'lib/antigravity-client.mjs', 'lib/antigravity-host.mjs', 'scripts/antigravity-host.mjs']) {
+  for (const agFile of ['hooks/antigravity-caller.mjs', 'lib/peer-framing.mjs', 'lib/providers/index.mjs',
+    'lib/providers/antigravity/binary.mjs', 'lib/providers/antigravity/caller.mjs',
+    'lib/providers/antigravity/client.mjs', 'lib/providers/antigravity/host.mjs',
+    'lib/providers/antigravity/index.mjs', 'lib/providers/claude/index.mjs', 'lib/providers/codex/index.mjs',
+    'scripts/antigravity-host.mjs']) {
     assert.ok(native.has(agFile), `native archive must include ${agFile}`);
   }
   assert.equal(native.has('plugin.json'), false);

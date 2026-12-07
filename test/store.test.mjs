@@ -8,6 +8,7 @@ import {
   defaultStateDir, createSession, getSession, loadSession, readSession, updateSession,
   recordMessage, finishMessage, getMessages, withStateLock,
 } from '../lib/store.mjs';
+import { defaultStatePath, ensureStateDirectory, stateDirectoryWarning } from '../lib/state-directory.mjs';
 import { nativeFixture as fixture } from './native-helpers.mjs';
 
 test('both Windows desktop packages use the same home-based state directory', async t => {
@@ -450,4 +451,32 @@ test('persistent Windows replacement contention stops at the retry deadline and 
     assert.equal(callbacks, 1, 'retry must never invoke the state mutation twice');
     assert.equal(readSession(session).changed, undefined);
     assert.deepEqual(fs.readdirSync(session.dir), ['state.json']);
+  });
+
+test('H5 (win32): lowercase drive-letter MULTI_AGENT_BRIDGE_STATE_DIR cannot bypass legacy 1.x state dir detection',
+  { skip: process.platform !== 'win32' && 'Windows drive-letter casing is platform-specific.' }, async t => {
+    const setup = await fixture(t);
+    const homeDir = path.join(setup.root, 'h5-home');
+    const legacyV1 = path.join(homeDir, '.local', 'share', 'claude-codex-bridge');
+    fs.mkdirSync(legacyV1, { recursive: true });
+    const destination = defaultStatePath(homeDir);
+    const flipDrive = p => (/^[A-Z]:/.test(p) ? p[0].toLowerCase() : p[0].toUpperCase()) + p.slice(1);
+    const lowerDest = flipDrive(destination);
+
+    assert.throws(
+      () => defaultStateDir({ homeDir, env: { MULTI_AGENT_BRIDGE_STATE_DIR: lowerDest } }),
+      err => err.reason === 'state_unavailable' && /claude-codex-bridge/.test(err.message),
+    );
+    assert.equal(fs.existsSync(destination), false);
+
+    // Pinning via lowercase drive letter still warns and registers the pin for ensureStateDirectory.
+    const lowerLegacy = flipDrive(legacyV1);
+    assert.equal(defaultStateDir({ homeDir, env: { MULTI_AGENT_BRIDGE_STATE_DIR: lowerLegacy } }).toLowerCase(), legacyV1.toLowerCase());
+    assert.match(stateDirectoryWarning(lowerLegacy, { homeDir }), /claude-codex-bridge/);
+    fs.renameSync(legacyV1, destination);
+    assert.throws(
+      () => ensureStateDirectory(path.join(lowerLegacy, 'sub')),
+      err => err.reason === 'state_unavailable',
+    );
+    assert.equal(fs.existsSync(legacyV1), false);
   });

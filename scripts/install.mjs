@@ -9,10 +9,10 @@ import { fileURLToPath } from 'node:url';
 import { defaultStateDir, withStateLock } from '../lib/store.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { legacyEnvironmentWarnings } from '../lib/legacy-environment.mjs';
-import { validateSshHostAlias } from '../lib/codex-ssh.mjs';
+import { validateSshHostAlias } from '../lib/providers/codex/ssh.mjs';
 import { waitForSharingRetry } from '../lib/state-files.mjs';
-import { resolveCodexExecutable } from '../lib/codex-binary.mjs';
-import { codexHome } from '../lib/codex-settings.mjs';
+import { resolveCodexExecutable } from '../lib/providers/codex/binary.mjs';
+import { codexHome } from '../lib/providers/codex/settings.mjs';
 import { PLUGIN_NAME, COMMON_RUNTIME_FILES, NATIVE_RUNTIME_FILES, checkManifests, compatibilityFiles,
   antigravityPluginFiles, antigravitySidecarConfig, runtimePackageJson } from './manifests.mjs';
 
@@ -1516,7 +1516,7 @@ export async function main(args = process.argv.slice(2), { homeDir = os.homedir(
   }
   if (!args.includes('--prepare-only') && env.CODEX_APP_TOOLS_PIPE_PATH && env.CODEX_THREAD_ID && !env.CLAUDE_CODE_MESSAGING_SOCKET) {
     try {
-      const { publishCodexHost } = await import('../lib/codex-host.mjs');
+      const { publishCodexHost } = await import('../lib/providers/codex/host.mjs');
       await publishCodexHost({ stateDir: prepared.stateDir,
       pipePath: env.CODEX_APP_TOOLS_PIPE_PATH, threadId: env.CODEX_THREAD_ID });
       log('Registered this Codex Desktop host for local conversation discovery.');

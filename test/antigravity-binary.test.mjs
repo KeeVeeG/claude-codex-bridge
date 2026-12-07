@@ -5,9 +5,11 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   ANTIGRAVITY_MAX_ARG_UNITS,
+  ANTIGRAVITY_MAX_WIN32_CMDLINE_UNITS,
+  estimateWin32CommandLineLength,
   resolveAntigravityExecutable,
   validateAntigravityMessageArgs,
-} from '../lib/antigravity-binary.mjs';
+} from '../lib/providers/antigravity/binary.mjs';
 
 const filesOnly = known => candidate => known.includes(candidate);
 
@@ -311,4 +313,107 @@ test('validateAntigravityMessageArgs rejects empty, NUL, lone surrogates, and Wi
   assert.doesNotThrow(() => validateAntigravityMessageArgs('a'.repeat(ANTIGRAVITY_MAX_ARG_UNITS), { platform: 'win32' }));
   assert.doesNotThrow(() => validateAntigravityMessageArgs(overLimit, { platform: 'darwin' }));
   assert.doesNotThrow(() => validateAntigravityMessageArgs('Valid body 🦊 & | %PATH% "quotes"\nПривет 世界', { platform: 'win32' }));
+});
+
+test('M4: parseBatShim rejects UNC and drive-relative paths; resolveAntigravityExecutable searches all 3 surfaces', () => {
+  const shim = 'C:\\tools\\agentapi.bat';
+  const uncTarget = '\\\\server\\share\\agy.exe';
+  const driveRelativeTarget = '\\agy.exe';
+  const driveRelativeSubdir = '\\tools\\agy.exe';
+  const extendedUnc = '\\\\?\\C:\\tools\\agy.exe';
+
+  for (const content of [
+    `@echo off\r\n"${uncTarget}" agentapi %*\r\n`,
+    `@echo off\r\n${uncTarget} agentapi %*\r\n`,
+    `@echo off\r\n"${driveRelativeTarget}" agentapi %*\r\n`,
+    `@echo off\r\n"${driveRelativeSubdir}" agentapi %*\r\n`,
+    `@echo off\r\n"${extendedUnc}" agentapi %*\r\n`,
+  ]) {
+    const resolved = resolveAntigravityExecutable({
+      platform: 'win32',
+      env: { MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: shim },
+      exists: filesOnly([shim, uncTarget, driveRelativeTarget, driveRelativeSubdir, extendedUnc]),
+      read: () => content,
+    });
+    assert.equal(resolved, null, `expected null for unsafe shim target: ${JSON.stringify(content)}`);
+  }
+
+  // Windows searches ~/.gemini/{antigravity,antigravity-ide,antigravity-cli}/bin/agentapi.bat in order.
+  const winHome = 'C:\\Users\\Alice';
+  const ideBat = path.win32.join(winHome, '.gemini', 'antigravity-ide', 'bin', 'agentapi.bat');
+  const ideExe = 'C:\\Program Files\\Antigravity IDE\\agy.exe';
+  const cliBat = path.win32.join(winHome, '.gemini', 'antigravity-cli', 'bin', 'agentapi.bat');
+  const cliExe = 'C:\\Program Files\\Antigravity CLI\\agentapi.exe';
+
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir: winHome,
+      env: {},
+      exists: filesOnly([ideBat, ideExe, cliBat, cliExe]),
+      read: file => (file === ideBat ? `@echo off\r\n"${ideExe}" agentapi %*\r\n` : `@echo off\r\n"${cliExe}" %*\r\n`),
+    }),
+    { command: ideExe, prefixArgs: ['agentapi'] },
+  );
+
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir: winHome,
+      env: {},
+      exists: filesOnly([cliBat, cliExe]),
+      read: () => `@echo off\r\n"${cliExe}" %*\r\n`,
+    }),
+    { command: cliExe, prefixArgs: [] },
+  );
+
+  // macOS/POSIX searches ~/.gemini/{antigravity,antigravity-ide,antigravity-cli}/bin/agentapi in order.
+  const macHome = '/Users/alice';
+  const macIde = '/Users/alice/.gemini/antigravity-ide/bin/agentapi';
+  const macCli = '/Users/alice/.gemini/antigravity-cli/bin/agentapi';
+
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'darwin',
+      homeDir: macHome,
+      env: {},
+      exists: filesOnly([macIde, macCli]),
+    }),
+    { command: macIde, prefixArgs: [] },
+  );
+
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'darwin',
+      homeDir: macHome,
+      env: {},
+      exists: filesOnly([macCli]),
+    }),
+    { command: macCli, prefixArgs: [] },
+  );
+});
+
+test('H6: Windows CreateProcess quoted command-line length check rejects quote-heavy payloads that would exceed 32,767', () => {
+  const allQuotes = '"'.repeat(ANTIGRAVITY_MAX_ARG_UNITS);
+  const cmd = 'C:\\Program Files\\Antigravity\\agy.exe';
+  const argv = ['agentapi', 'send-message', '--title=Bridge message', 'conv-1', allQuotes];
+
+  // Quoting doubles every `"` -> well past Win32's 32,000 safety cap (and 32,767 hard limit).
+  assert.ok(estimateWin32CommandLineLength(cmd, argv) > ANTIGRAVITY_MAX_WIN32_CMDLINE_UNITS);
+  assert.throws(
+    () => validateAntigravityMessageArgs(allQuotes, { platform: 'win32' }),
+    err => err.reason === 'queued_message_too_long',
+  );
+  assert.throws(
+    () => validateAntigravityMessageArgs(allQuotes, { platform: 'win32', command: cmd, args: argv }),
+    err => err.reason === 'queued_message_too_long',
+  );
+
+  // A quote-heavy payload that stays inside the safety cap passes and stays strictly under 32,767.
+  const safeQuotes = '"'.repeat(15_000);
+  const safeArgv = ['agentapi', 'send-message', '--title=Bridge message', 'conv-1', safeQuotes];
+  const estimated = estimateWin32CommandLineLength(cmd, safeArgv);
+  assert.ok(estimated <= ANTIGRAVITY_MAX_WIN32_CMDLINE_UNITS);
+  assert.ok(estimated < 32_767);
+  assert.doesNotThrow(() => validateAntigravityMessageArgs(safeQuotes, { platform: 'win32', command: cmd, args: safeArgv }));
 });

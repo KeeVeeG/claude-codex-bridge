@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { main, migrateLegacyInstallation, CLAUDE_SEND_PERMISSION } from '../scripts/install.mjs';
 import { defaultStateDir, createSession, recordMessage, getSession, getMessages } from '../lib/store.mjs';
-import { defaultStatePath, resolveStateDirectory, stateDirectoryPrivacyWarning, stateDirectoryWarning } from '../lib/state-directory.mjs';
+import { defaultStatePath, ensureStateDirectory, resolveStateDirectory, stateDirectoryPrivacyWarning, stateDirectoryWarning } from '../lib/state-directory.mjs';
 import { getBridgeConversation } from '../lib/bridge-history.mjs';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
 import { publicDelivery } from '../lib/delivery.mjs';
@@ -82,7 +82,7 @@ test('installer migrates every released artifact through fake CLIs, preserving c
   assert.deepEqual(JSON.parse(fs.readFileSync(f.marketplacePath)).plugins.map(entry => entry.name), ['unrelated', 'multi-agent-bridge']);
   const settings = JSON.parse(fs.readFileSync(f.settingsPath));
   assert.deepEqual(settings.enabledPlugins, { 'unrelated@personal': false });
-  assert.deepEqual(settings.permissions, { allow: ['Read', `${oldPrefix}__send_to_codex`, CLAUDE_SEND_PERMISSION], ask: [`${oldPrefix}__list_deliveries(suffix)`, `${newPrefix}__list_deliveries(suffix)`, 'Write'], deny: [`${oldPrefix}__send_to_claude`, `${newPrefix}__send`, 'Bash(rm *)'] });
+  assert.deepEqual(settings.permissions, { allow: ['Read', `${oldPrefix}__send_to_codex`, CLAUDE_SEND_PERMISSION], ask: [`${oldPrefix}__list_deliveries(suffix)`, `${newPrefix}__list_deliveries(suffix)`, 'Write'], deny: [`${oldPrefix}__send_to_claude`, 'Bash(rm *)'] });
   const cli = JSON.parse(fs.readFileSync(f.stateFile));
   assert.equal(cli.calls.filter(call => ['uninstall', 'remove'].includes(call.args[1])).length, 4);
   assert.equal(cli.calls.filter(call => call.args[1] === 'marketplace' && call.args[2] === 'remove').length, 3);
@@ -382,7 +382,7 @@ test('1.x bridge-claude-codex artifacts, permissions, and state directory migrat
   assert.deepEqual(settings.permissions, {
     allow: ['Read', `${newPrefix}__list_conversations`, CLAUDE_SEND_PERMISSION],
     ask: [`${newPrefix}__list_conversations`, 'Write'],
-    deny: [`${newPrefix}__send`, 'Bash(rm *)'],
+    deny: ['Bash(rm *)'],
   });
   const cli = JSON.parse(fs.readFileSync(stateFile));
   assert.deepEqual(cli.claude.plugins.map(row => row.id), ['multi-agent-bridge@multi-agent-local']);
@@ -394,6 +394,96 @@ test('1.x bridge-claude-codex artifacts, permissions, and state directory migrat
     put(settingsPath, { permissions: { [field]: [`${v1Prefix}__send_to_codex`] } });
     await assert.rejects(main(['--claude'], options), /already matches the outbound bridge tool/);
   }
+});
+
+test('Installer H2 & M4: send_to_claude deny does not block future installs, and settings.json.previous preserves pre-install bytes', async t => {
+  const v1Plugin = 'bridge-claude-codex';
+  const v1Local = 'claude-codex-local';
+  const v1Prefix = `mcp__plugin_${v1Plugin}_${v1Plugin}`;
+  const work = path.join(root, 'work'); fs.mkdirSync(work, { recursive: true });
+  const homeDir = fs.mkdtempSync(path.join(work, 'migration-h2-m4-'));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+
+  const staging = legacyV1Stage(homeDir);
+  const settingsPath = path.join(homeDir, '.claude', 'settings.json');
+  const originalSettings = JSON.stringify({
+    keep: 'original-pre-install',
+    enabledPlugins: { [`${v1Plugin}@${v1Local}`]: true },
+    permissions: {
+      allow: ['Read', `${v1Prefix}__send_to_codex`],
+      deny: [`${v1Prefix}__send_to_claude`, 'Bash(rm *)'],
+    },
+  }, null, 2) + '\n';
+  fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+  fs.writeFileSync(settingsPath, originalSettings);
+
+  const stateFile = path.join(homeDir, 'fake-plugin-state.json');
+  put(stateFile, {
+    calls: [],
+    claude: {
+      plugins: [{ id: `${v1Plugin}@${v1Local}`, scope: 'user' }],
+      marketplaces: [{ name: v1Local, source: { source: 'directory', path: staging } }],
+    },
+  });
+
+  const options = {
+    homeDir,
+    env: {},
+    log() {},
+    execute(app, args, { cwd = homeDir } = {}) {
+      const result = spawnSync(process.execPath, [path.join(root, 'test', 'fixtures', 'fake-plugin-cli.mjs'), homeDir, app, ...args],
+        { cwd, encoding: 'utf8', windowsHide: true });
+      if (result.status !== 0) throw new Error(`${app} ${args.slice(0, 3).join(' ')} failed (${result.status}).\n${result.stderr.trim()}`);
+      return result.stdout;
+    },
+  };
+
+  // First install: grants __send and migrates legacy permissions cleanly without writing __send into deny.
+  const first = await main(['--claude'], options);
+  const migrated = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+  assert.deepEqual(migrated.permissions, {
+    allow: ['Read', CLAUDE_SEND_PERMISSION],
+    deny: ['Bash(rm *)'],
+  });
+  assert.equal(migrated.permissions.deny.includes(CLAUDE_SEND_PERMISSION), false, 'send_to_claude deny must never map to __send');
+
+  // M4: settings.json.previous preserves the exact pre-install file (not clobbered by migrateClaudeSettings).
+  const previousBackup = path.join(path.dirname(settingsPath), '.multi-agent-bridge-backups', 'settings.json.previous');
+  assert.equal(first.settingsBackup, previousBackup);
+  assert.equal(fs.readFileSync(previousBackup, 'utf8'), originalSettings, 'settings.json.previous must preserve original pre-install file');
+
+  // H2: Subsequent Claude install succeeds cleanly (not blocked by a falsely migrated deny rule).
+  await assert.doesNotReject(() => main(['--claude'], options));
+});
+
+test('H5 (win32): lowercase drive-letter state override cannot bypass existingLegacy check, and case-differing legacy pin is enforced', { skip: process.platform !== 'win32' }, t => {
+  const f = fixture(t);
+  const destination = defaultStatePath(f.homeDir);
+  const flipDrive = p => (/^[A-Z]:/.test(p) ? p[0].toLowerCase() : p[0].toUpperCase()) + p.slice(1);
+
+  // Lowercase drive-letter + mixed-case default path must NOT bypass existingLegacy check.
+  const caseDest = flipDrive(path.join(path.dirname(destination), 'Multi-Agent-Bridge'));
+  assert.notEqual(caseDest, destination);
+  assert.throws(
+    () => defaultStateDir({ homeDir: f.homeDir, env: { MULTI_AGENT_BRIDGE_STATE_DIR: caseDest } }),
+    { reason: 'state_unavailable', message: /still exists/ },
+  );
+  assert.equal(fs.existsSync(destination), false);
+
+  // Case-differing explicit pin to the legacy directory is recognized by defaultStateDir, stateDirectoryWarning, and ensureStateDirectory.
+  const caseLegacy = flipDrive(path.join(path.dirname(f.oldState), 'Codex-Claude-Desktop-Bridge'));
+  assert.notEqual(caseLegacy, f.oldState);
+  const selected = defaultStateDir({ homeDir: f.homeDir, env: { MULTI_AGENT_BRIDGE_STATE_DIR: caseLegacy } });
+  assert.equal(selected.toLowerCase(), f.oldState.toLowerCase());
+  assert.match(stateDirectoryWarning(caseLegacy, { homeDir: f.homeDir }), /previous state directory/);
+
+  // After a 1.0.x process moves the legacy default, ensureStateDirectory using the case-differing path refuses to recreate it.
+  fs.renameSync(f.oldState, destination);
+  assert.throws(
+    () => ensureStateDirectory(path.join(caseLegacy, 'nested-child')),
+    { reason: 'state_unavailable', message: /moved or changed/ },
+  );
+  assert.equal(fs.existsSync(f.oldState), false);
 });
 
 test('list_deliveries never registers a Desktop caller or mutates records', async t => {

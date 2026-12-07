@@ -10,8 +10,8 @@ import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { register } from '../../hooks/receive.js';
-import { readProcessStart } from '../../lib/claude-process.mjs';
-import { canonicalClaudeSocket } from '../../lib/claude-sessions.mjs';
+import { readProcessStart } from '../../lib/providers/claude/process.mjs';
+import { canonicalClaudeSocket } from '../../lib/providers/claude/sessions.mjs';
 import { mockPipe, nativeFixture } from '../native-helpers.mjs';
 
 async function bridgeProcess(env, clientName) {

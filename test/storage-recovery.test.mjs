@@ -142,7 +142,7 @@ test('a released-writer replacement invalidates a warm large-ledger snapshot', a
 test('rollback preserves bidirectional page boundaries and catalog recency while showing the real civil time', async t => {
   const { owner, session, draft } = await setup(t);
   const { getBridgeConversation } = await import('../lib/bridge-history.mjs');
-  const { listClaudeConversations } = await import('../lib/claude-history.mjs');
+  const { listClaudeConversations } = await import('../lib/providers/claude/history.mjs');
   const opts = { stateDir: owner.stateDir, ownerThreadId: owner.threadId,
     registryDir: path.join(owner.root, 'absent'), projectsDir: path.join(owner.root, 'absent-projects') };
   const sessionId = randomUUID(), other = randomUUID(); let wall = Date.now();

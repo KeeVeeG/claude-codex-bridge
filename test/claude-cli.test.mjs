@@ -6,8 +6,8 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
-import { canonicalClaudeSocket, discoverClaudeSessions, resolveClaudeCaller, resolveClaudeSession, sendToClaude } from '../lib/claude-sessions.mjs';
-import { createClaudeModInbox } from '../lib/claude-mod-inbox.mjs';
+import { canonicalClaudeSocket, discoverClaudeSessions, resolveClaudeCaller, resolveClaudeSession, sendToClaude } from '../lib/providers/claude/sessions.mjs';
+import { createClaudeModInbox } from '../lib/providers/claude/mod-inbox.mjs';
 import { mockPipe, nativeFixture } from './native-helpers.mjs';
 
 const nativeIdentityOnly = { skip: !['win32', 'darwin'].includes(process.platform) && 'Verified native Claude process identity supports Windows and macOS.' };

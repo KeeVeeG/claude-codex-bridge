@@ -6,7 +6,7 @@ import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { createClaudeModInbox, sendToClaudeMod } from '../lib/claude-mod-inbox.mjs';
+import { createClaudeModInbox, sendToClaudeMod } from '../lib/providers/claude/mod-inbox.mjs';
 
 function fixture(t) {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-mod-'));

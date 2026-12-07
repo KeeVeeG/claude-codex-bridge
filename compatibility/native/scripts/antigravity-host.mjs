@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { debuglog } from 'node:util';
 import { isMainModule } from '../lib/entry-point.mjs';
 import { defaultStateDir } from '../lib/store.mjs';
-import { startAntigravityHostServer } from '../lib/antigravity-host.mjs';
+import { startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
 
 const MAX_CONFIG_BYTES = 65_536;
 const STAGED_MCP_CONFIG_URL = new URL('../config/mcp-source.json', import.meta.url);

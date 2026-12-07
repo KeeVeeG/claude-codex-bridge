@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
-import { DaemonUnavailableError, TerminalNotLoadedError, openDaemon, queueTargetRefusal, queueToTerminalThread, readDaemonVersions } from '../lib/codex-daemon.mjs';
+import { DaemonUnavailableError, TerminalNotLoadedError, openDaemon, queueTargetRefusal, queueToTerminalThread, readDaemonVersions } from '../lib/providers/codex/daemon.mjs';
 import { fakeDaemon, fakeQueue } from './codex-daemon-helpers.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -118,7 +118,7 @@ test('a connection lost after a mutating request was written is delivery-unknown
     error => error.deliveryUnknown === true && /may already have arrived/.test(error.message));
 });
 
-import { listTerminalThreads, normalizeCodexThreadId, readTerminalThread, sendToTerminalThread } from '../lib/codex-daemon.mjs';
+import { listTerminalThreads, normalizeCodexThreadId, readTerminalThread, sendToTerminalThread } from '../lib/providers/codex/daemon.mjs';
 
 const threads = [
   { id: 'desk-1', originator: 'Codex Desktop', name: 'Desktop chat' },

@@ -10,7 +10,7 @@ import { inquire, startCall, waitForSettlement } from '../lib/call-time.mjs';
 import { inspectStateLocks } from '../lib/state-lock.mjs';
 import { interruptedSend, createSession, recordMessage, finishMessage, getMessages, readSession, messageIndex, lookupMessage, updateSession } from '../lib/store.mjs';
 import * as ledger from '../lib/call-store.mjs';
-import { openDaemon } from '../lib/codex-daemon.mjs';
+import { openDaemon } from '../lib/providers/codex/daemon.mjs';
 import { fakeDaemon } from './codex-daemon-helpers.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
@@ -184,5 +184,25 @@ test('EC06: an unverifiable lock owner is repaired offline, not through the stop
   const { withStateLockAsync } = await import('../lib/store.mjs');
   await assert.rejects(withStateLockAsync(f.root, () => {}), error => /offline lock recovery steps/.test(error.message) && !/bridge_doctor/.test(error.message));
   assert.match(fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8'), /^### Offline lock recovery$/m);
+  assert.equal(fs.existsSync(path.join(f.root, 'state.lock')), true);
   assert.equal(fs.readFileSync(path.join(f.root, 'state.lock'), 'utf8'), '{}');
+});
+
+test('lib/providers/index.mjs exposes all 3 providers with the standardized facade contract', async () => {
+  const { PROVIDERS, PROVIDER_IDS, getProvider } = await import('../lib/providers/index.mjs');
+  assert.deepEqual(PROVIDER_IDS, ['claude', 'codex', 'antigravity']);
+  assert.equal(getProvider('unknown'), null);
+  assert.equal(getProvider('toString'), null);
+  assert.equal(getProvider('__proto__'), null);
+
+  for (const id of PROVIDER_IDS) {
+    const provider = getProvider(id);
+    assert.equal(provider, PROVIDERS[id]);
+    assert.equal(provider.id, id);
+    assert.equal(typeof provider.displayName, 'string');
+    assert.equal(provider.direction, `to_${id}`);
+    for (const fn of ['ledgerId', 'senderEndpoint', 'senderLabel', 'list', 'validateSend', 'deliver', 'doctor']) {
+      assert.equal(typeof provider[fn], 'function', `${id} provider missing ${fn}`);
+    }
+  }
 });

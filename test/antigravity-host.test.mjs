@@ -14,7 +14,7 @@ import {
   probeAntigravityHost,
   sendToAntigravity,
   startAntigravityHostServer,
-} from '../lib/antigravity-host.mjs';
+} from '../lib/providers/antigravity/host.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
 const fakeCliPath = fileURLToPath(new URL('./fixtures/fake-antigravity-cli.mjs', import.meta.url));
@@ -365,4 +365,162 @@ test('Dead PID pruning, multi-host newest-wins failover, and partial unpublishin
 
   await host1.close();
   assert.equal(fs.existsSync(hostFile), false);
+});
+
+test('M1: oversized /send (> 512 KiB) returns clean HTTP 413 with deliveryUnknown: false (invalid_argument), not ECONNRESET', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = 'csrf-oversized-test';
+  const logFile = path.join(fixture.root, 'oversized-cli.jsonl');
+  const conversations = new Map([
+    ['conv-1', { conversationId: 'conv-1', annotations: { title: 'Target' }, state: { runState: 'RUN_STATE_IDLE' } }],
+  ]);
+  const ls = await mockLsServer(t, { csrfToken, conversations });
+  const binary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: ls.lsAddress,
+    csrfToken,
+    binary,
+    env: { ...process.env, FAKE_ANTIGRAVITY_LOG_FILE: logFile, FAKE_ANTIGRAVITY_MODE: 'ok' },
+  });
+  t.after(() => host.close());
+
+  const published = JSON.parse(fs.readFileSync(path.join(fixture.stateDir, 'antigravity-host.json'), 'utf8'));
+  const bigText = 'x'.repeat(600 * 1024);
+
+  // 1. Raw PSK request with declared Content-Length > 512 KiB gets clean HTTP 413 JSON.
+  const declared = await rawPskRequest({
+    port: host.port,
+    identity: published.generation,
+    tokenHex: published.token,
+    generationHeader: published.generation,
+    method: 'POST',
+    url: '/send',
+    body: JSON.stringify({ conversationId: 'conv-1', text: bigText }),
+  });
+  assert.equal(declared.statusCode, 413);
+  assert.equal(declared.json?.ok, false);
+  assert.equal(declared.json?.reason, 'invalid_argument');
+  assert.equal(declared.json?.deliveryUnknown, false);
+
+  // 2. Chunked transfer (no Content-Length header) exceeding 512 KiB mid-stream also returns clean HTTP 413 JSON.
+  const chunked = await new Promise((resolve, reject) => {
+    const req = https.request({
+      minVersion: 'TLSv1.2',
+      maxVersion: 'TLSv1.2',
+      ciphers: 'PSK-AES128-GCM-SHA256',
+      secureOptions: crypto.constants.SSL_OP_NO_TICKET,
+      agent: false,
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'POST',
+      path: '/send',
+      pskCallback: () => ({ identity: published.generation, psk: Buffer.from(published.token, 'hex') }),
+      checkServerIdentity: () => undefined,
+      headers: {
+        'Content-Type': 'application/json',
+        'Transfer-Encoding': 'chunked',
+        'X-Bridge-Generation': published.generation,
+      },
+    }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve({ statusCode: res.statusCode, json: JSON.parse(text) });
+      });
+    });
+    req.setTimeout(5000, () => req.destroy(new Error('chunked PSK request timed out')));
+    req.on('error', reject);
+    const payload = Buffer.from(JSON.stringify({ conversationId: 'conv-1', text: bigText }), 'utf8');
+    for (let offset = 0; offset < payload.length; offset += 64 * 1024) {
+      req.write(payload.subarray(offset, offset + 64 * 1024));
+    }
+    req.end();
+  });
+  assert.equal(chunked.statusCode, 413);
+  assert.equal(chunked.json?.ok, false);
+  assert.equal(chunked.json?.reason, 'invalid_argument');
+  assert.equal(chunked.json?.deliveryUnknown, false);
+
+  // 3. sendToAntigravity client over host proxy receives clean invalid_argument with deliveryUnknown: false (not ECONNRESET / delivery_unconfirmed).
+  await assert.rejects(
+    sendToAntigravity({ stateDir: fixture.stateDir, env: {}, conversationId: 'conv-1', text: bigText }),
+    err => err.reason === 'invalid_argument' && err.deliveryUnknown === false,
+  );
+  assert.equal(readJsonl(logFile).length, 0, 'CLI must never run for oversized /send requests');
+});
+
+test('3-surface lsKey merge: simultaneous App LS + IDE LS merge listings and route sends to owning LS across 404s', async t => {
+  const fixture = await nativeFixture(t);
+  const appLog = path.join(fixture.root, 'app-surface.jsonl');
+  const ideLog = path.join(fixture.root, 'ide-surface.jsonl');
+  const binary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
+
+  const appLs = await mockLsServer(t, {
+    csrfToken: 'tok-app-surface',
+    conversations: new Map([
+      ['conv-app-only', { conversationId: 'conv-app-only', annotations: { title: 'App Conversation' }, state: { runState: 'RUN_STATE_IDLE' }, updatedAt: '2026-12-06T03:00:00Z' }],
+      ['conv-overlap', { conversationId: 'conv-overlap', annotations: { title: 'Older App Copy' }, state: { runState: 'RUN_STATE_IDLE' }, updatedAt: '2026-12-06T01:00:00Z' }],
+    ]),
+  });
+  const ideLs = await mockLsServer(t, {
+    csrfToken: 'tok-ide-surface',
+    conversations: new Map([
+      ['conv-ide-only', { conversationId: 'conv-ide-only', annotations: { title: 'IDE Conversation' }, state: { runState: 'RUN_STATE_RUNNING' }, updatedAt: '2026-12-06T04:00:00Z' }],
+      ['conv-overlap', { conversationId: 'conv-overlap', annotations: { title: 'Newer IDE Copy' }, state: { runState: 'RUN_STATE_RUNNING' }, updatedAt: '2026-12-06T05:00:00Z' }],
+    ]),
+  });
+
+  const appHost = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: appLs.lsAddress,
+    csrfToken: 'tok-app-surface',
+    binary,
+    env: { ...process.env, FAKE_ANTIGRAVITY_LOG_FILE: appLog, FAKE_ANTIGRAVITY_MODE: 'ok' },
+  });
+  t.after(() => appHost.close());
+
+  await delay(25);
+  const ideHost = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: ideLs.lsAddress,
+    csrfToken: 'tok-ide-surface',
+    binary,
+    env: { ...process.env, FAKE_ANTIGRAVITY_LOG_FILE: ideLog, FAKE_ANTIGRAVITY_MODE: 'ok' },
+  });
+  t.after(() => ideHost.close());
+
+  const hosts = await getAntigravityHosts({ stateDir: fixture.stateDir });
+  assert.equal(hosts.length, 2);
+  assert.match(hosts[0].lsKey, /^[0-9a-f]{16}$/);
+  assert.match(hosts[1].lsKey, /^[0-9a-f]{16}$/);
+  assert.notEqual(hosts[0].lsKey, hosts[1].lsKey, 'distinct LS addresses must have distinct lsKeys');
+
+  // Direct-env mode (e.g. inside App LS) merges other registered surfaces (IDE LS) and routes 404 targets to IDE LS!
+  const appDirectEnv = {
+    ...process.env,
+    ANTIGRAVITY_LS_ADDRESS: appLs.lsAddress,
+    ANTIGRAVITY_CSRF_TOKEN: 'tok-app-surface',
+    FAKE_ANTIGRAVITY_LOG_FILE: appLog,
+    FAKE_ANTIGRAVITY_MODE: 'ok',
+  };
+  const directMerged = await listAntigravityConversations({ stateDir: fixture.stateDir, env: appDirectEnv });
+  const directById = new Map(directMerged.conversations.map(c => [c.conversation_id, c]));
+  assert.equal(directById.get('conv-app-only')?.title, 'App Conversation');
+  assert.equal(directById.get('conv-ide-only')?.title, 'IDE Conversation');
+  assert.equal(directById.get('conv-overlap')?.title, 'Newer IDE Copy', 'newer updated_at wins across surfaces');
+
+  // Sending from App direct env to conv-ide-only: App LS returns 404 -> routes cleanly via IDE host!
+  const crossSurfaceSend = await sendToAntigravity({
+    stateDir: fixture.stateDir,
+    env: appDirectEnv,
+    conversationId: 'conv-ide-only',
+    text: 'Cross-surface from App to IDE',
+    binary,
+  });
+  assert.equal(crossSurfaceSend.status, 'submitted');
+  assert.equal(crossSurfaceSend.targetStatus, 'running');
+  assert.equal(readJsonl(ideLog).length, 1);
+  assert.equal(readJsonl(appLog).length, 0);
 });

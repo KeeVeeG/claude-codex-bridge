@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isMainModule } from '../lib/entry-point.mjs';
 import { defaultStateDir } from '../lib/store.mjs';
-import { hashAntigravityArgs, recordAntigravityCaller } from '../lib/antigravity-caller.mjs';
+import { hashAntigravityArgs, recordAntigravityCaller } from '../lib/providers/antigravity/caller.mjs';
 
 const MAX_STDIN_BYTES = 256 * 1024;
 const MAX_CONFIG_BYTES = 65_536;

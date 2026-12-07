@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import test from 'node:test';
 import { getBridgeConversation } from '../lib/bridge-history.mjs';
-import { listClaudeConversations } from '../lib/claude-history.mjs';
+import { listClaudeConversations } from '../lib/providers/claude/history.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
 const hash = text => createHash('sha256').update(text).digest('hex');

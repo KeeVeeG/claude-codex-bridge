@@ -5,10 +5,10 @@ import os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
-import { canonicalClaudeSocket, resolveClaudeCaller, resolveClaudeSession, sendToClaude, probeClaudeInbox } from '../lib/claude-sessions.mjs';
-import { listCodexTools, sendToCodex } from '../lib/codex-desktop.mjs';
+import { canonicalClaudeSocket, resolveClaudeCaller, resolveClaudeSession, sendToClaude, probeClaudeInbox } from '../lib/providers/claude/sessions.mjs';
+import { listCodexTools, sendToCodex } from '../lib/providers/codex/desktop.mjs';
 import { getMessages, getSession } from '../lib/store.mjs';
-import { getCodexHosts, publishCodexHost } from '../lib/codex-host.mjs';
+import { getCodexHosts, publishCodexHost } from '../lib/providers/codex/host.mjs';
 import { encodeFrame, mockPipe, nativeFixture, messageTool } from './native-helpers.mjs';
 
 const windowsOnly = { skip: process.platform !== 'win32' && 'Claude registry fixtures require Windows named pipes.' };

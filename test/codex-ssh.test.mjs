@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { sendToCodex, listCodexChats } from '../lib/codex-desktop.mjs';
+import { sendToCodex, listCodexChats } from '../lib/providers/codex/desktop.mjs';
 import { runMcpServer } from '../scripts/mcp.mjs';
 import { sshFixture } from './ssh-helpers.mjs';
 

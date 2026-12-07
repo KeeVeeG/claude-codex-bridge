@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { canonicalClaudeSocket } from '../lib/claude-sessions.mjs';
+import { canonicalClaudeSocket } from '../lib/providers/claude/sessions.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';

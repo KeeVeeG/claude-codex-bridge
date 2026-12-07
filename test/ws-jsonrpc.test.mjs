@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { FrameDecoder, MAX_MESSAGE_BYTES, encodeClose, encodePong, encodeText, upgradeRequest } from '../lib/ws-jsonrpc.mjs';
+import { FrameDecoder, MAX_MESSAGE_BYTES, encodeClose, encodePong, encodeText, upgradeRequest } from '../lib/providers/codex/ws-jsonrpc.mjs';
 
 const UPGRADED = 'HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\r\n';
 

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { executeBridgeTool } from '../../lib/bridge-service.mjs';
-import { readProcessStart } from '../../lib/claude-process.mjs';
+import { readProcessStart } from '../../lib/providers/claude/process.mjs';
 import { runMcpServer } from '../../scripts/mcp.mjs';
 
 const { FIXTURE_PROBE_FILE: probeFile, FIXTURE_IDENTITY_MODE: mode, FIXTURE_CALLER: peer } = process.env;

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import { once } from 'node:events';
-import { claudeModReceiver } from '../lib/claude-mod-receiver.mjs';
+import { claudeModReceiver } from '../lib/providers/claude/mod-receiver.mjs';
 import { runMcpServer } from '../scripts/mcp.mjs';
 
 const endpoint = { sessionId: randomUUID(), pid: 123, procStart: '100', pidDomain: 'machine', entrypoint: 'cli', socketPath: '/private/inbox', token: 'test' };

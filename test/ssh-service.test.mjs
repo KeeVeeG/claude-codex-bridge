@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
-import { publishCodexHost } from '../lib/codex-host.mjs';
+import { publishCodexHost } from '../lib/providers/codex/host.mjs';
 import { prepareInstallation } from '../scripts/install.mjs';
 import { nativeFixture, mockPipe, encodeFrame, messageTool } from './native-helpers.mjs';
 import { fakeDaemon, fakeQueue } from './codex-daemon-helpers.mjs';

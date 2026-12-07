@@ -528,7 +528,7 @@ async function setupMcp(t, { envThreadId, entrypoint = 'claude-desktop', holdFir
   fs.writeFileSync(path.join(registryDir, `${process.pid}.json`), JSON.stringify(record));
   const keyHash = createHash('sha256').update(claude.pipePath.toLowerCase()).digest('hex');
   fs.writeFileSync(path.join(registryDir, `${process.pid}.${keyHash}.key`), JSON.stringify({ peerToken: token, procStartFt: processStart, pidDomain }));
-  const { publishCodexHost } = await import('../lib/codex-host.mjs');
+  const { publishCodexHost } = await import('../lib/providers/codex/host.mjs');
   publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipePath, threadId: 'known-host-context', pid: process.pid });
   const env = {
     MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
@@ -647,7 +647,14 @@ test('a server started through a folder link keeps the code it started with when
   const manifest = path.join(root, 'plugin.json');
   const running = JSON.parse(fs.readFileSync(manifest, 'utf8')).version;
   // A module read after start would now load without its exports.
-  for (const file of fs.readdirSync(path.join(root, 'lib'))) fs.writeFileSync(path.join(root, 'lib', file), 'export {};\n');
+  const blankModules = dir => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const target = path.join(dir, entry.name);
+      if (entry.isDirectory()) blankModules(target);
+      else if (entry.isFile()) fs.writeFileSync(target, 'export {};\n');
+    }
+  };
+  blankModules(path.join(root, 'lib'));
   fs.writeFileSync(manifest, JSON.stringify({ version: '99.0.0' }));
   const large = createSession({ stateDir: path.join(temp, 'state'), threadId: 'pinned-worker', cwd: temp });
   updateSession(large, state => { state.legacyPadding = 'x'.repeat(600_000); });
@@ -681,7 +688,7 @@ test('a rejected direct Desktop caller receives doctor registration advice throu
 test('Codex MCP startup refreshes a previous host after restart without a startup task ID', async t => {
   const fixture = await nativeFixture(t);
   const livePipe = await mockPipe(t, { framed: true });
-  const { publishCodexHost, getCodexHost } = await import('../lib/codex-host.mjs');
+  const { publishCodexHost, getCodexHost } = await import('../lib/providers/codex/host.mjs');
   publishCodexHost({ stateDir: fixture.stateDir, pipePath: process.platform === 'win32' ? '\\\\.\\pipe\\previous-codex-app' : '/tmp/previous-codex-app.sock',
     threadId: 'previous-real-task', pid: 2_147_483_647 });
   const client = startMcp(t, { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
@@ -722,7 +729,7 @@ for (const defect of ['unwritable state', 'malformed host registry']) {
 
 test('Claude ignores inherited Codex routing variables and does not replace its host', windowsOnly, async t => {
   const setup = await setupMcp(t);
-  const { getCodexHost } = await import('../lib/codex-host.mjs');
+  const { getCodexHost } = await import('../lib/providers/codex/host.mjs');
   const peer = startMcp(t, { ...claudeEnv(setup), CODEX_APP_TOOLS_PIPE_PATH: '\\\\.\\pipe\\stale-inherited-codex',
     CODEX_THREAD_ID: 'inherited-codex-task', CLAUDE_CODE_MESSAGING_SOCKET: setup.claude.pipePath });
   await initialize(peer);
@@ -880,7 +887,7 @@ test('Claude can discover and address a Codex chat before receiving any bridge m
 
 test('Claude chooses an older live Codex host when the latest registered pipe disappears', windowsOnly, async t => {
   const setup = await setupMcp(t);
-  const { publishCodexHost } = await import('../lib/codex-host.mjs');
+  const { publishCodexHost } = await import('../lib/providers/codex/host.mjs');
   publishCodexHost({ stateDir: setup.stateDir, pipePath: '\\\\.\\pipe\\stopped-codex-app',
     threadId: 'stopped-context', pid: 2_147_483_647 });
   const peer = startMcp(t, claudeEnv(setup));
@@ -895,7 +902,7 @@ test('Claude chooses an older live Codex host when the latest registered pipe di
 
 test('Claude chooses a retained Codex context when the latest task was removed', windowsOnly, async t => {
   const setup = await setupMcp(t, { rejectedContextIds: ['removed-context'] });
-  const { publishCodexHost } = await import('../lib/codex-host.mjs');
+  const { publishCodexHost } = await import('../lib/providers/codex/host.mjs');
   publishCodexHost({ stateDir: setup.stateDir, pipePath: setup.codex.pipePath,
     threadId: 'removed-context', pid: 2_147_483_647 });
   const peer = startMcp(t, claudeEnv(setup));

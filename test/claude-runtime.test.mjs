@@ -3,7 +3,7 @@ import test from 'node:test';
 import { canonicalLocalSocket } from '../lib/local-socket.mjs';
 import { EventEmitter } from 'node:events';
 import { performance } from 'node:perf_hooks';
-import { readProcessStart, stopProcessProbe, testing, verifyClaudeProcess } from '../lib/claude-process.mjs';
+import { readProcessStart, stopProcessProbe, testing, verifyClaudeProcess } from '../lib/providers/claude/process.mjs';
 import { inquire, startCall } from '../lib/call-time.mjs';
 
 test('Unix endpoint byte boundaries preserve exact addresses on each supported OS', () => {

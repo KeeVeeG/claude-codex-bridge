@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { resolveCodexExecutable } from '../lib/codex-binary.mjs';
+import { resolveCodexExecutable } from '../lib/providers/codex/binary.mjs';
 
 const VENDOR = path.join('node_modules', '@openai', 'codex', 'node_modules', '@openai', 'codex-win32-x64',
   'vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe');

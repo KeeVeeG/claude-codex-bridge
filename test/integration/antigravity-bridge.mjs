@@ -8,9 +8,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { probeAntigravityHost } from '../../lib/antigravity-host.mjs';
-import { readProcessStart, stopProcessProbe } from '../../lib/claude-process.mjs';
-import { canonicalClaudeSocket } from '../../lib/claude-sessions.mjs';
+import { probeAntigravityHost } from '../../lib/providers/antigravity/host.mjs';
+import { readProcessStart, stopProcessProbe } from '../../lib/providers/claude/process.mjs';
+import { canonicalClaudeSocket } from '../../lib/providers/claude/sessions.mjs';
 import { encodeFrame, messageTool, mockPipe, nativeFixture } from '../native-helpers.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');

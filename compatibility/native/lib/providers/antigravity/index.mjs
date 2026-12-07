@@ -1,0 +1,167 @@
+// Antigravity provider facade: Language Server / PSK host discovery, agentapi delivery, and diagnostics.
+// Wraps Antigravity 3-surface host routing and CLI delivery behind the standard provider contract.
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { beforeWrite } from '../../call-time.mjs';
+import { failure } from '../../outcome.mjs';
+import { codexPeerContent, formatSenderLabel } from '../../peer-framing.mjs';
+import { ownerId } from '../../store.mjs';
+import { validateAntigravityMessageArgs } from './binary.mjs';
+import { getAntigravityConversation, listAntigravityConversations, probeAntigravityHost, sendToAntigravity } from './host.mjs';
+
+// Provider metadata
+export const id = 'antigravity';
+export const displayName = 'Antigravity';
+export const direction = 'to_antigravity';
+export const maxListLimit = 100;
+
+// Identity & formatting helpers
+export const ledgerId = who => `antigravity:${who.conversationId}`;
+export const senderEndpoint = who => ({ kind: 'antigravity', id: who.conversationId });
+export const senderLabel = who => formatSenderLabel('Antigravity conversation', who.conversationId);
+export const clientName = () => 'antigravity';
+
+export function isRelevant(config, { who, application } = {}) {
+  return who?.kind === 'antigravity' || application === 'antigravity' ||
+    Boolean(config.env.ANTIGRAVITY_LS_ADDRESS) || config.env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity' ||
+    Boolean(config.antigravity) || fs.existsSync(path.join(path.resolve(config.stateDir), 'antigravity-host.json'));
+}
+
+// Operations
+export async function list(args, context, config) {
+  const limit = args.limit ?? 20;
+  const res = await listAntigravityConversations({
+    stateDir: config.stateDir,
+    env: config.env,
+    limit,
+    signal: context.signal,
+    antigravity: config.antigravity,
+  });
+  const issues = Array.isArray(res.issues) ? res.issues : [];
+  const conversations = (res.conversations ?? []).map(({ conversation_id, title = '', status = 'unknown', project_id = '', updated_at = '' }) => ({
+    id: conversation_id,
+    app: 'antigravity',
+    title,
+    status,
+    cwd: '',
+    project_id,
+    updated_at,
+  }));
+  return { app: 'antigravity', conversations, warnings: res.warnings ?? [], ...(issues.length ? { issues } : {}) };
+}
+
+export function validateSend(args) {
+  if (args.transport !== undefined) {
+    throw failure('transport is only supported when app is "codex".', 'invalid_argument');
+  }
+  if (typeof args.target_id !== 'string' || !args.target_id.trim() || /[\r\n\0]/.test(args.target_id) || args.target_id.startsWith('-')) {
+    throw failure('An explicit Antigravity conversation ID is required.', 'invalid_argument');
+  }
+  let targetConversationId;
+  try { targetConversationId = ownerId(args.target_id); }
+  catch { throw failure('Invalid Antigravity conversation ID.', 'invalid_argument'); }
+  return { to: { kind: 'antigravity', id: targetConversationId }, draftExtra: {} };
+}
+
+export async function deliver({ route, messageId, message, who, config, signal, commit = fn => fn() }) {
+  const antigravityText = codexPeerContent({
+    fromKind: who.kind,
+    fromId: route.from.id,
+    bridgeMessageId: messageId,
+    body: message,
+  });
+  // Refuse overlong or NUL-containing bodies before recordMessage reserves the ID.
+  validateAntigravityMessageArgs(antigravityText, { platform: config.platform });
+  await getAntigravityConversation({
+    stateDir: config.stateDir,
+    env: config.env,
+    conversationId: route.to.id,
+    signal,
+    antigravity: config.antigravity,
+  });
+  return commit(async () => {
+    const target = await getAntigravityConversation({
+      stateDir: config.stateDir,
+      env: config.env,
+      conversationId: route.to.id,
+      signal,
+      antigravity: config.antigravity,
+    });
+    beforeWrite(signal);
+    const sent = await sendToAntigravity({
+      stateDir: config.stateDir,
+      env: config.env,
+      conversationId: route.to.id,
+      title: `Bridge message from ${who.kind}`,
+      text: antigravityText,
+      signal,
+      antigravity: config.antigravity,
+    });
+    const targetStatus = sent?.targetStatus ?? target?.status ?? 'unknown';
+    return {
+      ...sent,
+      status: targetStatus === 'running' ? 'queued' : 'submitted',
+      target_status: targetStatus,
+    };
+  });
+}
+
+export async function doctor(context, config, state = {}) {
+  const { who, signal = context.signal } = state;
+  const checks = [];
+  const add = (name, status, detail, reason) => checks.push({ name, status, detail, ...(status === 'pass' ? {} : { reason }) });
+  const probe = await probeAntigravityHost({ stateDir: config.stateDir, env: config.env, signal, antigravity: config.antigravity });
+  const agCaller = who?.kind === 'antigravity';
+  const hostReason = probe.reason ?? 'route_unavailable';
+  const hostStatus = probe.reachable ? 'pass'
+    : hostReason === 'state_unavailable' ? 'fail'
+    : hostReason === 'route_unverified' ? 'warning'
+    : agCaller ? 'fail' : 'warning';
+  add('antigravity_host', hostStatus, probe.reachable
+    ? (probe.mode === 'direct'
+      ? 'Antigravity Language Server is directly reachable.'
+      : 'A registered Antigravity host accepts local connections and reaches the Language Server.')
+    : probe.detail, hostReason);
+  add('antigravity_binary', probe.binaryAvailable ? 'pass' : (agCaller ? 'fail' : 'warning'),
+    probe.binaryAvailable
+      ? 'The Antigravity CLI executable (agy/agentapi) is available.'
+      : 'The Antigravity CLI executable (agy/agentapi) was not found.',
+    'route_unavailable');
+  let diagnosis;
+  if (agCaller) {
+    if (!probe.reachable) {
+      diagnosis = {
+        reason: hostReason,
+        next_action: hostReason === 'state_unavailable'
+          ? 'Check the shared state directory and its saved Antigravity host records.'
+          : 'Start an Antigravity session with the bridge enabled or run the Antigravity host sidecar.',
+      };
+    } else if (!probe.binaryAvailable) {
+      diagnosis = {
+        reason: 'route_unavailable',
+        next_action: 'Install the Antigravity CLI (agy/agentapi) or set MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN.',
+      };
+    }
+  }
+  return { checks, reachable: Boolean(probe.reachable), binaryAvailable: Boolean(probe.binaryAvailable), diagnosis };
+}
+
+// Standardized provider export
+export const antigravityProvider = Object.freeze({
+  id,
+  displayName,
+  direction,
+  maxListLimit,
+  ledgerId,
+  senderEndpoint,
+  senderLabel,
+  clientName,
+  isRelevant,
+  list,
+  validateSend,
+  deliver,
+  doctor,
+});
+
+export default antigravityProvider;

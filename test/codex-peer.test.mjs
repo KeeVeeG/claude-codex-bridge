@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { codexPeerContent } from '../lib/codex-peer.mjs';
+import { codexPeerContent } from '../lib/peer-framing.mjs';
 
 const base = { fromKind: 'claude', fromId: 'session-1', bridgeMessageId: 'msg-1', body: 'Please review the plan.' };
 

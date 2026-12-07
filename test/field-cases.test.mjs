@@ -9,9 +9,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import { performance } from 'node:perf_hooks';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
-import { canonicalClaudeSocket, resolveClaudeSession } from '../lib/claude-sessions.mjs';
-import { listClaudeConversations } from '../lib/claude-history.mjs';
-import { getCodexHosts, publishCodexHost } from '../lib/codex-host.mjs';
+import { canonicalClaudeSocket, resolveClaudeSession } from '../lib/providers/claude/sessions.mjs';
+import { listClaudeConversations } from '../lib/providers/claude/history.mjs';
+import { getCodexHosts, publishCodexHost } from '../lib/providers/codex/host.mjs';
 import { fakeDaemon } from './codex-daemon-helpers.mjs';
 import { encodeFrame, messageTool, mockPipe } from './native-helpers.mjs';
 

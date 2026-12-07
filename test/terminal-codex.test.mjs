@@ -8,12 +8,12 @@ import net from 'node:net';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
-import { createClaudeModInbox } from '../lib/claude-mod-inbox.mjs';
-import { canonicalClaudeSocket, resolveClaudeCaller } from '../lib/claude-sessions.mjs';
+import { createClaudeModInbox } from '../lib/providers/claude/mod-inbox.mjs';
+import { canonicalClaudeSocket, resolveClaudeCaller } from '../lib/providers/claude/sessions.mjs';
 import { executeBridgeTool, shouldReportTerminalUnavailable } from '../lib/bridge-service.mjs';
-import { DaemonUnavailableError, NOT_RUNNING_MESSAGE, readDaemonVersions } from '../lib/codex-daemon.mjs';
-import { publishCodexHost } from '../lib/codex-host.mjs';
-import { codexPeerContent } from '../lib/codex-peer.mjs';
+import { DaemonUnavailableError, NOT_RUNNING_MESSAGE, readDaemonVersions } from '../lib/providers/codex/daemon.mjs';
+import { publishCodexHost } from '../lib/providers/codex/host.mjs';
+import { codexPeerContent } from '../lib/peer-framing.mjs';
 import { fakeDaemon, fakeQueue } from './codex-daemon-helpers.mjs';
 import { encodeFrame, messageTool, mockPipe } from './native-helpers.mjs';
 
@@ -865,7 +865,7 @@ for (const closeFrame of [undefined, [0x88, 0]]) claudeTest(`SP04: a clean pre-w
 for (const stallReconnect of [false, true]) {
   const scenario = stallReconnect ? 'one attempt times out during reconnect' : 'three final reads time out';
   claudeTest(`R3S04: ${scenario} without sending or queueing`, async t => {
-    const { FrameDecoder } = await import('../lib/ws-jsonrpc.mjs');
+    const { FrameDecoder } = await import('../lib/providers/codex/ws-jsonrpc.mjs');
     const target = randomUUID(), s = await claudeCallerSetup(t, { threads: [{ id: target, status: { type: 'active' } }] });
     const queue = await fakeQueue(t), context = { ...s.context, queue: queue.queue, signal: AbortSignal.timeout(30_000) };
     let now = 0, connections = 0, answers = 0;
@@ -893,7 +893,7 @@ for (const stallReconnect of [false, true]) {
 }
 
 claudeTest('R3S04: a late final read followed by notLoaded never queues the message', async t => {
-  const { FrameDecoder } = await import('../lib/ws-jsonrpc.mjs');
+  const { FrameDecoder } = await import('../lib/providers/codex/ws-jsonrpc.mjs');
   const target = randomUUID(), active = { type: 'active' };
   const s = await claudeCallerSetup(t, { threads: [{ id: target, statusByRead: [active, active, { type: 'notLoaded' }] }] });
   const queue = await fakeQueue(t); let tick = performance.now(), answers = 0; t.mock.method(performance, 'now', () => tick);
@@ -939,7 +939,7 @@ claudeTest('R4C03: the fresh read is one-time and typed: no second reconnect, no
 });
 
 claudeTest('R4C03: one abnormal exit then an overdue fresh read is unverified, with no third connection', async t => {
-  const { FrameDecoder } = await import('../lib/ws-jsonrpc.mjs');
+  const { FrameDecoder } = await import('../lib/providers/codex/ws-jsonrpc.mjs');
   const target = randomUUID(), queue = await fakeQueue(t), s = await claudeCallerSetup(t, { threads: [{ id: target }], crash: { method: 'thread/read', at: [2], exitCode: 3 } });
   let tick = performance.now(), answers = 0; t.mock.method(performance, 'now', () => tick);
   const push = FrameDecoder.prototype.push;
@@ -959,7 +959,7 @@ claudeTest('R4C03: malformed JSON on the kept proxy is an invalid reply, not a p
 });
 
 claudeTest('R4C04: the call budget ending during the final daemon proof is unverified; cancellation stays cancellation', async t => {
-  const { FrameDecoder } = await import('../lib/ws-jsonrpc.mjs'), { startCall } = await import('../lib/call-time.mjs');
+  const { FrameDecoder } = await import('../lib/providers/codex/ws-jsonrpc.mjs'), { startCall } = await import('../lib/call-time.mjs');
   const target = randomUUID(), queue = await fakeQueue(t), s = await claudeCallerSetup(t, { threads: [{ id: target, originator: 'codex-tui' }] });
   let tick = performance.now(), reads = 0, during = null; t.mock.method(performance, 'now', () => tick);
   const push = FrameDecoder.prototype.push;

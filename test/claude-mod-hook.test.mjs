@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { register } from '../hooks/receive.js';
-import { claudeModReceiver } from '../lib/claude-mod-receiver.mjs';
+import { claudeModReceiver } from '../lib/providers/claude/mod-receiver.mjs';
 
 function runtime({ enabled, entrypoint = 'cli', settings = {} } = {}) {
   const hooks = new Map(), timers = [], calls = [], prompts = [];

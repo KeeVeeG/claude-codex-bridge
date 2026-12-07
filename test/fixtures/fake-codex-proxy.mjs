@@ -3,7 +3,7 @@
 // Usage: node fake-codex-proxy.mjs <scenario.json>
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { FrameDecoder } from '../../lib/ws-jsonrpc.mjs';
+import { FrameDecoder } from '../../lib/providers/codex/ws-jsonrpc.mjs';
 
 const scenario = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 if (scenario.reachableConnections !== undefined) {

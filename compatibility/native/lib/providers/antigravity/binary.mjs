@@ -1,0 +1,205 @@
+// Locate the Antigravity CLI executable (agy / agentapi) without a shell.
+// Windows `agentapi.bat` shims cannot be spawned safely without shell:true, so parse the
+// shim conservatively to resolve its native `.exe` target and fail closed if unparseable.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { failure } from '../../outcome.mjs';
+
+export const ANTIGRAVITY_MAX_ARG_UNITS = 16_000;
+export const ANTIGRAVITY_MAX_WIN32_CMDLINE_UNITS = 32_000;
+
+const SHELL_METACHARS = /[&|<>^;!\0`]/;
+const HARMLESS_BAT_LINE = /^(?:@?echo\s+off|@?setlocal|@?endlocal|rem(?:\s.*)?|::.*)$/i;
+const BAT_COMMAND_LINE = /^@?(?:"([^"\r\n\0]+)"|([A-Za-z]:\\[^\s"\r\n\0()]+))(?:\s+(agentapi))?(?:\s+%\*)?\s*$/i;
+const WIN32_DRIVE_ABS = /^[A-Za-z]:\\/;
+
+function defaultFileProbe(platform) {
+  return candidate => {
+    try {
+      const stat = fs.statSync(candidate);
+      if (!stat.isFile()) return false;
+      if (platform !== 'win32') fs.accessSync(candidate, fs.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+}
+
+function readShim(file) {
+  const descriptor = fs.openSync(file, 'r');
+  try {
+    const buffer = Buffer.alloc(8192);
+    return buffer.toString('utf8', 0, fs.readSync(descriptor, buffer, 0, buffer.length, 0));
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+
+function prefixArgsForCommand(command, pathMod) {
+  return pathMod.basename(command).toLowerCase().startsWith('agentapi') ? [] : ['agentapi'];
+}
+
+function parseBatShim(shimPath, { exists, read }) {
+  let content;
+  try {
+    content = read(shimPath);
+  } catch {
+    return null;
+  }
+  if (typeof content !== 'string' || !content.trim() || content.includes('\0')) return null;
+  let matched = null;
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || HARMLESS_BAT_LINE.test(line)) continue;
+    if (SHELL_METACHARS.test(line)) return null;
+    if (matched) return null; // Refuse multi-command shims.
+    const execMatch = BAT_COMMAND_LINE.exec(line);
+    if (!execMatch) return null;
+    matched = { rawTarget: execMatch[1] ?? execMatch[2], hasAgentapiToken: Boolean(execMatch[3]) };
+  }
+  if (!matched) return null;
+  let target = matched.rawTarget;
+  if (/^%~?dp0%?/i.test(target)) {
+    const shimDir = path.win32.dirname(shimPath);
+    const rest = target.replace(/^%~?dp0%?[\\/]*/i, '');
+    if (!rest || /^[A-Za-z]:/.test(rest) || path.win32.isAbsolute(rest)) return null;
+    target = path.win32.resolve(shimDir, rest);
+  }
+  if (target.includes('%') || SHELL_METACHARS.test(target)) return null;
+  target = path.win32.normalize(target);
+  if (!WIN32_DRIVE_ABS.test(target) || !/\.exe$/i.test(target)) return null;
+  if (!exists(target)) return null;
+  const prefixArgs = matched.hasAgentapiToken ? ['agentapi'] : prefixArgsForCommand(target, path.win32);
+  return { command: target, prefixArgs };
+}
+
+export function resolveAntigravityExecutable({
+  env = process.env,
+  homeDir = os.homedir(),
+  platform = process.platform,
+  exists,
+  read = readShim,
+} = {}) {
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  const probe = exists ?? defaultFileProbe(platform);
+  const override = env.MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN;
+  if (override) {
+    if (!probe(override)) return null;
+    if (platform === 'win32' && /\.(?:bat|cmd)$/i.test(override)) {
+      return parseBatShim(override, { exists: probe, read });
+    }
+    if (platform === 'win32' && !/\.exe$/i.test(override)) return null;
+    return { command: override, prefixArgs: prefixArgsForCommand(override, pathMod) };
+  }
+
+  const pathKey = Object.keys(env).find(key => key.toUpperCase() === 'PATH');
+  const rawPath = String(env.PATH ?? env.Path ?? (pathKey ? env[pathKey] : '') ?? '');
+  const pathDirs = rawPath.split(platform === 'win32' ? ';' : ':').filter(Boolean);
+
+  if (platform === 'win32') {
+    for (const surface of ['antigravity', 'antigravity-ide', 'antigravity-cli']) {
+      const defaultBat = pathMod.join(homeDir, '.gemini', surface, 'bin', 'agentapi.bat');
+      if (probe(defaultBat)) {
+        const parsed = parseBatShim(defaultBat, { exists: probe, read });
+        if (parsed) return parsed;
+      }
+    }
+    const defaultAgy = pathMod.join(homeDir, '.gemini', 'bin', 'agy.exe');
+    if (probe(defaultAgy)) return { command: defaultAgy, prefixArgs: ['agentapi'] };
+    for (const directory of pathDirs) {
+      const agy = pathMod.join(directory, 'agy.exe');
+      if (probe(agy)) return { command: agy, prefixArgs: ['agentapi'] };
+      const agentapi = pathMod.join(directory, 'agentapi.exe');
+      if (probe(agentapi)) return { command: agentapi, prefixArgs: [] };
+      const bat = pathMod.join(directory, 'agentapi.bat');
+      if (probe(bat)) {
+        const parsed = parseBatShim(bat, { exists: probe, read });
+        if (parsed) return parsed;
+      }
+    }
+    return null;
+  }
+
+  const defaultAgy = pathMod.join(homeDir, '.gemini', 'bin', 'agy');
+  if (probe(defaultAgy)) return { command: defaultAgy, prefixArgs: ['agentapi'] };
+  for (const surface of ['antigravity', 'antigravity-ide', 'antigravity-cli']) {
+    const defaultAgentapi = pathMod.join(homeDir, '.gemini', surface, 'bin', 'agentapi');
+    if (probe(defaultAgentapi)) return { command: defaultAgentapi, prefixArgs: [] };
+  }
+  for (const directory of pathDirs) {
+    const agy = pathMod.join(directory, 'agy');
+    if (probe(agy)) return { command: agy, prefixArgs: ['agentapi'] };
+    const agentapi = pathMod.join(directory, 'agentapi');
+    if (probe(agentapi)) return { command: agentapi, prefixArgs: [] };
+  }
+  return null;
+}
+
+function quoteWin32ArgLength(arg) {
+  const str = String(arg);
+  if (str.length === 0) return 2;
+  if (!/[ \t"]/.test(str)) return str.length;
+  let length = 2;
+  let backslashes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === '\\') {
+      backslashes++;
+    } else if (ch === '"') {
+      length += backslashes * 2 + 2;
+      backslashes = 0;
+    } else {
+      length += backslashes + 1;
+      backslashes = 0;
+    }
+  }
+  length += backslashes * 2;
+  return length;
+}
+
+export function estimateWin32CommandLineLength(command, args = []) {
+  const parts = [command, ...args];
+  let total = 0;
+  for (let i = 0; i < parts.length; i++) {
+    if (i > 0) total += 1;
+    total += quoteWin32ArgLength(parts[i]);
+  }
+  return total;
+}
+
+export function validateAntigravityMessageArgs(text, { platform = process.platform, command, args } = {}) {
+  if (typeof text !== 'string' || !text.trim()) {
+    throw failure('Message text must be a non-empty string.', 'invalid_argument');
+  }
+  if (!text.isWellFormed()) {
+    throw failure('Message text contains invalid Unicode. Correct it before sending.', 'invalid_argument');
+  }
+  if (text.includes('\0')) {
+    throw failure('Message text cannot contain NUL characters for Antigravity delivery.', 'invalid_argument');
+  }
+  if (platform === 'win32') {
+    if (text.length > ANTIGRAVITY_MAX_ARG_UNITS) {
+      throw failure(
+        `Message exceeds the Windows Antigravity argument limit of ${ANTIGRAVITY_MAX_ARG_UNITS.toLocaleString('en-US')} UTF-16 units including the bridge wrapper.`,
+        'queued_message_too_long',
+      );
+    }
+    const estimated = command !== undefined
+      ? estimateWin32CommandLineLength(command, args ?? [text])
+      : estimateWin32CommandLineLength('C:\\Program Files\\Antigravity\\agy.exe', [
+          'agentapi',
+          'send-message',
+          '--title=' + 'x'.repeat(120),
+          'x'.repeat(512),
+          text,
+        ]);
+    if (estimated > ANTIGRAVITY_MAX_WIN32_CMDLINE_UNITS) {
+      throw failure(
+        'Message exceeds the Windows command-line length limit after argument quoting. Shorten the message and use a new ID.',
+        'queued_message_too_long',
+      );
+    }
+  }
+}

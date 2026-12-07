@@ -7,7 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { executeBridgeTool } from '../../lib/bridge-service.mjs';
-import { openDaemon } from '../../lib/codex-daemon.mjs';
+import { openDaemon } from '../../lib/providers/codex/daemon.mjs';
 import { storedDelivery } from '../public-helpers.mjs';
 import { sshActor } from '../ssh-helpers.mjs';
 

@@ -4,19 +4,20 @@ import fs from 'node:fs';
 import { isMainModule } from '../lib/entry-point.mjs';
 import os from 'node:os';
 import { defaultStateDir } from '../lib/store.mjs';
-import { CLAUDE_ENTRYPOINTS, callerSessionId, resolveClaudeCaller, sendToClaude } from '../lib/claude-sessions.mjs';
-import { createClaudeModInbox } from '../lib/claude-mod-inbox.mjs';
-import { claudeModReceiver } from '../lib/claude-mod-receiver.mjs';
-import { stopProcessProbe } from '../lib/claude-process.mjs';
+import { CLAUDE_ENTRYPOINTS, callerSessionId, resolveClaudeCaller, sendToClaude } from '../lib/providers/claude/sessions.mjs';
+import { createClaudeModInbox } from '../lib/providers/claude/mod-inbox.mjs';
+import { claudeModReceiver } from '../lib/providers/claude/mod-receiver.mjs';
+import { stopProcessProbe } from '../lib/providers/claude/process.mjs';
 import { CALL_DEADLINE_MS, WRITE_RESERVE_MS, startCall, throwIfStopped } from '../lib/call-time.mjs';
 import { OUTCOME_SCHEMA, REASONS, errorOutcome, outcome, sendErrorText, tagged } from '../lib/outcome.mjs';
-import { MAX_CODEX_CHAT_LIMIT } from '../lib/codex-desktop.mjs';
+import { MAX_CODEX_CHAT_LIMIT } from '../lib/providers/codex/desktop.mjs';
 // Load tool modules at startup: late imports could mix versions after an in-place update.
 import { warmLedgerWorker } from '../lib/call-store.mjs';
 import { PANEL_CATALOG, executeBridgeTool, hasCodexCallerMetadata } from '../lib/bridge-service.mjs';
-import { publishCodexHost, getCodexHosts } from '../lib/codex-host.mjs';
-import { hasAntigravityCallerMetadata } from '../lib/antigravity-caller.mjs';
-import { startAntigravityHostServer } from '../lib/antigravity-host.mjs';
+import { PROVIDER_IDS } from '../lib/providers/index.mjs';
+import { publishCodexHost, getCodexHosts } from '../lib/providers/codex/host.mjs';
+import { hasAntigravityCallerMetadata } from '../lib/providers/antigravity/caller.mjs';
+import { startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
 
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const manifestUrl = ['../plugin.json', '../config/plugin-source.json', '../.claude-plugin/plugin.json']
@@ -36,7 +37,7 @@ const includeMessage = { type: 'boolean', default: true, description: 'Use false
 const messageText = textProperty('Text to send; at most 65,536 UTF-8 bytes.', 65536);
 const schema = (properties = {}, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 const outputText = { type: 'string' };
-const APPS = ['claude', 'codex', 'antigravity'];
+const APPS = [...PROVIDER_IDS];
 const appField = { type: 'string', enum: APPS, description: 'Target application: claude, codex, or antigravity.' };
 const endpoint = schema({ app: { type: 'string', enum: APPS }, id: outputText,
   host_id: { type: 'string', pattern: '^ssh:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$', description: 'Pinned SSH host for a remote Codex endpoint. Absent for local routes.' } }, ['app', 'id']);

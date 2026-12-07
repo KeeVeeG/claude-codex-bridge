@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { codexIdentity, executeBridgeTool } from './bridge-service.mjs';
 import { beforeWrite, ensureCall, throwIfStopped, waitForSettlement } from './call-time.mjs';
-import { collaboratorNotice, quoted } from './codex-peer.mjs';
-import { sendToCodex } from './codex-desktop.mjs';
+import { collaboratorNotice, quoted } from './peer-framing.mjs';
+import { sendToCodex } from './providers/codex/desktop.mjs';
 import { publicDelivery } from './delivery.mjs';
 import { manualLedgerPaths, readManualEntries, readManualEntry, selectedOverflow, updateManualEntry } from './manual-ledger.mjs';
 import { REASONS, errorOutcome, failure, outcome } from './outcome.mjs';

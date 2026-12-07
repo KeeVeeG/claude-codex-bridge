@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { main, PLUGIN_NAME, prepareInstallation } from '../scripts/install.mjs';
 import { antigravityPluginFiles, antigravitySidecarConfig } from '../scripts/manifests.mjs';
@@ -378,5 +380,116 @@ test('Antigravity upgrade/re-install is idempotent and failure rolls back both p
       false,
       'Antigravity plugin stage must be rolled back when sidecar write fails',
     );
+  }
+});
+
+test('C1: staged scripts/antigravity-host.mjs without ambient MULTI_AGENT_BRIDGE_STATE_DIR publishes antigravity-host.json to pinned config/mcp-source.json stateDir', async t => {
+  const { homeDir } = installerFixture(t);
+  const pinnedStateDir = path.join(homeDir, 'pinned-sidecar-state');
+  const prepared = await main(['--antigravity'], {
+    homeDir,
+    env: { MULTI_AGENT_BRIDGE_STATE_DIR: pinnedStateDir },
+    log() {},
+    execute() { assert.fail('--antigravity must not invoke CLIs'); },
+  });
+
+  // Start a lightweight loopback HTTP server acting as the Antigravity LS.
+  const lsServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ conversations: [] }));
+  });
+  await new Promise((resolve, reject) => {
+    lsServer.once('error', reject);
+    lsServer.listen(0, '127.0.0.1', () => { lsServer.off('error', reject); resolve(); });
+  });
+  t.after(() => new Promise(resolve => lsServer.close(resolve)));
+  const lsAddress = `127.0.0.1:${lsServer.address().port}`;
+
+  const decoyHome = path.join(homeDir, 'decoy-home');
+  fs.mkdirSync(decoyHome, { recursive: true });
+  const sidecarScript = path.join(prepared.antigravityDestination, 'scripts', 'antigravity-host.mjs');
+  const childEnv = {
+    HOME: decoyHome,
+    USERPROFILE: decoyHome,
+    ANTIGRAVITY_LS_ADDRESS: lsAddress,
+    ANTIGRAVITY_CSRF_TOKEN: 'c1-pinned-csrf-token',
+    ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+    ...(process.env.PATH ? { PATH: process.env.PATH } : {}),
+  };
+  const child = spawn(process.execPath, [sidecarScript, '--exit-on-stdin-close'], {
+    cwd: decoyHome,
+    env: childEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+
+  const hostFile = path.join(pinnedStateDir, 'antigravity-host.json');
+  const deadline = Date.now() + 15_000;
+  while (!fs.existsSync(hostFile) && Date.now() < deadline) {
+    if (child.exitCode !== null) throw new Error(`staged sidecar exited early (${child.exitCode}): ${stderr}`);
+    await delay(25);
+  }
+  assert.equal(fs.existsSync(hostFile), true, `expected antigravity-host.json in pinned stateDir: ${stderr}`);
+  const published = readJson(hostFile);
+  assert.equal(published.pid, child.pid);
+  assert.equal(fs.existsSync(path.join(decoyHome, '.local', 'share', 'multi-agent-bridge')), false, 'must not write to decoy home default state dir');
+
+  const exitCode = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('staged sidecar did not exit on stdin EOF')), 10_000);
+    child.once('close', code => { clearTimeout(timer); resolve(code); });
+    child.stdin.end();
+  });
+  assert.equal(exitCode, 0, stderr);
+  assert.equal(fs.existsSync(hostFile), false, 'antigravity-host.json must be removed on clean sidecar exit');
+});
+
+test('Installer H3 / M5 / M6: unmanaged sidecar refused, no Claude hooks in Antigravity plugin dir, and failed preflight never creates ~/.gemini/config', async t => {
+  // H3: Unmanaged ~/.gemini/config/sidecars/multi-agent-bridge-host/ without .bridge-installed marker is refused without overwriting.
+  {
+    const { homeDir } = installerFixture(t);
+    const agConfigDir = path.join(homeDir, '.gemini', 'config');
+    const sidecarDir = path.join(agConfigDir, 'sidecars', 'multi-agent-bridge-host');
+    const sidecarPath = path.join(sidecarDir, 'sidecar.json');
+    const customSidecar = JSON.stringify({ command: 'custom-user-sidecar', args: ['--keep'] }, null, 2) + '\n';
+    fs.mkdirSync(sidecarDir, { recursive: true });
+    fs.writeFileSync(sidecarPath, customSidecar);
+
+    await assert.rejects(
+      main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } }),
+      /not installer-owned/,
+    );
+    assert.equal(fs.readFileSync(sidecarPath, 'utf8'), customSidecar, 'unmanaged sidecar.json must not be overwritten');
+    assert.equal(fs.existsSync(path.join(agConfigDir, 'plugins', PLUGIN_NAME)), false, 'plugin stage must not be left behind');
+  }
+
+  // M5: Antigravity plugin dir must NOT contain Claude-only hooks/hooks.json or hooks/receive.js.
+  {
+    const { homeDir } = installerFixture(t);
+    const prepared = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    assert.equal(fs.existsSync(path.join(prepared.antigravityDestination, 'hooks', 'hooks.json')), false, 'hooks/hooks.json must be excluded from Antigravity stage');
+    assert.equal(fs.existsSync(path.join(prepared.antigravityDestination, 'hooks', 'receive.js')), false, 'hooks/receive.js must be excluded from Antigravity stage');
+    assert.equal(fs.existsSync(path.join(prepared.antigravityDestination, 'hooks.json')), true, 'root Antigravity hooks.json must exist');
+    assert.equal(fs.existsSync(path.join(prepared.antigravityDestination, 'hooks', 'antigravity-caller.mjs')), true);
+  }
+
+  // M6: Failed --antigravity preflight must NOT create ~/.gemini/config/ or ~/.gemini/.
+  for (const [label, badEnv] of [
+    ['invalid SSH alias', { MULTI_AGENT_BRIDGE_SSH_HOST: '-bad-option' }],
+    ['legacy env var', { CLAUDE_CODEX_BRIDGE_STATE_DIR: '/tmp/legacy' }],
+  ]) {
+    const { homeDir } = installerFixture(t);
+    const geminiDir = path.join(homeDir, '.gemini');
+    assert.equal(fs.existsSync(geminiDir), false);
+    await assert.rejects(
+      main(['--antigravity'], { homeDir, env: badEnv, log() {}, execute() { assert.fail('must not run CLIs'); } }),
+      undefined,
+      `expected --antigravity preflight failure for ${label}`,
+    );
+    assert.equal(fs.existsSync(path.join(geminiDir, 'config')), false, `failed preflight (${label}) must not create ~/.gemini/config`);
+    assert.equal(fs.existsSync(geminiDir), false, `failed preflight (${label}) must not create ~/.gemini`);
   }
 });

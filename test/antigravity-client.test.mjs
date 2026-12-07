@@ -11,7 +11,7 @@ import {
   normalizeAntigravityStatus,
   sendAntigravityMessageDirect,
   validateLoopbackAddress,
-} from '../lib/antigravity-client.mjs';
+} from '../lib/providers/antigravity/client.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
 const fakeCliPath = fileURLToPath(new URL('./fixtures/fake-antigravity-cli.mjs', import.meta.url));
@@ -464,4 +464,72 @@ test('sendAntigravityMessageDirect distinguishes pre-spawn ENOENT and pre-delive
     sending,
     err => err.deliveryUnknown === true && (err.reason === 'cancelled' || err.code === 'ABORT_ERR'),
   );
+});
+
+test('H3: getAntigravityConversationDirect rejects empty { conversation: {} } and non-object conversation shapes', async t => {
+  let payload = {};
+  const server = await mockConnectServer(t, (_info, _req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(payload));
+  });
+
+  // Empty conversation object or empty top-level object with no identifying metadata -> target_unavailable
+  for (const empty of [{ conversation: {} }, {}]) {
+    payload = empty;
+    await assert.rejects(
+      getAntigravityConversationDirect({ lsAddress: server.lsAddress, csrfToken: 'tok', conversationId: 'conv-missing' }),
+      err => err.reason === 'target_unavailable',
+      `expected target_unavailable for ${JSON.stringify(empty)}`,
+    );
+  }
+
+  // Non-object conversation envelope -> protocol_incompatible
+  for (const bad of [{ conversation: 'bad' }, { conversation: null }, { conversation: [] }, { conversation: 42 }]) {
+    payload = bad;
+    await assert.rejects(
+      getAntigravityConversationDirect({ lsAddress: server.lsAddress, csrfToken: 'tok', conversationId: 'conv-bad' }),
+      err => err.reason === 'protocol_incompatible',
+      `expected protocol_incompatible for ${JSON.stringify(bad)}`,
+    );
+  }
+});
+
+test('H6: ENAMETOOLONG and E2BIG spawn errors map to queued_message_too_long with deliveryUnknown: false', async () => {
+  const binary = { command: process.execPath, prefixArgs: ['agentapi'] };
+
+  // Async callback spawn errors
+  for (const code of ['ENAMETOOLONG', 'E2BIG']) {
+    await assert.rejects(
+      sendAntigravityMessageDirect({
+        lsAddress: '127.0.0.1:44444',
+        csrfToken: 'tok',
+        conversationId: 'conv-1',
+        text: 'hello',
+        binary,
+        execFileImpl(_cmd, _args, _opts, cb) {
+          const err = Object.assign(new Error(`spawn ${code}`), { code, syscall: 'spawn' });
+          queueMicrotask(() => cb(err, '', ''));
+          return { kill() {} };
+        },
+      }),
+      err => err.reason === 'queued_message_too_long' && err.deliveryUnknown === false,
+    );
+  }
+
+  // Synchronous throw spawn errors
+  for (const code of ['ENAMETOOLONG', 'E2BIG']) {
+    await assert.rejects(
+      sendAntigravityMessageDirect({
+        lsAddress: '127.0.0.1:44444',
+        csrfToken: 'tok',
+        conversationId: 'conv-1',
+        text: 'hello',
+        binary,
+        execFileImpl() {
+          throw Object.assign(new Error(`spawn ${code}`), { code, syscall: 'spawn' });
+        },
+      }),
+      err => err.reason === 'queued_message_too_long' && err.deliveryUnknown === false,
+    );
+  }
 });

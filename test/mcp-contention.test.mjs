@@ -9,7 +9,7 @@ import { performance } from 'node:perf_hooks';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { canonicalClaudeSocket } from '../lib/claude-sessions.mjs';
+import { canonicalClaudeSocket } from '../lib/providers/claude/sessions.mjs';
 import { WRITE_RESERVE_MS } from '../lib/call-time.mjs';
 import { encodeFrame, messageTool, mockPipe } from './native-helpers.mjs';
 

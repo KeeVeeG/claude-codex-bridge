@@ -5,8 +5,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { canonicalClaudeSocket, discoverClaudeSessions, resolveClaudeCaller, resolveClaudeSession } from '../lib/claude-sessions.mjs';
-import { getCodexHost, getCodexHosts, publishCodexHost } from '../lib/codex-host.mjs';
+import { canonicalClaudeSocket, discoverClaudeSessions, resolveClaudeCaller, resolveClaudeSession } from '../lib/providers/claude/sessions.mjs';
+import { getCodexHost, getCodexHosts, publishCodexHost } from '../lib/providers/codex/host.mjs';
 import { mockPipe, nativeFixture } from './native-helpers.mjs';
 
 const windowsOnly = { skip: process.platform !== 'win32' && 'Native Claude Desktop process metadata is Windows-specific.' };
