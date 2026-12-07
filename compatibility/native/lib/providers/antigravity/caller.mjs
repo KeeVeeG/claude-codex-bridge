@@ -290,6 +290,44 @@ function isFresh(entry, now, ttlMs = CALLER_TTL_MS) {
   return age >= -60_000 && age <= ttlMs;
 }
 
+export function hasFreshAntigravityCaller({ stateDir, now = Date.now(), signal } = {}) {
+  throwIfStopped(signal);
+  const { dir } = callersDirPaths(stateDir);
+  try {
+    checkDirectory(dir);
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    return true;
+  }
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    return true;
+  }
+  for (const name of names) {
+    throwIfStopped(signal);
+    if (TEMP_FILE_RE.test(name)) continue;
+    let kind = null;
+    if (/^ptu-.+\.json$/.test(name)) kind = 'ptu';
+    else if (/^ses-.+\.json$/.test(name)) kind = 'ses';
+    else continue;
+    const filePath = path.join(dir, name);
+    let parsed;
+    try {
+      parsed = readEventFile(filePath, kind, signal);
+    } catch (error) {
+      throwIfStopped(signal);
+      if (error.code === 'ENOENT') continue;
+      return true;
+    }
+    if (!parsed) continue;
+    if (isFresh(parsed, now, CALLER_TTL_MS)) return true;
+  }
+  return false;
+}
+
 function writeEventFileAtomic(dir, targetName, payloadText) {
   const targetPath = path.join(dir, targetName);
   const tmpPath = path.join(dir, `.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
@@ -479,12 +517,12 @@ export function lookupAntigravityCaller({
   const entries = readCallerEntries(stateDir, signal).filter(entry => isFresh(entry, now, CALLER_TTL_MS));
   if (entries.length === 0) return null;
   const ptuEntries = entries.filter(entry => entry.kind === 'ptu');
+  const requestedToolCallId = typeof toolCallId === 'string' && toolCallId.trim() ? toolCallId.trim() : '';
 
   // 1. Exact toolCallId match (atomic single-use consumption on match)
-  if (typeof toolCallId === 'string' && toolCallId.trim()) {
-    const id = toolCallId.trim();
+  if (requestedToolCallId) {
     const matches = ptuEntries
-      .filter(entry => entry.toolCallId === id)
+      .filter(entry => entry.toolCallId === requestedToolCallId)
       .sort((left, right) => right.recordedAt - left.recordedAt || right.filename.localeCompare(left.filename));
     const distinct = [...new Set(matches.map(entry => entry.conversationId))];
     if (distinct.length > 1) {
@@ -499,7 +537,8 @@ export function lookupAntigravityCaller({
           return { conversationId: validateConversationOwner(distinct[0]), match: 'toolCallId' };
         }
       }
-      // Every matching file was already consumed by a concurrent call.
+      // Every matching file was already consumed by a concurrent call; never fall through to Step 2.
+      return null;
     }
   }
 
@@ -510,7 +549,8 @@ export function lookupAntigravityCaller({
         entry.event === 'PreToolUse' &&
         isFresh(entry, now, TOOL_ARGS_TTL_MS) &&
         matchesToolName(entry.toolName, toolName) &&
-        entry.argsHash === argsHash,
+        entry.argsHash === argsHash &&
+        (!requestedToolCallId || !entry.toolCallId || entry.toolCallId === requestedToolCallId),
       )
       .sort((left, right) => left.recordedAt - right.recordedAt || left.filename.localeCompare(right.filename));
     const distinct = [...new Set(matches.map(entry => entry.conversationId))];

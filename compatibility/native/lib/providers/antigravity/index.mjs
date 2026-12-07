@@ -8,7 +8,7 @@ import { failure } from '../../outcome.mjs';
 import { codexPeerContent, formatSenderLabel } from '../../peer-framing.mjs';
 import { ownerId } from '../../store.mjs';
 import { validateAntigravityMessageArgs } from './binary.mjs';
-import { CALLERS_DIR } from './caller.mjs';
+import { hasFreshAntigravityCaller } from './caller.mjs';
 import { getAntigravityConversation, getAntigravityHosts, listAntigravityConversations, probeAntigravityHost, sendToAntigravity } from './host.mjs';
 
 // Provider metadata
@@ -41,15 +41,8 @@ export async function isRelevant(config, { who, application, signal } = {}) {
       return true;
     }
   }
-  // Non-empty (or malformed) antigravity-callers/ directory.
-  const callersDir = path.join(stateDir, CALLERS_DIR);
-  try {
-    const stat = fs.lstatSync(callersDir);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) return true;
-    if (fs.readdirSync(callersDir).some(name => /^(?:ptu-|ses-).+\.json$/.test(name))) return true;
-  } catch (error) {
-    if (error.code !== 'ENOENT') return true;
-  }
+  // Fresh (or malformed/unreadable) antigravity-callers/ entries (ignore expired leftovers after uninstall).
+  if (hasFreshAntigravityCaller({ stateDir, signal })) return true;
   // Staged Antigravity plugin in the configured profile home (only when HOME/USERPROFILE is present in config.env).
   const profileHome = config.env.USERPROFILE || config.env.HOME;
   if (typeof profileHome === 'string' && profileHome.trim()) {

@@ -6,8 +6,15 @@ import { withStateLock, processAlive } from './state-lock.mjs';
 export { withStateLock, withStateLockAsync, processAlive, macLockOwnerAlive, readMacProcessStart } from './state-lock.mjs';
 import { performance } from 'node:perf_hooks';
 import { REASONS, failure, outcome } from './outcome.mjs';
-import { readBoundedJson, replaceTextSync } from './state-files.mjs';
+import { readBoundedJson, replaceTextSync, waitForSharingRetry } from './state-files.mjs';
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
+const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
+function retryChanged(until) {
+  const remaining = until - performance.now();
+  if (remaining <= 0) return false;
+  Atomics.wait(sleepBuffer, 0, 0, Math.min(10, remaining));
+  return true;
+}
 // New attempts carry elapsed time since boot. Civil timestamps are audit fields, not ownership evidence.
 export function interruptedSend(record) {
   if (record.status !== 'sending') return false;
@@ -93,7 +100,32 @@ export function readSession(session) {
   const invalidRead = () => failure('Invalid bridge state: the saved delivery records could not be read. Run bridge_doctor before sending.', 'state_unavailable');
   const dirStat = fs.lstatSync(path.dirname(file));
   if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) throw invalidRead();
-  const state = readBoundedJson(file, 32 * 1024 * 1024, { invalid: invalidRead, validate: value => value });
+  const until = performance.now() + 1000;
+  let observedFile = false;
+  const checks = {
+    found: () => { observedFile = true; },
+    validate: value => value,
+    invalid(phase) {
+      if (phase === 'open' || phase === 'read') {
+        const error = new Error('Bridge state changed while reading.');
+        error.code = 'STATE_CHANGED';
+        return error;
+      }
+      return invalidRead();
+    },
+  };
+  let state;
+  for (;;) {
+    try {
+      state = readBoundedJson(file, 32 * 1024 * 1024, checks);
+      break;
+    } catch (error) {
+      const changed = error?.code === 'STATE_CHANGED' || (error?.code === 'ENOENT' && observedFile);
+      if ((changed && retryChanged(until)) || waitForSharingRetry(error, until)) continue;
+      if (error?.code === 'STATE_CHANGED') throw invalidRead();
+      throw error;
+    }
+  }
   if (!state || typeof state !== 'object' || state.schemaVersion !== 1 || state.key !== session.key ||
       typeof state.threadId !== 'string' || hash(state.threadId) !== state.key || (session.threadId !== undefined && session.threadId !== state.threadId) || typeof state.cwd !== 'string') {
     throw failure('Invalid bridge state: the saved delivery ledger does not match its owner or format. Check the configured state directory and run bridge_doctor.', 'state_unavailable');

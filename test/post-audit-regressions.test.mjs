@@ -5,8 +5,11 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
 import { isLocalAbsolutePath, pinnedPowerShellPath, scrubChildEnv, sshChildEnv } from '../lib/child-env.mjs';
 import { hasUnsafeNodeDebug } from '../lib/node-debug.mjs';
@@ -16,6 +19,7 @@ import { resolveAntigravityExecutable } from '../lib/providers/antigravity/binar
 import {
   BRIDGE_SERVER_NAMES,
   BRIDGE_TOOL_NAMES,
+  hasFreshAntigravityCaller,
   hashAntigravityArgs,
   lookupAntigravityCaller,
   normalizeBridgeToolName,
@@ -32,17 +36,19 @@ import {
   startAntigravityHostServer,
 } from '../lib/providers/antigravity/host.mjs';
 import { antigravityProvider } from '../lib/providers/antigravity/index.mjs';
-import { sendToClaude, verifiedClaudeSessions } from '../lib/providers/claude/sessions.mjs';
+import { canonicalClaudeSocket, sendToClaude, verifiedClaudeSessions } from '../lib/providers/claude/sessions.mjs';
 import { resolveCodexExecutable } from '../lib/providers/codex/binary.mjs';
 import { openDaemon } from '../lib/providers/codex/daemon.mjs';
 import { listCodexChats } from '../lib/providers/codex/desktop.mjs';
 import { publishCodexHost } from '../lib/providers/codex/host.mjs';
 import { listSshCodexChats } from '../lib/providers/codex/ssh.mjs';
 import { stateDirectoryPrivacyWarning } from '../lib/state-directory.mjs';
-import { readBoundedJson } from '../lib/state-files.mjs';
+import { readBoundedJson, replaceTextSync } from '../lib/state-files.mjs';
+import { createSession, readSession } from '../lib/store.mjs';
 import { main as runInstaller } from '../scripts/install.mjs';
 import { CODEX_CONTEXT_ENV_VARS } from '../scripts/manifests.mjs';
 import { encodeFrame, messageTool, mockPipe, nativeFixture } from './native-helpers.mjs';
+import { sshFixture } from './ssh-helpers.mjs';
 
 const listTool = {
   name: 'list_threads',
@@ -131,8 +137,8 @@ async function claudeSessionFixture(t, root, cwd) {
   const sessionId = crypto.randomUUID();
   const token = crypto.randomBytes(16).toString('hex');
   const procStart = process.platform === 'win32' ? '133700000000000000' : 'Mon Jan  1 00:00:00 2024';
-  const pidDomain = `${process.platform}:${os.hostname().toLowerCase()}`;
-  const canonicalSocket = process.platform === 'win32' ? pipe.pipePath.toLowerCase() : pipe.pipePath;
+  const pidDomain = process.platform === 'win32' ? `win32:${os.hostname().toLowerCase()}` : 'darwin';
+  const canonicalSocket = canonicalClaudeSocket(pipe.pipePath);
   const socketHash = crypto.createHash('sha256').update(canonicalSocket).digest('hex');
   fs.writeFileSync(path.join(registryDir, `${process.pid}.json`), JSON.stringify({
     pid: process.pid,
@@ -146,7 +152,7 @@ async function claudeSessionFixture(t, root, cwd) {
   }));
   fs.writeFileSync(path.join(registryDir, `${process.pid}.${socketHash}.key`), JSON.stringify({
     peerToken: token,
-    ...(process.platform === 'win32' ? { procStartFt: procStart } : { procStartUtc: '2024-01-01T00:00:00.000Z' }),
+    ...(process.platform === 'win32' ? { procStartFt: procStart } : { procStart }),
     pidDomain,
   }));
   const processProbe = async pid => (pid === process.pid ? { start: procStart } : { missing: true });
@@ -210,7 +216,7 @@ test('Chaos C1 & H1: symmetric 2-app bridge_doctor readiness, peer downgrading, 
     registryDir: claude.registryDir,
     parentPid: process.pid,
     processProbe: claude.processProbe,
-    platform: 'win32',
+    platform: process.platform,
     env: { MULTI_AGENT_BRIDGE_DAEMON: 'off', MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: process.execPath },
   });
   assert.equal(claudePlusAg.application, 'claude');
@@ -256,7 +262,7 @@ test('Chaos C1 & H1: symmetric 2-app bridge_doctor readiness, peer downgrading, 
     registryDir: claude.registryDir,
     parentPid: process.pid,
     processProbe: claude.processProbe,
-    platform: 'win32',
+    platform: process.platform,
     env: { HOME: fakeHome, USERPROFILE: fakeHome, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
   });
   assert.equal(claudeWithUnstartedAg.ready, false);
@@ -651,7 +657,7 @@ test('Red-Team HIGH-3: Claude Code subagent metadata is refused with access_deni
     registryDir: claude.registryDir,
     parentPid: process.pid,
     processProbe: claude.processProbe,
-    platform: 'win32',
+    platform: process.platform,
     env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
   };
 
@@ -897,8 +903,8 @@ test('Red-Team LOW-1/LOW-3/LOW-4: HMAC lsKey, null-prototype REASONS, metadata s
   fs.mkdirSync(dirtyReg, { recursive: true, mode: 0o700 });
   const dirtyPipe = await mockPipe(t);
   const procStart = process.platform === 'win32' ? '133700000000000000' : 'Mon Jan  1 00:00:00 2024';
-  const pidDomain = `${process.platform}:${os.hostname().toLowerCase()}`;
-  const canonicalSocket = process.platform === 'win32' ? dirtyPipe.pipePath.toLowerCase() : dirtyPipe.pipePath;
+  const pidDomain = process.platform === 'win32' ? `win32:${os.hostname().toLowerCase()}` : 'darwin';
+  const canonicalSocket = canonicalClaudeSocket(dirtyPipe.pipePath);
   const socketHash = crypto.createHash('sha256').update(canonicalSocket).digest('hex');
   fs.writeFileSync(path.join(dirtyReg, `${process.pid}.json`), JSON.stringify({
     pid: process.pid,
@@ -912,7 +918,7 @@ test('Red-Team LOW-1/LOW-3/LOW-4: HMAC lsKey, null-prototype REASONS, metadata s
   }));
   fs.writeFileSync(path.join(dirtyReg, `${process.pid}.${socketHash}.key`), JSON.stringify({
     peerToken: 'b'.repeat(32),
-    ...(process.platform === 'win32' ? { procStartFt: procStart } : { procStartUtc: '2024-01-01T00:00:00.000Z' }),
+    ...(process.platform === 'win32' ? { procStartFt: procStart } : { procStart }),
     pidDomain,
   }));
   const claudeListed = await verifiedClaudeSessions({
@@ -949,12 +955,396 @@ test('Red-Team LOW-1/LOW-3/LOW-4: HMAC lsKey, null-prototype REASONS, metadata s
   }
 
   // SSH listing sanitizes title and cwd
-  const fakeSsh = (cmd, args) => {
-    const child = spawn(process.execPath, ['-e', `console.log(JSON.stringify({ threads: [{ id: 'ssh-1', title: 'SSH\\u202e\\nTitle', cwd: '/proj\\u0085path', status: 'idle' }] }))`], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
+  const ssh = sshFixture({
+    loaded: ['ssh-dirty'],
+    thread: { name: 'SSH\u202e\nTitle', cwd: '/proj\u0085path' },
+  });
+  const sshListed = await listSshCodexChats({ sshHostAlias: 'fixture', spawnImpl: ssh.spawnImpl });
+  assert.equal(sshListed.length, 1);
+  assert.equal(sshListed[0].title, 'SSH Title');
+  assert.equal(sshListed[0].cwd, '/projpath');
+});
+
+// ---------------------------------------------------------------------------
+// Post-Review Fix 1 (HIGH): readSession retries concurrent atomic saveJson/replaceTextSync
+// ---------------------------------------------------------------------------
+test('Post-Review 1 (HIGH): readSession retries concurrent atomic replacements instead of throwing state_unavailable', async t => {
+  const fixture = await nativeFixture(t);
+  const session = createSession({ stateDir: fixture.stateDir, threadId: 'concurrent-read-owner', cwd: fixture.cwd });
+  const initial = readSession(session);
+
+  // 1. Deterministic open-phase replacement race (lstat -> atomic replace -> open)
+  const realOpen = fs.openSync;
+  let openCalls = 0;
+  const openMock = t.mock.method(fs, 'openSync', function (target, ...rest) {
+    if (typeof target === 'string' && path.resolve(target) === path.resolve(session.stateFile)) {
+      openCalls++;
+      if (openCalls === 1) {
+        replaceTextSync(session.stateFile, `${JSON.stringify({ ...initial, desktop: { rev: 1 } })}\n`);
+      }
+    }
+    return realOpen.call(this, target, ...rest);
+  });
+  try {
+    const afterOpenRace = readSession(session);
+    assert.equal(openCalls, 2, 'readSession must retry on STATE_CHANGED during open');
+    assert.equal(afterOpenRace.desktop?.rev, 1);
+  } finally {
+    openMock.mock.restore();
+  }
+
+  // 2. Deterministic read-phase replacement race (trailing lstat sees new inode -> invalid('read') -> STATE_CHANGED retry)
+  const realLstat = fs.lstatSync;
+  const targetFile = path.resolve(session.stateFile);
+  let fileLstats = 0;
+  const lstatMock = t.mock.method(fs, 'lstatSync', function (target, ...rest) {
+    const stat = realLstat.call(this, target, ...rest);
+    if (typeof target === 'string' && path.resolve(target) === targetFile) {
+      fileLstats++;
+      if (fileLstats === 2) {
+        return {
+          dev: stat.dev + 1,
+          ino: 0,
+          size: stat.size,
+          isFile: () => stat.isFile(),
+          isSymbolicLink: () => stat.isSymbolicLink(),
+        };
+      }
+    }
+    return stat;
+  });
+  try {
+    const afterReadRace = readSession(session);
+    assert.equal(fileLstats, 4, 'readSession must retry on STATE_CHANGED during trailing read check');
+    assert.equal(afterReadRace.desktop?.rev, 1);
+  } finally {
+    lstatMock.mock.restore();
+  }
+
+  // 3. Real concurrent worker saveJson writes interleaved with tight main-thread readSession calls never throw state_unavailable
+  const callStoreUrl = new URL('../lib/call-store.mjs', import.meta.url).href;
+  const worker = new Worker(
+    `import { parentPort, workerData } from 'node:worker_threads';
+     import { saveJson } from ${JSON.stringify(callStoreUrl)};
+     const { file, initial, count } = workerData;
+     for (let rev = 2; rev <= count; rev++) {
+       await saveJson(file, { ...initial, desktop: { rev } });
+     }
+     parentPort.postMessage('done');`,
+    { eval: true, workerData: { file: session.stateFile, initial, count: 40 } },
+  );
+  let writerDone = false;
+  const writerPromise = new Promise((resolve, reject) => {
+    worker.once('message', () => { writerDone = true; resolve(); });
+    worker.once('error', reject);
+    worker.once('exit', code => { if (code !== 0) reject(new Error(`Worker exited ${code}`)); });
+  });
+  try {
+    let reads = 0;
+    while (!writerDone || reads < 20) {
+      const state = readSession(session);
+      assert.equal(state.schemaVersion, 1);
+      assert.equal(state.key, session.key);
+      reads++;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    await writerPromise;
+    assert.equal(readSession(session).desktop?.rev, 40);
+  } finally {
+    await worker.terminate();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Post-Review Fix 2 (MEDIUM): Step 1 -> Step 2 toolCallId mismatch never steals another PTU
+// ---------------------------------------------------------------------------
+test('Post-Review 2 (MEDIUM): mismatched or already-claimed toolCallId fails closed without stealing another PreToolUse', async t => {
+  const fixture = await nativeFixture(t);
+  const now = Date.now();
+  const sharedArgs = { app: 'claude', target_id: 'target-1', message: 'identical payload' };
+  const argsHash = hashAntigravityArgs(sharedArgs);
+
+  recordAntigravityCaller({
+    stateDir: fixture.stateDir,
+    conversationId: 'conv-A',
+    toolCallId: 'tc-A',
+    toolName: 'send',
+    argsHash,
+    event: 'PreToolUse',
+    now,
+  });
+  recordAntigravityCaller({
+    stateDir: fixture.stateDir,
+    conversationId: 'conv-B',
+    toolCallId: 'tc-B',
+    toolName: 'send',
+    argsHash,
+    event: 'PreToolUse',
+    now: now + 1,
+  });
+
+  // Claim tc-A normally
+  const first = lookupAntigravityCaller({
+    stateDir: fixture.stateDir,
+    toolCallId: 'tc-A',
+    toolName: 'send',
+    argsHash,
+    now: now + 2,
+    allowSessionFallback: false,
+  });
+  assert.deepEqual(first, { conversationId: 'conv-A', match: 'toolCallId' });
+
+  // Re-submitting tc-A (or any request carrying tc-A when only tc-B remains) MUST NOT steal tc-B via Step 2!
+  const stolenAttempt = lookupAntigravityCaller({
+    stateDir: fixture.stateDir,
+    toolCallId: 'tc-A',
+    toolName: 'send',
+    argsHash,
+    now: now + 3,
+    allowSessionFallback: false,
+  });
+  assert.equal(stolenAttempt, null, 'tc-A must not steal tc-B via toolArgs fallback');
+
+  await assert.rejects(
+    resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: { 'antigravity/toolCallId': 'tc-A' },
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+      toolName: 'send',
+      args: sharedArgs,
+      now: now + 4,
+    }),
+    err => err.reason === 'caller_unverified',
+  );
+
+  // tc-B must still be intact and claimable by its own toolCallId
+  const second = lookupAntigravityCaller({
+    stateDir: fixture.stateDir,
+    toolCallId: 'tc-B',
+    toolName: 'send',
+    argsHash,
+    now: now + 5,
+    allowSessionFallback: false,
+  });
+  assert.deepEqual(second, { conversationId: 'conv-B', match: 'toolCallId' });
+
+  // Step 1 concurrent-consumption race: if tc-C matched Step 1 but claimPtuFile loses to ENOENT,
+  // lookupAntigravityCaller returns null immediately without falling through to Step 2 or Step 3!
+  recordAntigravityCaller({
+    stateDir: fixture.stateDir,
+    conversationId: 'conv-C',
+    toolCallId: 'tc-C',
+    toolName: 'send',
+    argsHash,
+    event: 'PreToolUse',
+    now: now + 10,
+  });
+  recordAntigravityCaller({
+    stateDir: fixture.stateDir,
+    conversationId: 'conv-C',
+    toolName: 'send',
+    argsHash,
+    event: 'PreToolUse',
+    now: now + 11,
+  });
+  const realRename = fs.renameSync;
+  const renameMock = t.mock.method(fs, 'renameSync', function (src, dst) {
+    if (typeof src === 'string' && path.basename(src).startsWith('ptu-')) {
+      throw Object.assign(new Error('already claimed'), { code: 'ENOENT' });
+    }
+    return realRename.call(this, src, dst);
+  });
+  try {
+    const raced = lookupAntigravityCaller({
+      stateDir: fixture.stateDir,
+      toolCallId: 'tc-C',
+      toolName: 'send',
+      argsHash,
+      now: now + 12,
+      allowSessionFallback: true,
+    });
+    assert.equal(raced, null, 'Step 1 ENOENT claim loss must return null without falling through to Step 2/3');
+  } finally {
+    renameMock.mock.restore();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Post-Review Fix 3 (MEDIUM): expired antigravity-callers/ entries do not keep isRelevant true
+// ---------------------------------------------------------------------------
+test('Post-Review 3 (MEDIUM): expired ses-*.json in antigravity-callers/ makes isRelevant return false while fresh or corrupt returns true', async t => {
+  const fixture = await nativeFixture(t);
+  const expiredAt = Date.now() - 24 * 60 * 60 * 1000;
+  recordAntigravityCaller({
+    stateDir: fixture.stateDir,
+    conversationId: 'conv-expired-24h',
+    event: 'PreInvocation',
+    now: expiredAt,
+  });
+  const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
+  const files = fs.readdirSync(callersDir).filter(name => /^ses-.+\.json$/.test(name));
+  assert.equal(files.length, 1, 'expired ses-*.json fixture must exist on disk');
+
+  assert.equal(hasFreshAntigravityCaller({ stateDir: fixture.stateDir }), false);
+  assert.equal(
+    await antigravityProvider.isRelevant({ stateDir: fixture.stateDir, env: {} }, { application: 'claude' }),
+    false,
+    '24h-old expired ses-*.json must not permanently trigger Antigravity relevance',
+  );
+
+  // Corrupted ses-*.json stays fail-visible (returns true so bridge_doctor diagnoses it)
+  const corruptPath = path.join(callersDir, 'ses-0123456789abcdef.json');
+  fs.writeFileSync(corruptPath, '{corrupted');
+  assert.equal(hasFreshAntigravityCaller({ stateDir: fixture.stateDir }), true);
+  assert.equal(
+    await antigravityProvider.isRelevant({ stateDir: fixture.stateDir, env: {} }, { application: 'claude' }),
+    true,
+  );
+  fs.unlinkSync(corruptPath);
+
+  // Fresh ses-*.json returns true
+  recordAntigravityCaller({
+    stateDir: fixture.stateDir,
+    conversationId: 'conv-fresh-now',
+    event: 'PreInvocation',
+    now: Date.now(),
+  });
+  assert.equal(hasFreshAntigravityCaller({ stateDir: fixture.stateDir }), true);
+  assert.equal(
+    await antigravityProvider.isRelevant({ stateDir: fixture.stateDir, env: {} }, { application: 'claude' }),
+    true,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Post-Review Fix 4 (MEDIUM): bridge_doctor from Antigravity-alone gives multi-peer guidance
+// ---------------------------------------------------------------------------
+test('Post-Review 4 (MEDIUM): bridge_doctor from Antigravity-alone gives multi-peer guidance on Win & macOS while preserving real SSH errors', async t => {
+  const fixture = await nativeFixture(t);
+  const emptyRegistry = path.join(fixture.root, 'empty-claude-reg');
+  fs.mkdirSync(emptyRegistry, { recursive: true, mode: 0o700 });
+  const csrfToken = 'csrf-ag-alone';
+  const ls = await mockLsServer(t, { csrfToken, conversations: new Map() });
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: ls.lsAddress,
+    csrfToken,
+    env: { MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: process.execPath },
+  });
+  t.after(() => host.close());
+
+  for (const platform of ['win32', 'darwin']) {
+    const report = await executeBridgeTool('bridge_doctor', {}, {
+      stateDir: fixture.stateDir,
+      registryDir: emptyRegistry,
+      platform,
+      antigravityClient: true,
+      metadata: { 'com.google.antigravity/conversationId': 'conv-ag-alone' },
+      env: { MULTI_AGENT_BRIDGE_DAEMON: 'off', MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: process.execPath },
+    });
+    assert.equal(report.application, 'antigravity');
+    assert.equal(report.ready, false);
+    assert.equal(report.diagnosis?.reason, 'route_unavailable', `${platform}: ${JSON.stringify(report.diagnosis)}`);
+    assert.match(
+      report.diagnosis?.next_action ?? '',
+      /Start a live Claude Code session or Codex task/i,
+      `${platform} must show multi-peer guidance instead of blaming uninstalled Codex`,
+    );
+  }
+
+  // Real configured macOS Codex SSH auth failure (codex_registry passed) is still preserved
+  const deniedSshSpawn = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => true;
+    queueMicrotask(() => {
+      child.stderr.end('Permission denied (publickey).\n');
+      child.stderr.once('end', () => child.emit('close', 255));
     });
     return child;
   };
-  assert.ok(typeof listSshCodexChats === 'function' && typeof fakeSsh === 'function');
+  const sshFailed = await executeBridgeTool('bridge_doctor', {}, {
+    stateDir: fixture.stateDir,
+    registryDir: emptyRegistry,
+    platform: 'darwin',
+    antigravityClient: true,
+    sshSpawn: deniedSshSpawn,
+    metadata: { 'com.google.antigravity/conversationId': 'conv-ag-alone' },
+    env: {
+      MULTI_AGENT_BRIDGE_SSH_HOST: 'configured-box',
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+      MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: process.execPath,
+    },
+  });
+  assert.equal(sshFailed.diagnosis?.reason, 'ssh_auth_denied');
+});
+
+// ---------------------------------------------------------------------------
+// Post-Review Fix 5 (LOW): list_conversations({ app: "codex" }) from Antigravity with CODEX_THREAD_ID
+// ---------------------------------------------------------------------------
+test('Post-Review 5 (LOW): list_conversations({ app: "codex" }) from Antigravity with inherited CODEX_THREAD_ID consumes PreToolUse only once', async t => {
+  const fixture = await nativeFixture(t);
+  const args = { app: 'codex' };
+  const argsHash = hashAntigravityArgs(args);
+  const now = Date.now();
+  // Record two matching PreToolUse entries so double-consumption would drain both instead of leaving one.
+  recordAntigravityCaller({
+    stateDir: fixture.stateDir,
+    conversationId: 'conv-ag-list',
+    toolName: 'list_conversations',
+    argsHash,
+    event: 'PreToolUse',
+    now,
+  });
+  recordAntigravityCaller({
+    stateDir: fixture.stateDir,
+    conversationId: 'conv-ag-list',
+    toolName: 'list_conversations',
+    argsHash,
+    event: 'PreToolUse',
+    now: now + 1,
+  });
+
+  const ssh = sshFixture({ loaded: ['codex-remote-1'] });
+  const listed = await executeBridgeTool('list_conversations', args, {
+    stateDir: fixture.stateDir,
+    platform: 'darwin',
+    antigravityClient: true,
+    sshSpawn: ssh.spawnImpl,
+    env: {
+      CODEX_THREAD_ID: 'inherited-codex-thread',
+      MULTI_AGENT_BRIDGE_CLIENT: 'antigravity',
+      MULTI_AGENT_BRIDGE_SSH_HOST: 'fixture',
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    },
+  });
+  assert.deepEqual(listed.conversations.map(c => c.id), ['codex-remote-1']);
+  const remainingPtu = fs.readdirSync(path.join(fixture.stateDir, 'antigravity-callers'))
+    .filter(name => /^ptu-.+\.json$/.test(name));
+  assert.equal(remainingPtu.length, 1, 'list_conversations must consume only one PreToolUse entry');
+});
+
+// ---------------------------------------------------------------------------
+// Post-Review Fix 6 (LOW): Case-insensitive child env scrubbing & SystemRoot matching
+// ---------------------------------------------------------------------------
+test('Post-Review 6 (LOW): scrubChildEnv and pinnedPowerShellPath match Windows env keys case-insensitively', () => {
+  const scrubbed = scrubChildEnv({
+    antigravity_csrf_token: 'x',
+    Antigravity_Ls_Address: 'y',
+    antigravity_conversation_id: 'c',
+    Antigravity_Project_Id: 'p',
+    Path: 'C:\\Windows\\System32',
+  });
+  assert.deepEqual(scrubbed, { Path: 'C:\\Windows\\System32' });
+  assert.equal(
+    pinnedPowerShellPath({ SYSTEMROOT: 'D:\\Windows' }),
+    'D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+  );
+  assert.equal(
+    pinnedPowerShellPath({ systemroot: 'E:\\Win' }),
+    'E:\\Win\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+  );
+  assert.throws(() => pinnedPowerShellPath({ SYSTEMROOT: '\\\\attacker\\share' }), /SystemRoot/);
 });
