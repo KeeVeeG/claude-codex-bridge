@@ -10,24 +10,22 @@
   "repository": "https://github.com/KeeVeeG/multi-agent-bridge",
   "license": "MIT",
   "keywords": [
-    "ai-agents",
     "claude-code",
-    "claude-desktop",
     "codex",
-    "codex-desktop",
     "antigravity",
-    "google-antigravity",
     "mcp",
+    "claude-desktop",
+    "codex-desktop",
+    "google-antigravity",
+    "ai-agents",
     "multi-agent",
-    "multi-agent-bridge",
     "claude-codex-bridge",
-    "bridge",
+    "mcp-server",
     "plugin",
-    "desktop",
-    "terminal",
-    "messaging",
     "windows",
-    "macos"
+    "macos",
+    "agent-bridge",
+    "developer-tools"
   ],
   "skills": "./skills/",
   "mcpServers": {
@@ -61,7 +59,7 @@
   "interface": {
     "displayName": "Multi-Agent Bridge",
     "shortDescription": "Send messages between Claude Code, Codex, and Google Antigravity.",
-    "longDescription": "Find conversations and send text between Claude Code, Codex, and Google Antigravity. Works across desktop apps and terminals in any combination. Either side can start a conversation or reply. Windows uses native local transports; macOS reaches local Claude and Antigravity directly and Codex through a configured SSH host.",
+    "longDescription": "Find conversations and send text between Claude Code, Codex, and Google Antigravity (App, IDE, and CLI). Works across desktop apps, IDEs, and terminals in any combination. Either side can start a conversation or reply. Windows uses native local transports; macOS reaches local Claude and Antigravity directly and Codex through a configured SSH host.",
     "developerName": "KeeVeeG",
     "category": "Productivity",
     "capabilities": [

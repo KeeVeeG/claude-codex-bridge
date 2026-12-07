@@ -23,7 +23,7 @@ import {
 const HOST_FILE = 'antigravity-host.json';
 const MAX_HOST_BYTES = 16_384;
 const MAX_HOSTS = 32;
-const MAX_REQUEST_BYTES = 256 * 1024;
+const MAX_REQUEST_BYTES = 512 * 1024;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const HOST_ADDR = '127.0.0.1';
 const TLS_TRANSPORT = {
@@ -34,7 +34,56 @@ const TLS_TRANSPORT = {
 };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TOKEN_RE = /^[0-9a-f]{32}$/;
+const LS_KEY_RE = /^[0-9a-f]{16}$/;
 const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
+
+function computeLsKey(lsAddress) {
+  const { address } = validateLoopbackAddress(lsAddress);
+  return crypto.createHash('sha256').update(address).digest('hex').slice(0, 16);
+}
+
+function groupHostsByLsKey(hosts) {
+  const groups = new Map();
+  for (const host of hosts) {
+    const key = host.lsKey ?? host.generation;
+    let bucket = groups.get(key);
+    if (!bucket) {
+      bucket = [];
+      groups.set(key, bucket);
+    }
+    bucket.push(host);
+  }
+  return [...groups.values()];
+}
+
+function parseUpdatedAtMs(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value !== 'string' || !value.trim()) return Number.NaN;
+  const numeric = Number(value);
+  if (Number.isFinite(numeric)) return numeric;
+  return Date.parse(value);
+}
+
+function mergeConversation(merged, conv) {
+  if (!conv || typeof conv.conversation_id !== 'string') return;
+  const existing = merged.get(conv.conversation_id);
+  if (!existing) {
+    merged.set(conv.conversation_id, conv);
+    return;
+  }
+  const incomingMs = parseUpdatedAtMs(conv.updated_at);
+  const existingMs = parseUpdatedAtMs(existing.updated_at);
+  if (Number.isFinite(incomingMs) && (!Number.isFinite(existingMs) || incomingMs > existingMs)) {
+    merged.set(conv.conversation_id, conv);
+  }
+}
+
+function pushIssue(issues, reason) {
+  const safeReason = REASONS[reason] ? reason : 'route_unavailable';
+  if (!issues.some(item => item.source === 'antigravity' && item.reason === safeReason)) {
+    issues.push({ source: 'antigravity', reason: safeReason });
+  }
+}
 
 function retryChanged(until) {
   const remaining = until - performance.now();
@@ -80,6 +129,9 @@ function validateHostRecord(record) {
   if (!Number.isSafeInteger(record.publishedAt) || record.publishedAt <= 0) {
     throw failure('Antigravity host registry contains invalid timestamp.', 'state_unavailable');
   }
+  if (record.lsKey !== undefined && (typeof record.lsKey !== 'string' || !LS_KEY_RE.test(record.lsKey))) {
+    throw failure('Antigravity host registry contains invalid Language Server key.', 'state_unavailable');
+  }
   return {
     schemaVersion: 1,
     pid: record.pid,
@@ -87,6 +139,7 @@ function validateHostRecord(record) {
     generation: record.generation,
     token: record.token,
     publishedAt: record.publishedAt,
+    ...(record.lsKey ? { lsKey: record.lsKey } : {}),
   };
 }
 
@@ -160,6 +213,29 @@ function serializeHosts(records) {
   }
 }
 
+const MAX_DISCARD_BYTES = 2 * 1024 * 1024;
+
+function sendOversizedJson(req, res, message) {
+  let discarded = 0;
+  const socket = res.socket;
+  const timer = setTimeout(() => socket?.destroy(), 1000);
+  timer.unref?.();
+  const clear = () => clearTimeout(timer);
+  socket?.once('close', clear);
+  req.on('data', chunk => {
+    discarded += chunk.length;
+    if (discarded > MAX_DISCARD_BYTES) socket?.destroy();
+  });
+  req.on('error', () => {});
+  req.resume();
+  sendJson(res, 413, {
+    ok: false,
+    reason: 'invalid_argument',
+    message,
+    deliveryUnknown: false,
+  });
+}
+
 function sendJson(res, statusCode, payload) {
   if (res.destroyed || res.writableEnded) return;
   const body = Buffer.from(JSON.stringify(payload), 'utf8');
@@ -181,35 +257,44 @@ function statusForReason(reason) {
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      if (error) reject(error);
+      else resolve(value);
+    };
     const chunks = [];
     let total = 0;
     req.on('data', chunk => {
+      if (settled) return;
       total += chunk.length;
       if (total > MAX_REQUEST_BYTES) {
-        reject(failure('Antigravity host request exceeded the body size limit.', 'invalid_argument', { httpStatus: 413 }));
-        req.destroy();
+        chunks.length = 0;
+        finish(failure('Antigravity host request exceeded the body size limit.', 'invalid_argument', { httpStatus: 413 }));
         return;
       }
       chunks.push(chunk);
     });
-    req.on('error', () => reject(failure('Antigravity host request stream failed.', 'invalid_argument', { httpStatus: 400 })));
+    req.on('error', () => finish(failure('Antigravity host request stream failed.', 'invalid_argument', { httpStatus: 400 })));
     req.on('end', () => {
+      if (settled) return;
       let text;
       try {
         text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, total));
       } catch {
-        return reject(failure('Antigravity host request is not valid UTF-8.', 'invalid_argument', { httpStatus: 400 }));
+        return finish(failure('Antigravity host request is not valid UTF-8.', 'invalid_argument', { httpStatus: 400 }));
       }
       let parsed;
       try {
         parsed = text.trim() ? JSON.parse(text) : {};
       } catch {
-        return reject(failure('Antigravity host request is not valid JSON.', 'invalid_argument', { httpStatus: 400 }));
+        return finish(failure('Antigravity host request is not valid JSON.', 'invalid_argument', { httpStatus: 400 }));
       }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return reject(failure('Antigravity host request body must be a JSON object.', 'invalid_argument', { httpStatus: 400 }));
+        return finish(failure('Antigravity host request body must be a JSON object.', 'invalid_argument', { httpStatus: 400 }));
       }
-      resolve(parsed);
+      finish(null, parsed);
     });
   });
 }
@@ -261,6 +346,13 @@ export async function startAntigravityHostServer({
     if (!['/health', '/list', '/get', '/send'].includes(url)) {
       return sendJson(res, 404, { ok: false, reason: 'request_rejected', message: 'Unknown Antigravity host endpoint.', deliveryUnknown: false });
     }
+    const rawContentLength = req.headers['content-length'];
+    if (rawContentLength !== undefined) {
+      const declaredLength = Number(rawContentLength);
+      if (Number.isFinite(declaredLength) && declaredLength > MAX_REQUEST_BYTES) {
+        return sendOversizedJson(req, res, 'Antigravity host request exceeded the body size limit.');
+      }
+    }
 
     const reqController = new AbortController();
     res.once('close', () => {
@@ -271,7 +363,11 @@ export async function startAntigravityHostServer({
     try {
       body = await readJsonBody(req);
     } catch (error) {
-      return sendJson(res, error.httpStatus ?? 400, {
+      const status = error.httpStatus ?? 400;
+      if (status === 413) {
+        return sendOversizedJson(req, res, error.message);
+      }
+      return sendJson(res, status, {
         ok: false,
         reason: REASONS[error.reason] ? error.reason : 'invalid_argument',
         message: error.message,
@@ -380,6 +476,7 @@ export async function startAntigravityHostServer({
       generation,
       token,
       publishedAt: Date.now(),
+      lsKey: computeLsKey(parsedAddr.address),
     });
 
     ensureStateDirectory(directory);
@@ -569,8 +666,7 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
           wrote = true;
           req.end(payload);
         };
-        if (socket.encrypted && !socket.connecting) sendPayload();
-        else socket.once('secureConnect', sendPayload);
+        socket.once('secureConnect', sendPayload);
       });
     } else {
       req.end(payload);
@@ -582,6 +678,50 @@ function hasDirectEnv(env) {
   return Boolean(env?.ANTIGRAVITY_LS_ADDRESS && env?.ANTIGRAVITY_CSRF_TOKEN);
 }
 
+async function listFromHostGroups(groups, { limit, signal, merged, warnings, issues }) {
+  let succeeded = 0;
+  let lastError;
+  for (const group of groups) {
+    let groupOk = false;
+    let groupError;
+    for (const host of group) {
+      try {
+        const response = await requestAntigravityHost(host, '/list', { limit }, { signal });
+        const result = response.result ?? { conversations: [], warnings: [] };
+        groupOk = true;
+        succeeded++;
+        for (const conv of result.conversations ?? []) mergeConversation(merged, conv);
+        for (const warning of result.warnings ?? []) {
+          if (!warnings.includes(warning)) warnings.push(warning);
+        }
+        for (const issue of result.issues ?? []) {
+          if (issue?.reason) pushIssue(issues, issue.reason);
+        }
+        break;
+      } catch (error) {
+        throwIfStopped(signal);
+        groupError = error;
+      }
+    }
+    if (!groupOk && groupError) {
+      lastError = groupError;
+      pushIssue(issues, groupError.reason);
+    }
+  }
+  return { succeeded, lastError };
+}
+
+async function otherSurfaceHostGroups({ stateDir, lsAddress, signal }) {
+  if (!stateDir) return [];
+  let directLsKey;
+  try { directLsKey = computeLsKey(lsAddress); } catch { return []; }
+  const hosts = await getAntigravityHosts({ stateDir, signal }).catch(error => {
+    throwIfStopped(signal);
+    return [];
+  });
+  return groupHostsByLsKey(hosts.filter(host => host.lsKey && host.lsKey !== directLsKey));
+}
+
 export async function listAntigravityConversations({ stateDir, env = process.env, limit = 20, signal, antigravity } = {}) {
   throwIfStopped(signal);
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
@@ -591,12 +731,26 @@ export async function listAntigravityConversations({ stateDir, env = process.env
     return antigravity.list({ limit, signal });
   }
   if (hasDirectEnv(env)) {
-    return listAntigravityConversationsDirect({
+    const otherGroups = await otherSurfaceHostGroups({ stateDir, lsAddress: env.ANTIGRAVITY_LS_ADDRESS, signal });
+    const direct = await listAntigravityConversationsDirect({
       lsAddress: env.ANTIGRAVITY_LS_ADDRESS,
       csrfToken: env.ANTIGRAVITY_CSRF_TOKEN,
       limit,
       signal,
     });
+    if (otherGroups.length === 0) return direct;
+    const merged = new Map();
+    const warnings = [...(direct.warnings ?? [])];
+    const issues = [];
+    for (const conv of direct.conversations ?? []) mergeConversation(merged, conv);
+    for (const issue of direct.issues ?? []) {
+      if (issue?.reason) pushIssue(issues, issue.reason);
+    }
+    const { lastError } = await listFromHostGroups(otherGroups, { limit, signal, merged, warnings, issues });
+    if (lastError) {
+      warnings.push('Some registered Antigravity hosts did not answer; the conversation list may be incomplete.');
+    }
+    return { conversations: [...merged.values()].slice(0, limit), warnings, ...(issues.length ? { issues } : {}) };
   }
   const hosts = await getAntigravityHosts({ stateDir, signal });
   if (hosts.length === 0) {
@@ -604,31 +758,41 @@ export async function listAntigravityConversations({ stateDir, env = process.env
   }
   const merged = new Map();
   const warnings = [];
-  let succeeded = 0;
-  let lastError;
-  for (const host of hosts) {
-    try {
-      const response = await requestAntigravityHost(host, '/list', { limit }, { signal });
-      const result = response.result ?? { conversations: [], warnings: [] };
-      succeeded++;
-      for (const conv of result.conversations ?? []) {
-        if (!merged.has(conv.conversation_id)) merged.set(conv.conversation_id, conv);
-      }
-      for (const warning of result.warnings ?? []) {
-        if (!warnings.includes(warning)) warnings.push(warning);
-      }
-    } catch (error) {
-      throwIfStopped(signal);
-      lastError = error;
-    }
-  }
+  const issues = [];
+  const groups = groupHostsByLsKey(hosts);
+  const { succeeded, lastError } = await listFromHostGroups(groups, { limit, signal, merged, warnings, issues });
   if (succeeded === 0) {
     throw lastError ?? failure('No registered Antigravity host answered the listing request.', 'route_unavailable');
   }
   if (lastError) {
     warnings.push('Some registered Antigravity hosts did not answer; the conversation list may be incomplete.');
   }
-  return { conversations: [...merged.values()].slice(0, limit), warnings };
+  return { conversations: [...merged.values()].slice(0, limit), warnings, ...(issues.length ? { issues } : {}) };
+}
+
+async function getFromHostGroups(groups, conversationId, signal) {
+  let targetMissingError;
+  let lastError;
+  for (const group of groups) {
+    let groupMissingError;
+    let groupLastError;
+    for (const host of group) {
+      try {
+        const response = await requestAntigravityHost(host, '/get', { conversationId }, { signal });
+        return { host, result: response.result };
+      } catch (error) {
+        throwIfStopped(signal);
+        if (error.reason === 'target_unavailable') {
+          groupMissingError = error;
+          break;
+        }
+        groupLastError = error;
+      }
+    }
+    if (groupMissingError) targetMissingError ??= groupMissingError;
+    else if (groupLastError) lastError = groupLastError;
+  }
+  return { host: null, result: null, targetMissingError, lastError };
 }
 
 export async function getAntigravityConversation({ stateDir, env = process.env, conversationId, signal, antigravity } = {}) {
@@ -637,30 +801,30 @@ export async function getAntigravityConversation({ stateDir, env = process.env, 
     return antigravity.get({ conversationId, signal });
   }
   if (hasDirectEnv(env)) {
-    return getAntigravityConversationDirect({
-      lsAddress: env.ANTIGRAVITY_LS_ADDRESS,
-      csrfToken: env.ANTIGRAVITY_CSRF_TOKEN,
-      conversationId,
-      signal,
-    });
+    try {
+      return await getAntigravityConversationDirect({
+        lsAddress: env.ANTIGRAVITY_LS_ADDRESS,
+        csrfToken: env.ANTIGRAVITY_CSRF_TOKEN,
+        conversationId,
+        signal,
+      });
+    } catch (directError) {
+      throwIfStopped(signal);
+      if (directError.reason !== 'target_unavailable') throw directError;
+      const otherGroups = await otherSurfaceHostGroups({ stateDir, lsAddress: env.ANTIGRAVITY_LS_ADDRESS, signal });
+      if (otherGroups.length === 0) throw directError;
+      const found = await getFromHostGroups(otherGroups, conversationId, signal);
+      if (found.result) return found.result;
+      throw found.lastError ?? found.targetMissingError ?? directError;
+    }
   }
   const hosts = await getAntigravityHosts({ stateDir, signal });
   if (hosts.length === 0) {
     throw failure('No live Antigravity host is registered in this bridge’s state directory.', 'route_unavailable');
   }
-  let targetMissingError;
-  let lastError;
-  for (const host of hosts) {
-    try {
-      const response = await requestAntigravityHost(host, '/get', { conversationId }, { signal });
-      return response.result;
-    } catch (error) {
-      throwIfStopped(signal);
-      if (error.reason === 'target_unavailable') targetMissingError = error;
-      else lastError = error;
-    }
-  }
-  throw targetMissingError ?? lastError ?? failure('No registered Antigravity host answered the lookup request.', 'route_unavailable');
+  const found = await getFromHostGroups(groupHostsByLsKey(hosts), conversationId, signal);
+  if (found.result) return found.result;
+  throw found.lastError ?? found.targetMissingError ?? failure('No registered Antigravity host answered the lookup request.', 'route_unavailable');
 }
 
 export async function sendToAntigravity({
@@ -680,12 +844,31 @@ export async function sendToAntigravity({
   }
   if (hasDirectEnv(env)) {
     // Mandatory pre-write verification immediately before invoking agentapi send-message.
-    const target = await getAntigravityConversationDirect({
-      lsAddress: env.ANTIGRAVITY_LS_ADDRESS,
-      csrfToken: env.ANTIGRAVITY_CSRF_TOKEN,
-      conversationId,
-      signal,
-    });
+    let target;
+    try {
+      target = await getAntigravityConversationDirect({
+        lsAddress: env.ANTIGRAVITY_LS_ADDRESS,
+        csrfToken: env.ANTIGRAVITY_CSRF_TOKEN,
+        conversationId,
+        signal,
+      });
+    } catch (directError) {
+      throwIfStopped(signal);
+      if (directError.reason !== 'target_unavailable') throw directError;
+      const otherGroups = await otherSurfaceHostGroups({ stateDir, lsAddress: env.ANTIGRAVITY_LS_ADDRESS, signal });
+      if (otherGroups.length === 0) throw directError;
+      const found = await getFromHostGroups(otherGroups, conversationId, signal);
+      if (!found.host) {
+        throw found.lastError ?? found.targetMissingError ?? directError;
+      }
+      const response = await requestAntigravityHost(
+        found.host,
+        '/send',
+        { conversationId, title, text },
+        { signal, timeoutMs: 45_000, mutating: true },
+      );
+      return response.result;
+    }
     const sent = await sendAntigravityMessageDirect({
       lsAddress: env.ANTIGRAVITY_LS_ADDRESS,
       csrfToken: env.ANTIGRAVITY_CSRF_TOKEN,
@@ -705,24 +888,11 @@ export async function sendToAntigravity({
   }
   let chosen = hosts[0];
   if (hosts.length > 1) {
-    let foundHost = null;
-    let targetMissingError;
-    let lastError;
-    for (const host of hosts) {
-      try {
-        await requestAntigravityHost(host, '/get', { conversationId }, { signal });
-        foundHost = host;
-        break;
-      } catch (error) {
-        throwIfStopped(signal);
-        if (error.reason === 'target_unavailable') targetMissingError = error;
-        else lastError = error;
-      }
+    const found = await getFromHostGroups(groupHostsByLsKey(hosts), conversationId, signal);
+    if (!found.host) {
+      throw found.lastError ?? found.targetMissingError ?? failure('No registered Antigravity host could verify the selected conversation.', 'route_unavailable');
     }
-    if (!foundHost) {
-      throw targetMissingError ?? lastError ?? failure('No registered Antigravity host could verify the selected conversation.', 'route_unavailable');
-    }
-    chosen = foundHost;
+    chosen = found.host;
   }
   const response = await requestAntigravityHost(
     chosen,

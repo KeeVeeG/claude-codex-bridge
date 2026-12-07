@@ -3,16 +3,45 @@
 // Reads ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN from the environment (never
 // persisting them to disk), publishes an ephemeral TLS 1.2 PSK endpoint into stateDir,
 // and cleans up its registration on SIGINT, SIGTERM, or stdin EOF (--exit-on-stdin-close).
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { debuglog } from 'node:util';
 import { isMainModule } from '../lib/entry-point.mjs';
 import { defaultStateDir } from '../lib/store.mjs';
 import { startAntigravityHostServer } from '../lib/antigravity-host.mjs';
+
+const MAX_CONFIG_BYTES = 65_536;
+const STAGED_MCP_CONFIG_URL = new URL('../config/mcp-source.json', import.meta.url);
+const PINNED_SIDECAR_KEYS = ['MULTI_AGENT_BRIDGE_STATE_DIR', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN'];
+
+function readPinnedSidecarEnv(configUrl = STAGED_MCP_CONFIG_URL) {
+  const pinned = {};
+  try {
+    const file = configUrl instanceof URL ? fileURLToPath(configUrl) : String(configUrl);
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_CONFIG_BYTES) return pinned;
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    const serverEnv = parsed?.mcpServers?.['multi-agent-bridge']?.env;
+    if (!serverEnv || typeof serverEnv !== 'object' || Array.isArray(serverEnv)) return pinned;
+    for (const key of PINNED_SIDECAR_KEYS) {
+      const value = serverEnv[key];
+      if (typeof value === 'string' && value.trim() && path.isAbsolute(value) && !value.includes('${')) {
+        pinned[key] = value;
+      }
+    }
+  } catch {
+    // Missing or unreadable staged config falls back to ambient environment defaults.
+  }
+  return pinned;
+}
 
 export async function runAntigravityHostSidecar({
   env = process.env,
   argv = process.argv.slice(2),
   stdin = process.stdin,
   stderr = process.stderr,
+  configUrl = STAGED_MCP_CONFIG_URL,
 } = {}) {
   if (debuglog('child_process').enabled) {
     stderr.write('Antigravity bridge host did not start: disable NODE_DEBUG child_process tracing.\n');
@@ -25,14 +54,20 @@ export async function runAntigravityHostSidecar({
     return 1;
   }
 
+  const effectiveEnv = { ...env };
+  const pinned = readPinnedSidecarEnv(configUrl);
+  for (const key of PINNED_SIDECAR_KEYS) {
+    if (!effectiveEnv[key] && pinned[key]) effectiveEnv[key] = pinned[key];
+  }
+
   let host;
   try {
-    const stateDir = defaultStateDir({ env });
+    const stateDir = defaultStateDir({ env: effectiveEnv });
     host = await startAntigravityHostServer({
       stateDir,
       lsAddress,
       csrfToken,
-      env,
+      env: effectiveEnv,
       unref: false,
     });
   } catch (error) {

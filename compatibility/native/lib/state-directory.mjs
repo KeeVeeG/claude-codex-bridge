@@ -34,7 +34,45 @@ function inspectDirectory(directory) {
 }
 
 function sameDirectory(a, b) {
-  return a.directory === b.directory || (a.identity && b.identity && sameIdentity(a.identity, b.identity));
+  if (a.identity && b.identity && sameIdentity(a.identity, b.identity)) return true;
+  return process.platform === 'win32'
+    ? a.directory.toLowerCase() === b.directory.toLowerCase()
+    : a.directory === b.directory;
+}
+
+function splitExistingAncestor(target) {
+  let current = path.resolve(target);
+  const tail = [];
+  for (;;) {
+    const stat = lstat(current);
+    if (stat) {
+      return { ancestor: inspectDirectory(current), tail: tail.reverse() };
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return { ancestor: { directory: current }, tail: tail.reverse() };
+    }
+    tail.push(path.basename(current));
+    current = parent;
+  }
+}
+
+function sameLogicalPath(a, b) {
+  const infoA = splitExistingAncestor(a);
+  const infoB = splitExistingAncestor(b);
+  if (infoA.tail.length !== infoB.tail.length) return false;
+  if (!sameDirectory(infoA.ancestor, infoB.ancestor)) return false;
+  return infoA.tail.every((segment, index) => (
+    process.platform === 'win32'
+      ? segment.toLowerCase() === infoB.tail[index].toLowerCase()
+      : segment === infoB.tail[index]
+  ));
+}
+
+function pinKey(directory) {
+  const { ancestor, tail } = splitExistingAncestor(directory);
+  const canonical = tail.length ? path.join(ancestor.directory, ...tail) : ancestor.directory;
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
 
 /** Resolve an explicit root (including any junction) before handing it to state readers and writers. */
@@ -58,19 +96,25 @@ function verifyLegacyPeers(live, peers) {
 // through such a pin: if it disappears between the check and mkdir of a child, ENOENT is safe.
 export function ensureStateDirectory(directory) {
   const absolute = path.resolve(directory);
-  let root = absolute, pin;
-  while (!(pin = legacyPins.get(root))) {
-    const next = path.dirname(root);
-    if (next === root || !legacyPins.size) { fs.mkdirSync(absolute, { recursive: true, mode: 0o700 }); return; }
-    root = next;
+  if (!legacyPins.size) { fs.mkdirSync(absolute, { recursive: true, mode: 0o700 }); return; }
+  let probe = absolute, pin;
+  for (;;) {
+    let key;
+    try { key = pinKey(probe); } catch { key = process.platform === 'win32' ? probe.toLowerCase() : probe; }
+    pin = legacyPins.get(key);
+    if (pin) break;
+    const next = path.dirname(probe);
+    if (next === probe) { fs.mkdirSync(absolute, { recursive: true, mode: 0o700 }); return; }
+    probe = next;
   }
+  const root = pin.root;
   const verify = () => {
     const live = inspectDirectory(root);
     if (!live.identity || !sameIdentity(live.identity, pin.identity) || !verifyLegacyPeers(live, pin.peers)) throw movedPin();
   };
   verify();
   let current = root;
-  for (const component of path.relative(root, absolute).split(path.sep).filter(Boolean)) {
+  for (const component of path.relative(probe, absolute).split(path.sep).filter(Boolean)) {
     current = path.join(current, component);
     try { fs.mkdirSync(current, { mode: 0o700 }); }
     catch (e) { if (e.code !== 'EEXIST' || !fs.lstatSync(current).isDirectory()) throw e; }
@@ -92,31 +136,28 @@ export function defaultStateDir({ homeDir = os.homedir(), env = process.env } = 
   try {
     const selected = inspectDirectory(configured);
     // A 1.0.x process can still rename the old default behind an explicit pin. A missing
-    // pin is never permission to recreate that ledger. Compare the parent identity for a
-    // missing Windows case alias, not a Unicode-folded absolute path.
-    const matchedLegacy = sources.find(source => {
-      const legacyName = path.basename(source);
-      return configured === source || selected.directory === source || (!selected.identity && process.platform === 'win32' &&
-        /^[a-z-]+$/i.test(path.basename(configured)) && path.basename(configured).toLowerCase() === legacyName &&
-        sameDirectory(inspectDirectory(path.dirname(configured)), inspectDirectory(path.dirname(source))));
-    });
+    // pin is never permission to recreate that ledger. Compare deepest existing ancestors
+    // by identity and trailing segments case-insensitively on Windows.
+    const matchedLegacy = sources.find(source => sameLogicalPath(configured, source));
     if (matchedLegacy) {
       if (!selected.identity) throw failure(`The pinned previous state directory (~/.local/share/${path.basename(matchedLegacy)}) is missing; an older bridge may have moved it. Do not recreate it or repeat a message. ${stoppedWriters} Check the current default and configure all apps to use the directory containing the original receipts.`, 'state_unavailable');
       const peers = [destination, ...sources.filter(source => source !== matchedLegacy)];
-      const remembered = legacyPins.get(selected.directory);
+      const key = pinKey(selected.directory);
+      const remembered = legacyPins.get(key);
       if ((remembered && !sameIdentity(remembered.identity, selected.identity)) || (!remembered && legacyPins.size >= 64)) throw movedPin();
-      legacyPins.set(selected.directory, { identity: selected.identity, peers });
+      legacyPins.set(key, { root: selected.directory, identity: selected.identity, peers });
       if (!verifyLegacyPeers(selected, peers)) throw failure(`The old and current state directories are separate. Do not resend. ${stoppedWriters} Reconcile their receipts before selecting either copy.`, 'state_unavailable');
     }
+    const targetsDestination = sameLogicalPath(configured, destination);
     for (const oldVariable of oldVariables) {
       if (env[oldVariable]) {
-        const oldOverride = inspectDirectory(path.resolve(env[oldVariable]));
-        if (!sameDirectory(oldOverride, selected)) {
-          throw failure(`The old state setting (${oldVariable}) points away from the ${configured === destination ? 'current default' : 'selected state directory'}. ${stoppedWriters} Set ${currentVariable} to the authoritative real directory in all apps. Do not retry deliveries until you have checked that ledger.`, 'state_unavailable');
+        const oldPath = path.resolve(env[oldVariable]);
+        if (!sameLogicalPath(oldPath, configured)) {
+          throw failure(`The old state setting (${oldVariable}) points away from the ${targetsDestination ? 'current default' : 'selected state directory'}. ${stoppedWriters} Set ${currentVariable} to the authoritative real directory in all apps. Do not retry deliveries until you have checked that ledger.`, 'state_unavailable');
         }
       }
     }
-    if (configured !== destination) {
+    if (!targetsDestination) {
       let normal;
       try { normal = inspectDirectory(destination); } catch { /* No known alias; honor the explicit override. */ }
       if (!normal || !sameDirectory(selected, normal)) return selected.directory;

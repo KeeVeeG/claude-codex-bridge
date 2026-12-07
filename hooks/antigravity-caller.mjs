@@ -92,7 +92,8 @@ export async function runAntigravityCallerHook({
       if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
         const conversationId = payload.conversationId ?? payload.conversation_id;
         if (typeof conversationId === 'string' && conversationId.trim()) {
-          const event = payload.hookEventName ?? payload.hook_event_name ?? payload.event ?? 'PreInvocation';
+          const rawEvent = payload.hookEventName ?? payload.hook_event_name ?? payload.event ?? 'PreInvocation';
+          const event = typeof rawEvent === 'string' && rawEvent.trim() ? rawEvent.trim() : 'PreInvocation';
           const cwd = typeof payload.cwd === 'string' ? payload.cwd : undefined;
           const toolCall = (payload.toolCall && typeof payload.toolCall === 'object' && !Array.isArray(payload.toolCall))
             ? payload.toolCall
@@ -103,7 +104,10 @@ export async function runAntigravityCallerHook({
           const toolName = toolCall?.name ?? payload.toolName ?? payload.tool_name;
           const rawArgs = toolCall?.args ?? toolCall?.arguments ?? payload.toolInput ?? payload.tool_input;
           const parsedArgs = parseArgs(rawArgs);
-          const argsHash = parsedArgs !== undefined ? hashAntigravityArgs(parsedArgs) : undefined;
+          const isEmptyRawArgs = rawArgs === undefined || rawArgs === null || (typeof rawArgs === 'string' && !rawArgs.trim());
+          const argsHash = parsedArgs !== undefined
+            ? hashAntigravityArgs(parsedArgs)
+            : (event === 'PreToolUse' && isEmptyRawArgs ? hashAntigravityArgs({}) : undefined);
           const stateDir = resolveHookStateDir(env, configUrl);
           recordAntigravityCaller({
             stateDir,
@@ -112,7 +116,7 @@ export async function runAntigravityCallerHook({
             toolName: typeof toolName === 'string' ? toolName : undefined,
             argsHash,
             cwd,
-            event: typeof event === 'string' ? event : 'PreInvocation',
+            event,
             now,
           });
         }

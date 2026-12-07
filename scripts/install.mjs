@@ -52,7 +52,9 @@ export const CLAUDE_SEND_PERMISSION = `${TOOL_PREFIX}__send`;
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const runtimeFiles = NATIVE_RUNTIME_FILES;
 export { runtimeFiles as RUNTIME_FILES };
-const antigravityCopiedFiles = COMMON_RUNTIME_FILES.filter(relative => !['.codex-plugin/plugin.json', '.claude-plugin/plugin.json', 'package.json'].includes(relative));
+const antigravityCopiedFiles = COMMON_RUNTIME_FILES.filter(relative => ![
+  '.codex-plugin/plugin.json', '.claude-plugin/plugin.json', 'package.json', 'hooks/hooks.json', 'hooks/receive.js',
+].includes(relative));
 const antigravityRuntimeFiles = ['plugin.json', 'mcp_config.json', 'hooks.json', 'config/plugin-source.json', 'config/mcp-source.json', 'package.json', ...antigravityCopiedFiles];
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const jsonText = value => `${JSON.stringify(value, null, 2)}\n`;
@@ -161,7 +163,9 @@ function antigravityStageComparator(directory) {
   };
 }
 function pruneAntigravityBackups(prepared, homeDir) {
+  const geminiDir = path.resolve(homeDir, '.gemini');
   const pluginsDir = path.join(antigravityConfigDir(homeDir), 'plugins');
+  refuseLink(geminiDir);
   refuseLink(antigravityConfigDir(homeDir));
   refuseLink(pluginsDir);
   const backups = fs.readdirSync(pluginsDir, { withFileTypes: true }).filter(entry => entry.isDirectory() && !entry.isSymbolicLink() &&
@@ -333,6 +337,7 @@ function permissionRuleMatches(rule, toolName) {
 // ledger's offline copy-and-pin recovery cannot clear them. Name the exact folder and the installer's own step instead.
 // A failure inside the callback is not a lock failure and passes through unchanged. The guard is never broken here.
 function withInstallerLock(directory, guarded, callback) {
+  refuseLink(directory);
   let entered = false;
   try { return withStateLock(directory, () => { entered = true; return callback(); }); }
   catch (error) {
@@ -382,7 +387,7 @@ export function grantClaudeSendPermission({ homeDir = os.homedir(), env = proces
   return preview ? plan() : withInstallerLock(lockDirectory, settingsPath, plan);
 }
 
-function mapLegacyPermissionRule(rule, field) {
+function mapLegacyPermissionRule(rule) {
   if (typeof rule !== 'string') return null;
   const legacy = LEGACY_RELEASES.find(entry => rule === entry.prefix || rule.startsWith(`${entry.prefix}__`));
   if (!legacy) return null;
@@ -393,18 +398,19 @@ function mapLegacyPermissionRule(rule, field) {
   const [, tool, argsSuffix = ''] = match;
   let mapped = tool;
   if (tool === 'send_to_codex') mapped = 'send';
-  else if (tool === 'send_to_claude') mapped = field === 'allow' ? null : 'send';
+  else if (tool === 'send_to_claude') mapped = null;
   else if (tool === 'list_codex_threads' || tool === 'list_claude_sessions') mapped = 'list_conversations';
   return { legacy, next: mapped ? `${TOOL_PREFIX}__${mapped}${argsSuffix}` : null };
 }
 
 /** Migrate user choices before applying the normal narrow send grant. */
-function migrateClaudeSettings({ homeDir, env, log, keepLegacyPlugins, retired }) {
+function migrateClaudeSettings({ homeDir, env, log, keepLegacyPlugins, retired, saveBackup = true }) {
   const configDir = path.resolve(env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude'));
   const filename = path.join(configDir, 'settings.json');
   if (!fs.existsSync(filename)) return;
   withInstallerLock(path.join(configDir, `.${PLUGIN_NAME}-permissions-lock`), filename, () => {
     const previous = readRawIfPresent(filename);
+    if (previous === null) return;
     const settings = JSON.parse(previous.replace(/^\uFEFF/, ''));
     if (!object(settings)) throw new Error('Claude settings.json must contain an object. No migration was made.');
     let changed = false;
@@ -415,7 +421,7 @@ function migrateClaudeSettings({ homeDir, env, log, keepLegacyPlugins, retired }
       const emitted = new Set();
       const updated = [];
       for (const rule of rules) {
-        const mapped = mapLegacyPermissionRule(rule, field);
+        const mapped = mapLegacyPermissionRule(rule);
         if (!mapped) {
           if (!emitted.has(rule)) { updated.push(rule); emitted.add(rule); }
           continue;
@@ -444,7 +450,7 @@ function migrateClaudeSettings({ homeDir, env, log, keepLegacyPlugins, retired }
       }
     }
     if (!changed) return;
-    const backup = writeJsonAtomic(filename, settings, { expectedPrevious: previous, label: 'Claude settings' });
+    const backup = writeJsonAtomic(filename, settings, { expectedPrevious: previous, label: 'Claude settings', saveBackup });
     log(`Migrated Claude bridge permission rules and enabled-plugin entries in ${filename}`);
     if (backup) log(`Previous Claude settings backup: ${backup}`);
   });
@@ -675,7 +681,7 @@ const pluginSelector = entry => entry.id || entry.pluginId || (entry.name?.inclu
 
 /** Retire verified user registrations from 0.x and 1.x releases only. An unknown source, scope, or dependent keeps its registration. */
 export function migrateLegacyInstallation({ homeDir = os.homedir(), env = process.env,
-  execute = run, log = console.log, claude = true, codex = true, onPending = () => {} } = {}) {
+  execute = run, log = console.log, claude = true, codex = true, saveSettingsBackup = true, onPending = () => {} } = {}) {
   checkEnvironment(env);
   if (!claude && !codex) return;
   for (const app of ['claude', 'codex']) if (app === 'claude' ? claude : codex) execute(app, ['--version']);
@@ -756,6 +762,7 @@ export function migrateLegacyInstallation({ homeDir = os.homedir(), env = proces
       const personal = personalByPlugin.get(legacy.plugin);
       const official = officialByMarket.get(market);
       if (!(personal && market === personal || official && official.legacy.plugin === legacy.plugin)) {
+        if (market) retainedMarkets.add(market);
         pending = true;
         continue;
       }
@@ -790,7 +797,7 @@ export function migrateLegacyInstallation({ homeDir = os.homedir(), env = proces
     const keepLegacyPlugins = new Set(LEGACY_RELEASES
       .filter(legacy => retainedLegacyPlugins.has(legacy.plugin) || !retiredPlugins.has(legacy.plugin))
       .map(legacy => legacy.plugin));
-    migrateClaudeSettings({ homeDir, env, log, keepLegacyPlugins, retired });
+    migrateClaudeSettings({ homeDir, env, log, keepLegacyPlugins, retired, saveBackup: saveSettingsBackup });
   }
   if (pending) { onPending(); log('Legacy cleanup is incomplete. Unverified registrations or other scopes were preserved; review them in the owning application.'); }
   // Legacy releases may have unmarked directories. Removing registrations does not prove ownership of source or backups.
@@ -828,6 +835,31 @@ function checkedSource(root, relative) {
   return filename;
 }
 
+function assertSidecarDirectoryOwned(sidecarDir) {
+  if (!fs.existsSync(sidecarDir)) return;
+  const stat = fs.lstatSync(sidecarDir);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    throw new Error('The Antigravity sidecar directory is not installer-owned. Preserve it elsewhere before installing.');
+  }
+  const entries = fs.readdirSync(sidecarDir, { withFileTypes: true });
+  if (entries.length === 0) return;
+  const markerPath = path.join(sidecarDir, stageMarker);
+  const ownedEntries = entries.every(entry => {
+    if (entry.isSymbolicLink()) return false;
+    if (entry.name === 'sidecar.json' || entry.name === stageMarker) return entry.isFile();
+    if (entry.name === backupFolder) return entry.isDirectory();
+    return false;
+  });
+  if (!ownedEntries || readRawIfPresent(markerPath) !== markerText) {
+    throw new Error('The Antigravity sidecar directory is not installer-owned. Preserve it elsewhere before installing.');
+  }
+}
+
+function combineRollbackErrors(failures) {
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new Error(failures.map(error => error.message).join(' '));
+}
+
 function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, build }) {
   const geminiDir = path.resolve(homeDir, '.gemini');
   const configDir = antigravityConfigDir(homeDir);
@@ -836,8 +868,13 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
   const sidecarsDir = path.join(configDir, 'sidecars');
   const sidecarDir = path.join(sidecarsDir, ANTIGRAVITY_SIDECAR_ID);
   const sidecarPath = path.join(sidecarDir, 'sidecar.json');
+  const sidecarMarkerPath = path.join(sidecarDir, stageMarker);
   // Never read, write, or touch ~/.gemini/config/config.json or user_config.json.
-  for (const target of [geminiDir, configDir, agPluginsDir, agDestination, sidecarsDir, sidecarDir, sidecarPath]) refuseLink(target);
+  for (const target of [geminiDir, configDir, agPluginsDir, agDestination, sidecarsDir, sidecarDir, sidecarPath, sidecarMarkerPath]) refuseLink(target);
+  assertSidecarDirectoryOwned(sidecarDir);
+  const sidecarDirExisted = fs.existsSync(sidecarDir);
+  const priorSidecar = readRawIfPresent(sidecarPath);
+  const priorSidecarMarker = readRawIfPresent(sidecarMarkerPath);
   const sources = antigravityCopiedFiles.map(relative => ({ relative, filename: checkedSource(root, relative) }));
   fs.mkdirSync(agPluginsDir, { recursive: true, mode: 0o700 });
   if (!contained(agPluginsDir, agDestination) || samePath(agDestination, root) || (fs.existsSync(agDestination) && contained(fs.realpathSync(agDestination), root))) {
@@ -910,10 +947,7 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
       fs.rmSync(agTemporary, { recursive: true, force: true });
     }
   }
-  const sidecarConfig = antigravitySidecarConfig({ installRoot: agDestination });
-  const sidecarText = jsonText(sidecarConfig);
-  const priorSidecar = readRawIfPresent(sidecarPath);
-  let sidecarBackup = null, sidecarPublished = false;
+  let sidecarBackup = null, sidecarPublished = false, sidecarMarkerCreated = false, sidecarText = null;
   const undoAgStage = () => {
     if (!antigravityUnchangedStage(agDestination)) throw new Error('The installed Antigravity stage changed; it was not overwritten during rollback.');
     renameDirectoryWithRetry(agDestination, agTemporary);
@@ -921,32 +955,53 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
     fs.rmSync(agTemporary, { recursive: true });
   };
   const undoSidecar = () => {
-    if (!sidecarPublished) return;
-    const current = readRawIfPresent(sidecarPath);
-    if (current === priorSidecar) return;
-    if (current === sidecarText) {
-      if (priorSidecar === null) fs.unlinkSync(sidecarPath);
-      else writeTextAtomic(sidecarPath, priorSidecar, { expectedPrevious: current, label: 'Antigravity sidecar configuration', saveBackup: false });
-    } else if (current === null) {
-      if (priorSidecar !== null) throw new Error('The prior Antigravity sidecar configuration was removed externally and could not be restored.');
-    } else {
-      throw new Error('The Antigravity sidecar configuration changed externally and was preserved.');
+    if (sidecarPublished) {
+      refuseLink(sidecarPath);
+      const current = readRawIfPresent(sidecarPath);
+      if (current !== priorSidecar) {
+        if (current === sidecarText) {
+          if (priorSidecar === null) fs.unlinkSync(sidecarPath);
+          else writeTextAtomic(sidecarPath, priorSidecar, { expectedPrevious: current, label: 'Antigravity sidecar configuration', saveBackup: false });
+        } else if (current === null) {
+          if (priorSidecar !== null) throw new Error('The prior Antigravity sidecar configuration was removed externally and could not be restored.');
+        } else {
+          throw new Error('The Antigravity sidecar configuration changed externally and was preserved.');
+        }
+      }
+    }
+    if (sidecarMarkerCreated && priorSidecarMarker === null) {
+      refuseLink(sidecarMarkerPath);
+      if (readRawIfPresent(sidecarMarkerPath) === markerText) {
+        try { fs.unlinkSync(sidecarMarkerPath); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+      }
+    }
+    if (!sidecarDirExisted) {
+      try { fs.rmdirSync(sidecarDir); } catch { /* Leave non-empty or already removed directory alone. */ }
     }
   };
   const undo = () => {
     const failures = [];
     for (const step of [undoSidecar, undoAgStage]) { try { step(); } catch (error) { failures.push(error); } }
-    if (failures.length) throw failures[0];
+    combineRollbackErrors(failures);
   };
   try {
+    const sidecarConfig = antigravitySidecarConfig({ installRoot: agDestination });
+    sidecarText = jsonText(sidecarConfig);
+    fs.mkdirSync(sidecarDir, { recursive: true, mode: 0o700 });
+    refuseLink(sidecarDir);
+    refuseLink(sidecarMarkerPath);
+    if (priorSidecarMarker === null) {
+      fs.writeFileSync(sidecarMarkerPath, markerText, { flag: 'wx', mode: 0o600 });
+      sidecarMarkerCreated = true;
+    }
     sidecarBackup = writeJsonAtomic(sidecarPath, sidecarConfig, {
       expectedPrevious: priorSidecar,
       label: 'Antigravity sidecar configuration',
       onPublished: () => { sidecarPublished = true; },
     });
   } catch (error) {
-    try { undo(); } catch {
-      throw new Error(`${error.message} Rollback could not finish. Inspect ${agDestination}${agBackupDirectory ? ` and its preserved predecessor ${agBackupDirectory}` : ''} and ${sidecarPath} before retrying.`);
+    try { undo(); } catch (rollbackError) {
+      throw new Error(`${error.message} Rollback could not finish. Inspect ${agDestination}${agBackupDirectory ? ` and its preserved predecessor ${agBackupDirectory}` : ''} and ${sidecarPath} before retrying. ${rollbackError.message}`);
     }
     throw error;
   }
@@ -1119,7 +1174,7 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
     undoPrimary = whileVacant => {
       const failures = [];
       for (const step of [undoCatalog, () => undoStage(whileVacant)]) { try { step(); } catch (error) { failures.push(error); } }
-      if (failures.length) throw failures[0];
+      combineRollbackErrors(failures);
     };
     try { if (codex) {
       withInstallerLock(lockDirectory, marketplacePath, () => {
@@ -1157,7 +1212,7 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
     const failures = [];
     if (agPrepared) { try { agPrepared.undo(); } catch (error) { failures.push(error); } }
     if (hasPrimary) { try { undoPrimary(whileVacant); } catch (error) { failures.push(error); } }
-    if (failures.length) throw failures[0];
+    combineRollbackErrors(failures);
   };
 
   return {
@@ -1268,7 +1323,7 @@ function checkCodexCache({ homeDir, env, marketplaceName, stagedCopy, preflight 
 }
 
 function disabledUpdate(id) {
-  return new Error(`Codex has ${id} turned off. Its update command would turn it on, so the installer did not update it. To keep it off, leave this Codex installation alone; use --claude to update Claude only. When you want to use it again, turn it on in Codex and rerun the installer.`);
+  return new Error(`Codex has ${id} turned off. Its update command would turn it on, so the installer did not update it. To keep it off, leave this Codex installation alone; use --claude or --antigravity to update other clients alone. When you want to use it again, turn it on in Codex and rerun the installer.`);
 }
 const CLAUDE_SELECTOR = `${PLUGIN_NAME}@${CLAUDE_MARKETPLACE}`;
 const ownClaudeEntry = entry => (entry.id === CLAUDE_SELECTOR || entry.name === CLAUDE_SELECTOR ||
@@ -1410,6 +1465,7 @@ export function installApplications(prepared, { execute = run, homeDir = os.home
     if (!installed) undoNew.push(remove);
     log(`Claude plugin ${installed ? 'updated' : 'installed'}.`);
     const granted = grantPermission({ homeDir, env });
+    if (granted.backup) prepared.settingsBackup = granted.backup;
     log(granted.added ? `Allowed Claude outbound bridge tool: ${granted.rule}` : `Claude outbound bridge tool was already allowed: ${granted.rule}`);
     if (granted.backup) log(`Previous Claude settings backup: ${granted.backup}`);
   }
@@ -1431,6 +1487,13 @@ export async function main(args = process.argv.slice(2), { homeDir = os.homedir(
     claude: target === '--all' || target === '--claude',
     antigravity: target === '--antigravity' || (target === '--all' && hasAntigravityConfigDir(homeDir)),
   };
+  // Read-only preflight before creating any lock directory (so a failed --antigravity preflight never creates ~/.gemini/config).
+  const preflightBundle = checkManifests(projectRoot, { checkNative: false, allowConfiguredSource: true });
+  if (env.MULTI_AGENT_BRIDGE_SSH_HOST !== undefined) validateSshHostAlias(env.MULTI_AGENT_BRIDGE_SSH_HOST);
+  const preflightSupplied = preflightBundle.mcp.mcpServers[PLUGIN_NAME].env;
+  const preflightSourceConfig = preflightBundle.native && preflightSupplied?.MULTI_AGENT_BRIDGE_INSTALL_ROOT ? {} : { ...(preflightSupplied ?? {}) };
+  delete preflightSourceConfig.MULTI_AGENT_BRIDGE_CLIENT;
+  defaultStateDir({ homeDir, env: { ...preflightSourceConfig, ...env }, log: () => {} });
   const runLocked = () => installSelected(args, { homeDir, env, execute, log, selection });
   const runWithAntigravityLock = () => {
     if (!selection.antigravity) return runLocked();
@@ -1554,13 +1617,17 @@ function installSelected(args, { homeDir, env, execute, log, selection }) {
       try { prepared.undo(serveRetained); } catch (e) { failures.push(e); }
       for (const restore of pending) refreshFromStage(restore);
       const versions = rollbackVersions({ prior, prepared, homeDir, env, execute });
-      if (failures.length) throw new Error(`${error.message} Rollback could not finish. Inspect ${prepared.destination}${prepared.backupDirectory ? ` and its preserved predecessor ${prepared.backupDirectory}` : ''} and the selected registrations before retrying. ${failures.map(e => e.message).join(' ')}${versions}`);
+      const inspectParts = [];
+      if (prepared.destination) inspectParts.push(`${prepared.destination}${prepared.backupDirectory ? ` and its preserved predecessor ${prepared.backupDirectory}` : ''}`);
+      if (prepared.antigravityDestination) inspectParts.push(`${prepared.antigravityDestination}${prepared.antigravityBackupDirectory ? ` and its preserved predecessor ${prepared.antigravityBackupDirectory}` : ''}`);
+      if (prepared.antigravitySidecarPath) inspectParts.push(prepared.antigravitySidecarPath);
+      if (failures.length) throw new Error(`${error.message} Rollback could not finish. Inspect ${inspectParts.join(', ')} and the selected registrations before retrying. ${failures.map(e => e.message).join(' ')}${versions}`);
       if (versions) throw new Error(`${error.message}${versions}`);
       throw error;
     }
     // Cut over only after the replacement works. A cleanup failure is not a failed installation.
     try {
-      migrateLegacyInstallation({ homeDir, env, execute, log, claude: prepared.claude, codex: prepared.codex, onPending: () => { prepared.cleanupPending = true; } });
+      migrateLegacyInstallation({ homeDir, env, execute, log, claude: prepared.claude, codex: prepared.codex, saveSettingsBackup: !prepared.settingsBackup, onPending: () => { prepared.cleanupPending = true; } });
       if (prepared.codex) withInstallerLock(path.join(path.dirname(prepared.marketplacePath), `.${PLUGIN_NAME}-marketplace-lock`), prepared.marketplacePath, () => {
         const previous = readRawIfPresent(prepared.marketplacePath), catalog = JSON.parse(previous.replace(/^\uFEFF/, ''));
         const removed = [];
@@ -1586,7 +1653,7 @@ function installSelected(args, { homeDir, env, execute, log, selection }) {
   }
   if (prepared.claude) log('In Claude CLI, run /reload-plugins and check /mcp. If it warns that the conversation would be re-read, the reload is held: run /reload-plugins --force. In Claude Desktop, fully quit and reopen the app when convenient so its MCP process loads this version.');
   if (prepared.codex) log('Fully quit Codex Desktop, not only its window, and reopen it: until then new tasks still start the old version. Restart terminal Codex sessions when convenient to load updated tools.');
-  if (prepared.antigravity) log('Restart Antigravity (or reload its plugins/MCP connection) to load Multi-Agent Bridge from ~/.gemini/config/plugins/multi-agent-bridge. Optionally enable the Multi-Agent Bridge Host sidecar in Antigravity Automations so Claude Code and Codex can reach Antigravity even when no Antigravity conversation has an active bridge MCP server.');
+  if (prepared.antigravity) log('Restart Antigravity (App, IDE, or CLI) or reload its plugins/MCP connection to load Multi-Agent Bridge from ~/.gemini/config/plugins/multi-agent-bridge. Optionally enable the Multi-Agent Bridge Host sidecar in Antigravity Automations so Claude Code and Codex can reach Antigravity even when no Antigravity conversation has an active bridge MCP server.');
   log(`Apps were not restarted.${prepared.claude ? ' Only the exact Claude send tool received a user-level allow rule.' : ' Claude tool permissions were not changed.'}`);
   finishCleanup(prepared, homeDir, env, log);
   return prepared;
