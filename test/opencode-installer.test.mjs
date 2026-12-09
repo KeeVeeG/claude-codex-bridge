@@ -123,9 +123,18 @@ test('opencodeMcpServerEntry produces verified OpenCode v2.5 schema and rejects 
   assert.deepEqual(macEntry.command, ['node', '/Users/alice/.config/opencode/multi-agent-bridge/scripts/mcp.mjs']);
   assert.equal(macEntry.environment.MULTI_AGENT_BRIDGE_CLIENT, 'opencode');
 
-  // Rejects relative paths, template expansions, and secrets
-  assert.throws(() => opencodeMcpServerEntry({ mcpScriptPath: 'scripts/mcp.mjs' }), /absolute/);
-  assert.throws(() => opencodeMcpServerEntry({ mcpScriptPath: '/tmp/${SECRET}/mcp.mjs' }), /absolute/);
+  // Rejects relative paths, UNC paths, Windows drive-relative paths, template expansions, and secrets
+  for (const invalidPath of [
+    'scripts/mcp.mjs',
+    './scripts/mcp.mjs',
+    '\\\\attacker\\share\\mcp.mjs',
+    '//attacker/share/mcp.mjs',
+    '\\foo\\mcp.mjs',
+    'C:foo\\mcp.mjs',
+    '/tmp/${SECRET}/mcp.mjs',
+  ]) {
+    assert.throws(() => opencodeMcpServerEntry({ mcpScriptPath: invalidPath }), /absolute/, `must reject ${invalidPath}`);
+  }
   for (const forbidden of [
     { MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD: 'secret-value' },
     { OPENCODE_SERVER_PASSWORD: 'secret-value' },
@@ -716,5 +725,264 @@ test('OpenCode installer refuses symlinks, unmanaged directories, malformed open
     assert.equal(ocEnv.MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE, path.resolve(customServiceFile));
     assert.equal(ocEnv.MULTI_AGENT_BRIDGE_OPENCODE_USERNAME, 'custom-user');
     assert.equal(ocEnv.MULTI_AGENT_BRIDGE_OPENCODE_BIN, path.resolve(customBin));
+  }
+});
+
+test('Wave 2 security: OPENCODE_CONFIG_DIR fails closed on relative/UNC paths, closes symlink ancestor & lowercase xdg_config_home gaps, rejects UNC service/bin env vars, and defers lock dir creation until preflights succeed', async t => {
+  // 1. Relative and UNC OPENCODE_CONFIG_DIR fail closed and leave ~/.config/opencode untouched (both --opencode and --all)
+  for (const badConfigDir of ['./isolated-oc', '\\\\attacker\\share\\oc', '//attacker/share/oc', '/tmp/${SECRET}/oc']) {
+    const { homeDir } = installerFixture(t);
+    const realDefaultDir = path.join(homeDir, '.config', 'opencode');
+    const realConfigPath = path.join(realDefaultDir, 'opencode.json');
+    fs.mkdirSync(realDefaultDir, { recursive: true });
+    const sentinel = '{"model":"do-not-touch"}\n';
+    fs.writeFileSync(realConfigPath, sentinel);
+
+    await assert.rejects(
+      main(['--opencode'], { homeDir, env: { OPENCODE_CONFIG_DIR: badConfigDir }, log() {}, execute() { assert.fail('must not run CLIs'); } }),
+      /OPENCODE_CONFIG_DIR must be a local absolute path/,
+      `--opencode must fail closed on OPENCODE_CONFIG_DIR=${badConfigDir}`,
+    );
+    await assert.rejects(
+      main(['--all', '--prepare-only'], { homeDir, env: { OPENCODE_CONFIG_DIR: badConfigDir }, log() {}, execute() { assert.fail('must not run CLIs'); } }),
+      /OPENCODE_CONFIG_DIR must be a local absolute path/,
+      `--all must fail closed on OPENCODE_CONFIG_DIR=${badConfigDir}`,
+    );
+    assert.equal(fs.readFileSync(realConfigPath, 'utf8'), sentinel, '~/.config/opencode/opencode.json must remain untouched');
+    assert.equal(fs.existsSync(path.join(realDefaultDir, PLUGIN_NAME)), false);
+  }
+
+  // 2. Lowercase xdg_config_home on Windows (and XDG_CONFIG_HOME on POSIX) pointing to a junction/symlink is refused
+  {
+    const { homeDir } = installerFixture(t);
+    const outsideTarget = path.join(homeDir, 'outside-xdg-target');
+    const linkedXdg = path.join(homeDir, 'linked-xdg');
+    fs.mkdirSync(outsideTarget, { recursive: true });
+    fs.symlinkSync(outsideTarget, linkedXdg, process.platform === 'win32' ? 'junction' : 'dir');
+    const envKey = process.platform === 'win32' ? 'xdg_config_home' : 'XDG_CONFIG_HOME';
+
+    await assert.rejects(
+      main(['--opencode'], { homeDir, env: { [envKey]: linkedXdg }, log() {}, execute() { assert.fail('must not run CLIs'); } }),
+      /symbolic link/,
+    );
+    assert.deepEqual(fs.readdirSync(outsideTarget), [], 'must never write through symlinked/junctioned XDG_CONFIG_HOME');
+  }
+
+  // 3. Symlinked/junctioned parent directory via OPENCODE_CONFIG_DIR (both inside and outside homeDir) is refused
+  {
+    const { homeDir } = installerFixture(t);
+    const outsideTarget = path.join(homeDir, 'outside-parent-target');
+    const linkedParent = path.join(homeDir, 'linked-parent');
+    fs.mkdirSync(outsideTarget, { recursive: true });
+    fs.symlinkSync(outsideTarget, linkedParent, process.platform === 'win32' ? 'junction' : 'dir');
+
+    await assert.rejects(
+      main(['--opencode'], {
+        homeDir,
+        env: { OPENCODE_CONFIG_DIR: path.join(linkedParent, 'opencode') },
+        log() {},
+        execute() { assert.fail('must not run CLIs'); },
+      }),
+      /symbolic link/,
+    );
+    assert.deepEqual(fs.readdirSync(outsideTarget), [], 'must never write through symlinked parent under homeDir');
+
+    // Also test linked parent OUTSIDE homeDir (under another sibling fixture dir)
+    const { homeDir: separateHome } = installerFixture(t);
+    await assert.rejects(
+      main(['--opencode'], {
+        homeDir: separateHome,
+        env: { OPENCODE_CONFIG_DIR: path.join(linkedParent, 'opencode') },
+        log() {},
+        execute() { assert.fail('must not run CLIs'); },
+      }),
+      /symbolic link/,
+    );
+    assert.deepEqual(fs.readdirSync(outsideTarget), [], 'must never write through symlinked parent outside homeDir');
+  }
+
+  // 4. UNC and relative MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE / MULTI_AGENT_BRIDGE_OPENCODE_BIN are rejected fail-closed
+  for (const [key, value] of [
+    ['MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE', '\\\\attacker\\share\\service.json'],
+    ['MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE', '//attacker/share/service.json'],
+    ['MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE', './relative/service.json'],
+    ['MULTI_AGENT_BRIDGE_OPENCODE_BIN', '\\\\attacker\\share\\opencode.exe'],
+    ['MULTI_AGENT_BRIDGE_OPENCODE_BIN', '//attacker/share/opencode'],
+    ['MULTI_AGENT_BRIDGE_OPENCODE_BIN', 'relative/opencode'],
+  ]) {
+    const { homeDir } = installerFixture(t);
+    await assert.rejects(
+      main(['--opencode'], { homeDir, env: { [key]: value }, log() {}, execute() { assert.fail('must not run CLIs'); } }),
+      /local absolute path/,
+      `must reject ${key}=${value}`,
+    );
+    assert.equal(fs.existsSync(path.join(homeDir, '.config', 'opencode')), false);
+  }
+
+  // 5. Failed --claude --opencode preflight (e.g. claude --version fails) never creates ~/.config/opencode or fools future --all
+  {
+    const { homeDir } = installerFixture(t);
+    await assert.rejects(
+      main(['--claude', '--opencode'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute(app, argv) {
+          if (app === 'claude' && argv[0] === '--version') throw new Error('claude CLI missing');
+          return '[]';
+        },
+      }),
+      /claude CLI missing/,
+    );
+    assert.equal(fs.existsSync(path.join(homeDir, '.config', 'opencode')), false, 'failed preflight must not create ~/.config/opencode');
+    const allPrepared = await main(['--all', '--prepare-only'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('--prepare-only must not invoke CLIs'); },
+    });
+    assert.equal(allPrepared.opencode, false, 'failed --claude --opencode preflight must not fool future --all auto-detection');
+  }
+});
+
+test('Wave 2 JSONC & dual-config handling: commented opencode.json skips cleanly in --all, opencode.jsonc takes precedence over opencode.json, corrupt JSONC fails closed, and disabled: true is preserved', async t => {
+  // 1. Commented opencode.json (with URL // inside string and trailing commas) returns skip-jsonc cleanly without aborting --all
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.config', 'opencode');
+    const jsonPath = path.join(configDir, 'opencode.json');
+    fs.mkdirSync(configDir, { recursive: true });
+    const commentedJson = [
+      '// OpenCode config with comments and trailing commas in opencode.json',
+      '{',
+      '  "model": "anthropic/claude-sonnet-4-5",',
+      '  "mcp": {',
+      '    "servers": {',
+      '      /* preserve remote server whose URL contains // and /* */',
+      '      "remote": { "type": "remote", "url": "https://mcp.example.invalid/a//b/*c*/", },',
+      '    },',
+      '  },',
+      '}',
+      '',
+    ].join('\n');
+    fs.writeFileSync(jsonPath, commentedJson);
+
+    const logs = [];
+    const prepared = await main(['--all', '--prepare-only'], {
+      homeDir,
+      env: {},
+      log: line => logs.push(line),
+      execute() { assert.fail('--prepare-only must not invoke CLIs'); },
+    });
+
+    assert.equal(prepared.opencode, true);
+    assert.equal(prepared.opencodeConfigPath, null);
+    assert.equal(prepared.opencodeConfigSkippedPath, jsonPath);
+    assert.ok(prepared.opencodeManualConfigSnippet);
+    assert.equal(fs.readFileSync(jsonPath, 'utf8'), commentedJson, 'commented opencode.json must remain byte-identical');
+    assert.equal(fs.existsSync(path.join(prepared.opencodeDestination, 'scripts', 'mcp.mjs')), true);
+    assert.equal(fs.existsSync(prepared.opencodeSkillPath), true);
+    assert.equal(fs.existsSync(path.join(prepared.destination, 'package.json')), true, '--all must complete Claude/Codex staging too');
+    assert.ok(logs.join('\n').includes(prepared.opencodeManualConfigSnippet));
+  }
+
+  // 2. Truly corrupt opencode.jsonc (broken syntax or unterminated block comment) fails closed
+  for (const corrupt of ['{ broken', '/* unterminated\n{"model":"x"}', '// array is not an object\n[1, 2,]']) {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.config', 'opencode');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(path.join(configDir, 'opencode.jsonc'), corrupt);
+    await assert.rejects(
+      main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } }),
+      /Cannot read valid JSON/,
+    );
+    assert.equal(fs.existsSync(path.join(configDir, PLUGIN_NAME)), false);
+  }
+
+  // 3. Both opencode.json + commented opencode.jsonc present -> does NOT write shadowed opencode.json; preserves both & emits snippet with precedence note
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.config', 'opencode');
+    const jsonPath = path.join(configDir, 'opencode.json');
+    const jsoncPath = path.join(configDir, 'opencode.jsonc');
+    fs.mkdirSync(configDir, { recursive: true });
+    const rawJson = JSON.stringify({ model: 'from-json', mcp: { servers: {} } }, null, 2) + '\n';
+    const rawJsonc = '// Higher precedence JSONC\n{\n  "model": "from-jsonc",\n}\n';
+    fs.writeFileSync(jsonPath, rawJson);
+    fs.writeFileSync(jsoncPath, rawJsonc);
+
+    const logs = [];
+    const prepared = await main(['--opencode'], {
+      homeDir,
+      env: {},
+      log: line => logs.push(line),
+      execute() { assert.fail('--opencode must not invoke CLIs'); },
+    });
+
+    assert.equal(prepared.opencodeConfigPath, null);
+    assert.equal(prepared.opencodeConfigSkippedPath, jsoncPath);
+    assert.equal(prepared.opencodeConfigShadowedPath, jsonPath);
+    assert.equal(fs.readFileSync(jsonPath, 'utf8'), rawJson, 'shadowed opencode.json must NOT be silently modified');
+    assert.equal(fs.readFileSync(jsoncPath, 'utf8'), rawJsonc, 'commented opencode.jsonc must remain untouched');
+    const output = logs.join('\n');
+    assert.match(output, /higher precedence/i);
+    assert.ok(output.includes(prepared.opencodeManualConfigSnippet));
+  }
+
+  // 4. Both opencode.json + strict JSON opencode.jsonc present -> updates higher-precedence opencode.jsonc and warns on stale opencode.json entry
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.config', 'opencode');
+    const jsonPath = path.join(configDir, 'opencode.json');
+    const jsoncPath = path.join(configDir, 'opencode.jsonc');
+    fs.mkdirSync(configDir, { recursive: true });
+    const rawJson = JSON.stringify({
+      model: 'from-json',
+      mcp: { [PLUGIN_NAME]: { type: 'local', command: ['node', '/stale/mcp.mjs'] } },
+    }, null, 2) + '\n';
+    const rawJsonc = JSON.stringify({ model: 'from-jsonc' }, null, 2) + '\n';
+    fs.writeFileSync(jsonPath, rawJson);
+    fs.writeFileSync(jsoncPath, rawJsonc);
+
+    const logs = [];
+    const prepared = await main(['--opencode'], {
+      homeDir,
+      env: {},
+      log: line => logs.push(line),
+      execute() { assert.fail('--opencode must not invoke CLIs'); },
+    });
+
+    assert.equal(prepared.opencodeConfigPath, jsoncPath, 'must update higher-precedence opencode.jsonc');
+    assert.equal(fs.readFileSync(jsonPath, 'utf8'), rawJson, 'lower-precedence opencode.json stays untouched');
+    const updatedJsonc = readJson(jsoncPath);
+    assert.equal(updatedJsonc.model, 'from-jsonc');
+    assert.equal(updatedJsonc.mcp.servers[PLUGIN_NAME].type, 'local');
+    assert.ok(prepared.opencodeConfigWarnings.length >= 1, 'should warn about stale entry in opencode.json');
+    assert.match(logs.join('\n'), /higher precedence/i);
+  }
+
+  // 5. Existing disabled: true (and legacy enabled: false) is preserved on reinstall instead of re-enabling
+  for (const [label, initialMcp] of [
+    ['v2 disabled: true', { servers: { [PLUGIN_NAME]: { type: 'local', command: ['node', '/old/mcp.mjs'], disabled: true } } }],
+    ['v2 legacy enabled: false', { servers: { [PLUGIN_NAME]: { type: 'local', command: ['node', '/old/mcp.mjs'], enabled: false } } }],
+    ['v1 flat enabled: false', { [PLUGIN_NAME]: { type: 'local', command: ['node', '/old/mcp.mjs'], enabled: false } }],
+  ]) {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.config', 'opencode');
+    const configPath = path.join(configDir, 'opencode.json');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(configPath, JSON.stringify({ model: 'openai/gpt-5', mcp: initialMcp }, null, 2) + '\n');
+
+    await main(['--opencode'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('--opencode must not invoke CLIs'); },
+    });
+
+    const updated = readJson(configPath);
+    assert.equal(updated.mcp.servers[PLUGIN_NAME].disabled, true, `${label}: must preserve disabled: true on reinstall`);
+    assert.equal(Object.hasOwn(updated.mcp.servers[PLUGIN_NAME], 'enabled'), false);
+    assert.equal(Object.hasOwn(updated.mcp, PLUGIN_NAME), false);
   }
 });

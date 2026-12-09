@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { prepareInstallation } from '../scripts/install.mjs';
 import { buildPackages, zipEntries } from '../scripts/package.mjs';
 import { PLUGIN_NAME, PLUGIN_SCHEMA, MCP_SCHEMA, PORTABLE_RUNTIME_FILES, NATIVE_RUNTIME_FILES,
-  checkManifests, compatibilityFiles, syncManifests, validateCanonical } from '../scripts/manifests.mjs';
+  checkManifests, compatibilityFiles, opencodeMcpServerEntry, syncManifests, validateCanonical } from '../scripts/manifests.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const work = path.join(root, 'work');
@@ -586,4 +586,24 @@ test('the native archive installer stages an OpenCode runtime, skill, and openco
     probeInitialize(process.execPath, ocServer.command.slice(1), { cwd: directory, env: { ...env, ...ocServer.environment } }),
     built.version,
   );
+});
+
+test('opencodeMcpServerEntry accepts POSIX/Windows local absolute paths and rejects UNC or Windows drive-relative paths', () => {
+  assert.deepEqual(
+    opencodeMcpServerEntry({ mcpScriptPath: '/opt/bridge/scripts/mcp.mjs' }).command,
+    ['node', '/opt/bridge/scripts/mcp.mjs'],
+  );
+  assert.deepEqual(
+    opencodeMcpServerEntry({ mcpScriptPath: 'C:\\Bridge\\scripts\\mcp.mjs' }).command,
+    ['node', 'C:/Bridge/scripts/mcp.mjs'],
+  );
+  for (const invalid of [
+    '\\\\attacker\\share\\mcp.mjs',
+    '//attacker/share/mcp.mjs',
+    '\\foo\\mcp.mjs',
+    'C:foo\\mcp.mjs',
+    'scripts/mcp.mjs',
+  ]) {
+    assert.throws(() => opencodeMcpServerEntry({ mcpScriptPath: invalid }), /local absolute/, `must reject ${invalid}`);
+  }
 });

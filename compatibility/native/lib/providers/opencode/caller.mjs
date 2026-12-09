@@ -66,7 +66,7 @@ export async function resolveOpenCodeCaller({
   fallbackToOsHome,
 } = {}) {
   throwIfStopped(signal);
-  const trustedClient = opencodeClient === true || env?.MULTI_AGENT_BRIDGE_CLIENT === 'opencode';
+  const trustedClient = opencodeClient === true || readEnv(env, 'MULTI_AGENT_BRIDGE_CLIENT', platform) === 'opencode';
   const hasMeta = hasOpenCodeCallerMetadata(metadata);
 
   if (!trustedClient && !hasMeta) {

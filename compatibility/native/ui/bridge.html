@@ -206,7 +206,7 @@
     }),
   });
   const state = { chats: new Map(), providers: new Map([['claude', LEGACY_CLAUDE_PROVIDER]]), defaultApp: 'claude', providerFilter: 'all',
-    catalogCursor: null, catalogWarnings: [], catalogSignature: '', catalogLoading: false,
+    catalogCursor: null, pendingCursorApps: null, catalogWarnings: [], catalogSignature: '', catalogLoading: false,
     selected: null, tab: 'contacted', query: '', owner: null, ready: false, ownerChanged: false, stopped: false,
     drafts: new Map(), revisions: new Map(), histories: new Map(), sends: new Map(), refusals: new Map(), outbox: new Map(),
     contacted: new Set(), noticeRetries: new Set(), refreshing: false };
@@ -453,8 +453,11 @@
       state.historyOrder = order;
       for (const cache of state.histories.values()) restartBoundary(cache);
     }
+    const pendingCursorApps = Array.isArray(full?.pending_cursor_apps)
+      ? full.pending_cursor_apps.filter(item => typeof item === 'string' && APP_ID.test(item))
+      : null;
     return { sessions: (full ?? data).sessions, cursor: typeof full?.next_cursor === 'string' ? full.next_cursor : null,
-      warnings: strings(full ? full.warnings : data.warnings), full: Boolean(full) };
+      pendingCursorApps, warnings: strings(full ? full.warnings : data.warnings), full: Boolean(full) };
   }
   function normalizeChat(chat) {
     if (!object(chat) || typeof chat.session_id !== 'string' || !chat.session_id) return null;
@@ -515,23 +518,31 @@
     }
     const next = new Map(seen);
     const complete = mode === 'replace' ? !cursor : mode === 'poll' && (!pages[0].full || !pages[0].cursor);
+    const latestPage = pages[pages.length - 1];
+    const pagePendingApps = Array.isArray(latestPage?.pendingCursorApps) ? latestPage.pendingCursorApps : null;
     for (const [key, chat] of state.chats) {
       if (next.has(key)) continue;
       if (mode === 'append') { next.set(key, chat); continue; }
-      // Providers with paginates_live can hold live sessions on page 2+; do not demote unseen
-      // live rows during a partial refresh while more catalog pages remain.
-      const preserveLive = !complete && chat.live && providerFor(chat.app).paginates_live === true;
+      // Providers with paginates_live can hold live sessions on page 2+; preserve unseen
+      // live rows only while that specific provider still has a pending continuation cursor
+      // (falling back to !complete only when an older server omits pending_cursor_apps).
+      const provider = providerFor(chat.app);
+      const preserveLive = chat.live && provider.paginates_live === true &&
+        (pagePendingApps !== null ? pagePendingApps.includes(chat.app) : !complete);
       if (!complete || keepChat(key)) next.set(key, chat.live && !preserveLive ? { ...chat, live: false } : chat);
     }
     const liveChanged = next.get(state.selected)?.live !== state.chats.get(state.selected)?.live;
     state.chats = next;
-    if (mode !== 'poll') state.catalogCursor = cursor;
+    if (mode !== 'poll') {
+      state.catalogCursor = cursor;
+      state.pendingCursorApps = pagePendingApps;
+    }
     if (mode !== 'append') state.catalogWarnings = [...warnings];
     state.ready = !state.ownerChanged && !state.stopped; showConnectionError('');
     $('connection-label').textContent = demo ? 'Demo' : 'Desktop connected';
     const providerSig = [...state.providers.values()].map(p => [p.id, p.display_name, p.short_name, p.direction, p.accent, p.paginates_live].join('\u0001')).join('|');
     const signature = providerSig + '\n' + [...state.chats.values()].map(chat => [chat.app, chat.session_id, chat.live, chat.status, chat.title, chat.cwd, chat.project_id, chat.entrypoint, chat.last_activity_at, chat.last_contact_at].join('\u0001')).join('\n')
-      + `\n${state.catalogCursor}\n${state.catalogWarnings.join('\n')}`;
+      + `\n${state.catalogCursor}\n${(state.pendingCursorApps ?? []).join(',')}\n${state.catalogWarnings.join('\n')}`;
     if (signature === state.catalogSignature) return;
     state.catalogSignature = signature;
     renderChats(); renderConversation({ timeline: false });
@@ -648,6 +659,8 @@
       info.append(top, element('span', 'chat-cwd', `${clientLabel(chat)} · ${availability(chat)}${twin}${loc ? ` · ${loc}` : ''}`));
       row.append(info); row.addEventListener('click', () => select(chat.key)); return row;
     });
+    const hasPaginatedLivePending = Array.isArray(state.pendingCursorApps) &&
+      state.pendingCursorApps.some(app => providerFor(app).paginates_live === true);
     if (!nodes.length) {
       const onlyProvider = state.providers.size === 1 ? [...state.providers.values()][0] : null;
       const filteredProvider = state.providerFilter !== 'all' ? providerFor(state.providerFilter) : null;
@@ -655,7 +668,7 @@
       const empty = element('div', 'list-empty');
       empty.append(element('strong', '', state.ready ? (query ? 'No results' : state.tab === 'contacted' ? 'No messaged conversations yet' : 'No conversations found') : 'Loading conversations…'),
         element('span', '', !state.ready ? 'Checking connected apps and bridge history.'
-          : query ? (state.catalogCursor ? 'Try another search, or search more archived conversations.' : 'Try another title, project or ID.')
+          : query ? (state.catalogCursor ? (hasPaginatedLivePending ? 'Try another search, or load more conversations.' : 'Try another search, or search more archived conversations.') : 'Try another title, project or ID.')
           : state.tab === 'contacted' ? (scopedProvider ? `Open All to message a conversation in ${scopedProvider.display_name}.` : 'Open All to message a peer conversation.')
           : scopedProvider ? `Open a conversation in ${scopedProvider.display_name}, then refresh the list.`
           : 'Open a peer conversation, then refresh the list.'));
@@ -664,9 +677,12 @@
     $('chat-list').replaceChildren(...nodes);
     const more = Boolean(state.catalogCursor);
     $('list-foot').hidden = !more && !state.catalogWarnings.length;
-    $('list-note').textContent = [...state.catalogWarnings, ...(more ? ['Older archived conversations are not listed yet.'] : [])].join(' ');
+    const moreNote = hasPaginatedLivePending ? 'More conversations are not listed yet.' : 'Older archived conversations are not listed yet.';
+    $('list-note').textContent = [...state.catalogWarnings, ...(more ? [moreNote] : [])].join(' ');
     $('catalog-more').hidden = !more; $('catalog-more').disabled = state.catalogLoading;
-    $('catalog-more').textContent = state.catalogLoading ? 'Searching…' : 'Search more archived conversations';
+    $('catalog-more').textContent = hasPaginatedLivePending
+      ? (state.catalogLoading ? 'Loading…' : 'Load more conversations')
+      : (state.catalogLoading ? 'Searching…' : 'Search more archived conversations');
     // A refresh replaces the rows. Keep keyboard focus on the same row or control.
     if (activeChatKey) Array.from($('chat-list').children).find(node => node.dataset?.chatKey === activeChatKey)?.focus();
     else if (activeId && $(activeId) && active !== $(activeId)) $(activeId).focus();
@@ -1313,7 +1329,7 @@
     await refresh(); initialLoad = true;
   } else {
     try {
-      const result = await rpc('ui/initialize', { appInfo: { name: 'multi-agent-bridge-panel', version: '2.0.0' }, appCapabilities: {}, protocolVersion: '2026-01-26' });
+      const result = await rpc('ui/initialize', { appInfo: { name: 'multi-agent-bridge-panel', version: '2.1.0' }, appCapabilities: {}, protocolVersion: '2026-01-26' });
       theme(result.hostContext); hostComposer(result.hostContext); notify('ui/notifications/initialized', {});
       await refresh(false, await waitForInitialPanel());
       initialLoad = true;

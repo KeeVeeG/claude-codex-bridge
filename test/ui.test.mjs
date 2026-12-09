@@ -1164,3 +1164,121 @@ test('security M7: 12s quiet poll preserves page-2+ live OpenCode sessions while
   assert.equal(h.node('composer-inactive').hidden, false);
   assert.match(findRow('opencode', 'ses_p2_live').textContent, /Not open/);
 });
+
+test('Wave 2 pending_cursor_apps: Claude-only next_cursor immediately demotes closed OpenCode sessions, multi-provider cursor preserves page-2 live OpenCode and generalizes Load more copy, and appInfo.version is 2.1.0', async () => {
+  const { panelProviderDescriptors } = await import('../lib/providers/index.mjs');
+  const descriptors = panelProviderDescriptors();
+  const publicDescriptors = panelProviderDescriptors({ publicOnly: true });
+  const makePage = (sessions, cursor, pendingCursorApps) => ({
+    structuredContent: {
+      owner_thread_id: 'codex-owner',
+      application: 'codex',
+      default_app: 'claude',
+      providers: publicDescriptors,
+      sessions: sessions.filter(s => s.live),
+      warnings: [],
+    },
+    _meta: {
+      [CATALOG]: {
+        history_order: 'commit',
+        default_app: 'claude',
+        providers: descriptors,
+        sessions,
+        warnings: [],
+        next_cursor: cursor,
+        ...(pendingCursorApps !== undefined ? { pending_cursor_apps: pendingCursorApps } : {}),
+      },
+    },
+  });
+
+  // Case 1: Page 1 has next_cursor for Claude ONLY (pending_cursor_apps: ['claude']) while OpenCode finished on page 1.
+  // When an OpenCode session closes and poll runs, closed OpenCode session IMMEDIATELY demotes to live: false ("Not open")!
+  {
+    const h = harness();
+    assert.equal(h.outgoing[0].message.params.appInfo.version, '2.1.0');
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+
+    const clLive = { app: 'claude', session_id: 'cl-live', title: 'Claude Live', cwd: 'C:/work/cl', live: true, last_contact_at: 3000, last_activity_at: 3000 };
+    const ocClosing = { app: 'opencode', session_id: 'ses_closing', title: 'OpenCode Closing', cwd: 'C:/work/oc', status: 'idle', live: true, last_contact_at: 2000, last_activity_at: 2500 };
+    const clArch = { app: 'claude', session_id: 'cl-arch', title: 'Claude Archived', cwd: 'C:/work/cl', live: false, last_contact_at: null, last_activity_at: 100 };
+
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: makePage([clLive, ocClosing], 'cl_p2', ['claude']) });
+    await flush();
+    const p2Req = h.requests('bridge_panel').at(-1);
+    h.result(p2Req, makePage([clArch], null, []));
+    await flush();
+    await h.bootstrap;
+
+    const findRow = (app, id) => h.node('chat-list').children.find(n => n.dataset.app === app && n.dataset.sessionId === id);
+    findRow('opencode', 'ses_closing').dispatch('click');
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), { app: 'opencode', session_id: 'ses_closing', messages: [], has_more: false, next_cursor: null, warnings: [] });
+    await flush();
+    assert.equal(h.node('composer').hidden, false);
+
+    // Now OpenCode session closes, while Claude STILL has archived pages (next_cursor: 'cl_p2', pending_cursor_apps: ['claude']).
+    h.intervals[0]();
+    await flush();
+    const pollReq = h.requests('bridge_panel').at(-1);
+    h.result(pollReq, makePage([clLive], 'cl_p2', ['claude']));
+    await flush();
+    const histPoll = h.requests('panel_history').at(-1);
+    if (histPoll) {
+      h.reply(histPoll, { app: 'opencode', session_id: 'ses_closing', messages: [], has_more: false, next_cursor: null, warnings: [] });
+      await flush();
+    }
+
+    assert.equal(h.node('composer').hidden, true, 'closed OpenCode session must immediately demote when pending_cursor_apps is ["claude"]');
+    assert.equal(h.node('composer-inactive').hidden, false);
+    assert.match(findRow('opencode', 'ses_closing').textContent, /Not open/);
+  }
+
+  // Case 2: Page 1 has pending_cursor_apps: ['claude', 'opencode'] -> page-2 live OpenCode stays live during quiet poll,
+  // and remaining catalog-more button generalizes to "Load more conversations" (not "archived")!
+  {
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+
+    const clLive = { app: 'claude', session_id: 'cl-live', title: 'Claude Live', cwd: 'C:/work/cl', live: true, last_contact_at: 3000, last_activity_at: 3000 };
+    const ocP1 = { app: 'opencode', session_id: 'ses_p1', title: 'OpenCode P1', cwd: 'C:/work/oc1', status: 'idle', live: true, last_contact_at: 2500, last_activity_at: 2500 };
+    const ocP2 = { app: 'opencode', session_id: 'ses_p2', title: 'OpenCode P2', cwd: 'C:/work/oc2', status: 'running', live: true, last_contact_at: 2000, last_activity_at: 2000 };
+
+    // Feed 1 initial page + 5 auto-fetched pages still ending with pending_cursor_apps: ['claude', 'opencode']
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: makePage([clLive, ocP1], 'v2_p2', ['claude', 'opencode']) });
+    await flush();
+    for (let i = 2; i <= 6; i++) {
+      const req = h.requests('bridge_panel').at(-1);
+      const sessions = i === 2 ? [ocP2] : [{ app: 'claude', session_id: `cl-arch-${i}`, title: `Arch ${i}`, cwd: 'C:/old', live: false, last_contact_at: null, last_activity_at: 100 + i }];
+      h.result(req, makePage(sessions, `v2_p${i + 1}`, ['claude', 'opencode']));
+      await flush();
+    }
+    await h.bootstrap;
+
+    // Button copy must generalize because OpenCode (paginates_live: true) is still pending!
+    assert.equal(h.node('catalog-more').hidden, false);
+    assert.equal(h.node('catalog-more').textContent, 'Load more conversations');
+    assert.match(h.node('list-note').textContent, /More conversations are not listed yet\./);
+
+    const findRow = (app, id) => h.node('chat-list').children.find(n => n.dataset.app === app && n.dataset.sessionId === id);
+    findRow('opencode', 'ses_p2').dispatch('click');
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), { app: 'opencode', session_id: 'ses_p2', messages: [], has_more: false, next_cursor: null, warnings: [] });
+    await flush();
+    assert.equal(h.node('composer').hidden, false);
+
+    // Quiet poll returns page 1 with pending_cursor_apps: ['claude', 'opencode'] -> ses_p2 STAYS live: true!
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), makePage([clLive, ocP1], 'v2_p2', ['claude', 'opencode']));
+    await flush();
+    const histPoll = h.requests('panel_history').at(-1);
+    if (histPoll) {
+      h.reply(histPoll, { app: 'opencode', session_id: 'ses_p2', messages: [], has_more: false, next_cursor: null, warnings: [] });
+      await flush();
+    }
+    assert.equal(h.node('composer').hidden, false, 'page-2 live OpenCode session must stay live when opencode is in pending_cursor_apps');
+    assert.match(findRow('opencode', 'ses_p2').textContent, /Open · Running/);
+  }
+});

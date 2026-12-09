@@ -56,14 +56,13 @@ export function validateHistoryId(sessionId) {
   return validateOpenCodeSessionId(sessionId, { reason: 'invalid_argument' });
 }
 
-export async function isRelevant(config, { who, application, signal } = {}) {
+export async function isRelevant(config, { who, application, signal, platform = config?.platform ?? process.platform } = {}) {
   throwIfStopped(signal);
   const env = config.env || {};
-  const platform = config.platform ?? process.platform;
   if (
     who?.kind === 'opencode' ||
     application === 'opencode' ||
-    env.MULTI_AGENT_BRIDGE_CLIENT === 'opencode' ||
+    readEnv(env, 'MULTI_AGENT_BRIDGE_CLIENT', platform) === 'opencode' ||
     Boolean(readEnv(env, 'MULTI_AGENT_BRIDGE_OPENCODE_URL', platform)) ||
     Boolean(readEnv(env, 'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE', platform)) ||
     Boolean(config.opencode)
@@ -78,7 +77,8 @@ export async function isRelevant(config, { who, application, signal } = {}) {
   const configDir = resolveOpenCodeConfigDir(env, { platform, fallbackToOsHome });
   if (configDir) {
     try {
-      const stagedEntry = path.join(configDir, 'multi-agent-bridge', 'scripts', 'mcp.mjs');
+      const pathMod = platform === 'win32' ? path.win32 : path.posix;
+      const stagedEntry = pathMod.join(configDir, 'multi-agent-bridge', 'scripts', 'mcp.mjs');
       const stat = fs.lstatSync(stagedEntry);
       if (stat.isFile() && !stat.isSymbolicLink()) return true;
     } catch { /* absent */ }
@@ -89,11 +89,13 @@ export async function isRelevant(config, { who, application, signal } = {}) {
 // Operations
 export async function list(args, context, config) {
   const limit = args.limit ?? 20;
+  const platform = config.platform ?? process.platform;
   const res = await listOpenCodeSessions({
     env: config.env,
     limit,
     signal: context.signal,
     opencode: config.opencode,
+    platform,
     fallbackToOsHome: config.env === process.env,
   });
   const conversations = (res.conversations ?? []).map(({ id: sessionId, title = '', status = 'idle', cwd = '', project_id = '', updated_at = '' }) => ({
@@ -135,6 +137,7 @@ export async function listPanelCatalog({ config, exchange, cursor, signal }) {
         cursor,
         signal: sub.signal,
         opencode: config.opencode,
+        platform,
         fallbackToOsHome,
       });
       nextCursor = typeof res.nextCursor === 'string' && res.nextCursor.trim() ? res.nextCursor.trim() : null;
@@ -209,11 +212,13 @@ export function validateSend(args) {
 export async function deliver({ route, messageId, message, who, context, config, signal, commit = fn => fn() }) {
   const isManual = context?.manual === true;
   const fallbackToOsHome = config.env === process.env;
+  const platform = config.platform ?? process.platform;
   const target = await getOpenCodeSession({
     sessionId: route.to.id,
     env: config.env,
     signal,
     opencode: config.opencode,
+    platform,
     fallbackToOsHome,
   });
   if (target.isChild) {
@@ -258,6 +263,7 @@ export async function deliver({ route, messageId, message, who, context, config,
       env: config.env,
       signal,
       opencode: config.opencode,
+      platform,
       fallbackToOsHome,
     });
   });

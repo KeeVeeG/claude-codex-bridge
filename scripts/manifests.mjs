@@ -308,12 +308,13 @@ export function antigravitySidecarConfig({ installRoot } = {}) {
 
 /** OpenCode v2.5+ mcp.servers["multi-agent-bridge"] entry. Never accepts secrets or template expansions. */
 export function opencodeMcpServerEntry({ mcpScriptPath, env } = {}) {
+  const isLocalAbsolute = typeof mcpScriptPath === 'string' &&
+    (/^[A-Za-z]:[\\/]/.test(mcpScriptPath) || /^\/(?!\/)/.test(mcpScriptPath));
   if (
     typeof mcpScriptPath !== 'string' || !mcpScriptPath.trim() || mcpScriptPath.includes('${') ||
-    /[\r\n\0]/.test(mcpScriptPath) ||
-    (!path.isAbsolute(mcpScriptPath) && !/^[A-Za-z]:[\\/]/.test(mcpScriptPath))
+    /[\r\n\0]/.test(mcpScriptPath) || !isLocalAbsolute
   ) {
-    throw new Error('opencodeMcpServerEntry requires an absolute mcpScriptPath.');
+    throw new Error('opencodeMcpServerEntry requires a local absolute mcpScriptPath.');
   }
   if (env !== undefined) {
     if (!object(env) || Object.entries(env).some(([key, value]) => !isAllowedPinnedEnvEntry(key, value))) {

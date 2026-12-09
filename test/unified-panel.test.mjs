@@ -586,10 +586,12 @@ test('bridge_panel supports OpenCode cursor pagination, manual/<owner>/opencode/
   const nextCursor = page1[PANEL_CATALOG].next_cursor;
   assert.equal(typeof nextCursor, 'string');
   assert.ok(nextCursor.length > 0 && nextCursor.length <= MAX_PANEL_CURSOR_LENGTH);
+  assert.deepEqual(page1[PANEL_CATALOG].pending_cursor_apps, ['opencode']);
 
   // Page 2 routes to OpenCode, returns ses_page2_b as live: true with its preserved last_contact_at, and clears next_cursor.
   const page2 = await executeBridgeTool('bridge_panel', { cursor: nextCursor }, f.context);
   assert.equal(page2[PANEL_CATALOG].next_cursor, null);
+  assert.deepEqual(page2[PANEL_CATALOG].pending_cursor_apps, []);
   const ocPage2Row = page2[PANEL_CATALOG].sessions.find(s => s.app === 'opencode' && s.session_id === 'ses_page2_b');
   assert.ok(ocPage2Row);
   assert.equal(ocPage2Row.live, true);
@@ -723,6 +725,66 @@ test('security M6 & L10c: panel v2 cursor supports 2048 chars losslessly, unwrap
   });
   const overflowPage = await executeBridgeTool('bridge_panel', {}, fOverflow.context);
   assert.equal(overflowPage[PANEL_CATALOG].next_cursor, null);
+  assert.deepEqual(overflowPage[PANEL_CATALOG].pending_cursor_apps, []);
   assert.ok(overflowPage.warnings.some(w => /catalog cursor/i.test(w)), 'overflow must emit public warning');
   assert.ok(overflowPage[PANEL_CATALOG].warnings.some(w => /catalog cursor/i.test(w)), 'overflow must emit catalog warning');
+});
+
+test('Wave 2 pending_cursor_apps tracks exact providers with remaining pages across Claude-only and multi-provider pagination', async t => {
+  // Create enough archived Claude session files across projects so Claude produces a real pagination cursor (>250 archived files).
+  const ocSessions = new Map([
+    ['ses_p1', { id: 'ses_p1', title: 'OC Page 1', status: 'idle', time: { updated: 1765274400000 } }],
+    ['ses_p2', { id: 'ses_p2', title: 'OC Page 2', status: 'running', time: { updated: 1765270800000 } }],
+  ]);
+
+  // Helper to seed >256 Claude project dirs (MAX_PROJECTS = 256) so Claude emits a real next_cursor fast.
+  function seedArchivedClaude(claudeConfigDir, count = 258) {
+    const projectsRoot = path.join(claudeConfigDir, 'projects');
+    fs.mkdirSync(projectsRoot, { recursive: true });
+    for (let i = 0; i < count; i++) {
+      fs.mkdirSync(path.join(projectsRoot, `archived-proj-${String(i).padStart(4, '0')}`), { recursive: true });
+    }
+  }
+
+  // Case 1: Claude has page 2+ archived pages, OpenCode finished on page 1 -> pending_cursor_apps is ['claude'] ONLY!
+  {
+    const f = await setupUnifiedPanelFixture(t, {
+      withClaude: true,
+      opencodeSessions: new Map([['ses_p1', ocSessions.get('ses_p1')]]),
+    });
+    seedArchivedClaude(f.context.env.CLAUDE_CONFIG_DIR);
+    const p1 = await executeBridgeTool('bridge_panel', {}, f.context);
+    assert.ok(p1[PANEL_CATALOG].next_cursor, 'Claude must emit a continuation cursor');
+    assert.deepEqual(p1[PANEL_CATALOG].pending_cursor_apps, ['claude']);
+  }
+
+  // Case 2: BOTH Claude and OpenCode have page 2 -> page 1 emits ['claude', 'opencode'], draining Claude leaves ['opencode'], draining OpenCode leaves []!
+  {
+    const ocPages = new Map([
+      ['first', { sessions: [ocSessions.get('ses_p1')], nextCursor: 'oc_cur_p2' }],
+      ['oc_cur_p2', { sessions: [ocSessions.get('ses_p2')], nextCursor: null }],
+    ]);
+    const f = await setupUnifiedPanelFixture(t, { withClaude: true, opencodeSessions: ocSessions, opencodePages: ocPages });
+    seedArchivedClaude(f.context.env.CLAUDE_CONFIG_DIR);
+    const p1 = await executeBridgeTool('bridge_panel', {}, f.context);
+    assert.ok(p1[PANEL_CATALOG].next_cursor);
+    assert.deepEqual(p1[PANEL_CATALOG].pending_cursor_apps, ['claude', 'opencode']);
+
+    // Drain Claude's remaining page(s); once Claude completes, pending_cursor_apps narrows to ['opencode']!
+    let cursor = p1[PANEL_CATALOG].next_cursor;
+    let apps = p1[PANEL_CATALOG].pending_cursor_apps;
+    let guard = 0;
+    while (apps.includes('claude') && guard++ < 10) {
+      const next = await executeBridgeTool('bridge_panel', { cursor }, f.context);
+      cursor = next[PANEL_CATALOG].next_cursor;
+      apps = next[PANEL_CATALOG].pending_cursor_apps;
+    }
+    assert.deepEqual(apps, ['opencode'], 'once Claude finishes, pending_cursor_apps must contain only opencode');
+    assert.ok(cursor);
+
+    const ocPage2 = await executeBridgeTool('bridge_panel', { cursor }, f.context);
+    assert.equal(ocPage2[PANEL_CATALOG].next_cursor, null);
+    assert.deepEqual(ocPage2[PANEL_CATALOG].pending_cursor_apps, []);
+    assert.equal(ocPage2[PANEL_CATALOG].sessions.some(s => s.app === 'opencode' && s.session_id === 'ses_p2' && s.live), true);
+  }
 });

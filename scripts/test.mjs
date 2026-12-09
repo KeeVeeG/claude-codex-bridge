@@ -14,15 +14,18 @@ if (!tests.length) throw new Error('No tests found in test/.');
 // Running inside a Claude Code, Codex, Antigravity, or OpenCode session must not lend its runtime identity to the fixtures.
 const env = { ...process.env };
 for (const name of Object.keys(env)) {
+  const key = process.platform === 'win32' ? name.toUpperCase() : name;
   if (
-    name.startsWith('MULTI_AGENT_BRIDGE_') ||
-    name.startsWith('CLAUDE_CODEX_BRIDGE_') ||
-    name.startsWith('CODEX_CLAUDE_BRIDGE_') ||
-    name.startsWith('ANTIGRAVITY_') ||
-    name.startsWith('OPENCODE_') ||
-    name.startsWith('CLAUDE_CODE_MESSAGING_') ||
-    name === 'CODEX_APP_TOOLS_PIPE_PATH' ||
-    name === 'CODEX_THREAD_ID'
+    key.startsWith('MULTI_AGENT_BRIDGE_') ||
+    key.startsWith('CLAUDE_CODEX_BRIDGE_') ||
+    key.startsWith('CODEX_CLAUDE_BRIDGE_') ||
+    key.startsWith('ANTIGRAVITY_') ||
+    key.startsWith('OPENCODE_') ||
+    key.startsWith('CLAUDE_CODE_MESSAGING_') ||
+    key === 'CODEX_APP_TOOLS_PIPE_PATH' ||
+    key === 'CODEX_THREAD_ID' ||
+    key === 'XDG_CONFIG_HOME' ||
+    key === 'XDG_STATE_HOME'
   ) {
     delete env[name];
   }

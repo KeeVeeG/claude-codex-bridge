@@ -187,7 +187,7 @@ export const TOOLS = [
     name: 'bridge_panel',
     title: 'Multi-Agent Bridge',
     description: `Open the unified manual conversation panel (${formatList(PEER_APP_NAMES, 'and')}) beside this Codex Desktop chat.`,
-    inputSchema: schema({ cursor: textProperty('Panel use only: continues the panel\'s archived-conversation scan.', 2048) }),
+    inputSchema: schema({ cursor: textProperty('Panel use only: continues the panel\'s paginated conversation catalog scan.', 2048) }),
     outputSchema: schema({ owner_thread_id: outputText, application: { type: 'string', const: 'codex' },
       default_app: { type: 'string', enum: PEER_APPS },
       providers: { type: 'array', items: panelProvider },
