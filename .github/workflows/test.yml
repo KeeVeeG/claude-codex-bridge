@@ -33,8 +33,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Run multi-process Antigravity bridge and real-world scenario integration suites
-        run: node --test test/integration/antigravity-bridge.mjs test/integration/real-world-scenarios.mjs
+      - name: Run multi-process OpenCode, Antigravity, and real-world scenario integration suites
+        run: node --test test/integration/opencode-bridge.mjs test/integration/antigravity-bridge.mjs test/integration/real-world-scenarios.mjs
   macos-ssh:
     runs-on: macos-latest
     timeout-minutes: 8
