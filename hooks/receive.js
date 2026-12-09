@@ -198,8 +198,8 @@ async function activate($, state) {
   schedule($, run, state, 1);
 }
 
-export function register(on, { receiveCodexMessages = true } = {}) {
-  if (receiveCodexMessages !== true) return;
+export function register(on, { receivePeerMessages = true } = {}) {
+  if (receivePeerMessages !== true) return;
   const state = { current: null, submitting: null, generation: 0, interactive: false };
   on("session.start", async ($, event, next) => {
     const result = await next(event);

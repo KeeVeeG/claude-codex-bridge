@@ -187,7 +187,7 @@ test('release ZIPs contain exactly the native or portable allowlist and reproduc
   assert.deepEqual(modules, ['./receive.js']);
   assert.ok(native.has(path.posix.join('hooks', modules[0])));
   assert.deepEqual(JSON.parse(native.get('.codex-plugin/plugin.json')).hooks, { hooks: {} });
-  assert.equal(JSON.parse(native.get('.claude-plugin/plugin.json')).userConfig.receiveCodexMessages.default, true);
+  assert.equal(JSON.parse(native.get('.claude-plugin/plugin.json')).userConfig.receivePeerMessages.default, true);
   assert.equal(JSON.parse(native.get('config/plugin-source.json').toString()).version, first.version);
   assert.equal(JSON.parse(native.get('config/plugin-source.json').toString()).name, 'multi-agent-bridge');
   const nativePackage = JSON.parse(native.get('package.json'));

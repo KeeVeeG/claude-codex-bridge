@@ -827,3 +827,131 @@ test('CA03/EC07: rejected or superseded older cursors restart from an overlappin
     assert.equal(h.node('message').value, 'Keep draft'); assert.equal(h.requests('panel_send').length, 0);
   }
 });
+
+test('unified multi-provider panel supports Claude, Antigravity, and a synthetic 3rd provider with zero UI edits, composite keying, and safe accent validation', async () => {
+  const providers = [
+    { id: 'claude', display_name: 'Claude Code', short_name: 'Claude', direction: 'to_claude', accent: '#D97757',
+      entrypoint_labels: { cli: 'Claude CLI' }, handoff_tooltip: 'Claude tooltip',
+      reason_overrides: { target_unavailable: ['The Claude Code inbox is unavailable.', 'Check its Peer address in Claude Code, then refresh the list.', 'refresh'] } },
+    { id: 'antigravity', display_name: 'Antigravity', short_name: 'Antigravity', direction: 'to_antigravity', accent: '#4F8EF7',
+      handoff_tooltip: 'Antigravity tooltip',
+      reason_overrides: { route_unavailable: ['The Antigravity bridge host is unavailable.', 'Start the Antigravity bridge host or run bridge_doctor, then refresh the list.', 'refresh'] } },
+    { id: 'windsurf', display_name: 'Windsurf', short_name: 'Windsurf', direction: 'to_windsurf', accent: 'red; background:url(https://evil.example)' },
+  ];
+  const sessions = [
+    { app: 'claude', session_id: 'shared-id', title: 'Claude Shared', cwd: 'C:/work/cl', entrypoint: 'cli', live: true, last_contact_at: 3000, last_activity_at: 3000 },
+    { app: 'antigravity', session_id: 'shared-id', title: 'AG Shared', cwd: '', project_id: 'proj-ag', status: 'running', live: true, last_contact_at: 2000, last_activity_at: 2000 },
+    { app: 'windsurf', session_id: 'ws-1', title: 'Windsurf Chat', cwd: 'C:/work/ws', live: true, last_contact_at: 1000, last_activity_at: 1000 },
+  ];
+  const h = harness();
+  h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+  await flush();
+  h.emit({
+    jsonrpc: '2.0',
+    method: 'ui/notifications/tool-result',
+    params: {
+      structuredContent: { owner_thread_id: 'codex-owner', application: 'codex', default_app: 'claude', providers: providers.map(({ id, display_name, short_name, direction, accent }) => ({ id, display_name, short_name, direction, accent })), sessions, warnings: [] },
+      _meta: { [CATALOG]: { history_order: 'commit', default_app: 'claude', providers, sessions, warnings: [], next_cursor: null } },
+    },
+  });
+  await flush();
+  await h.bootstrap;
+
+  // 1. Provider filter pills render All + Claude + Antigravity + synthetic Windsurf; malicious accent is rejected!
+  const filters = h.node('provider-filters');
+  assert.equal(filters.hidden, false);
+  assert.deepEqual(filters.children.map(p => p.textContent), ['All', 'Claude', 'Antigravity', 'Windsurf']);
+  const agDot = descendants(filters.children[2]).find(n => n.className === 'app-dot');
+  assert.equal(agDot.style.backgroundColor, '#4F8EF7');
+  const wsDot = descendants(filters.children[3]).find(n => n.className === 'app-dot');
+  assert.equal(wsDot.style.backgroundColor, undefined, 'malicious non-hex accent must not be applied');
+
+  // 2. Filtering by provider pill shows only that provider's rows.
+  filters.children[3].dispatch('click');
+  assert.deepEqual(h.node('chat-list').children.map(n => [n.dataset.app, n.dataset.sessionId]), [['windsurf', 'ws-1']]);
+  filters.children[0].dispatch('click');
+  assert.equal(h.node('chat-list').children.length, 3);
+
+  // 3. Selecting Claude vs Antigravity with IDENTICAL session_id isolates drafts, omits app for Claude, passes app for Antigravity, shows Running & queued receipt!
+  const findRow = (app, id) => h.node('chat-list').children.find(n => n.dataset.app === app && n.dataset.sessionId === id);
+  findRow('claude', 'shared-id').dispatch('click'); await flush();
+  const clHistReq = h.requests('panel_history').at(-1);
+  assert.deepEqual(clHistReq.message.params.arguments, { session_id: 'shared-id', limit: 100, history_order: 'commit' });
+  h.reply(clHistReq, { app: 'claude', session_id: 'shared-id', messages: [], has_more: false, next_cursor: null, warnings: [] }); await flush();
+  type(h, 'Claude-only draft');
+
+  findRow('antigravity', 'shared-id').dispatch('click'); await flush();
+  assert.equal(h.node('message').value, '', 'Antigravity draft must be isolated from Claude draft with same session_id');
+  assert.match(h.node('conversation-subtitle').textContent, /Antigravity · Open · Running · proj-ag/);
+  assert.equal(h.node('message').placeholder, 'Message to Antigravity…');
+  assert.equal(h.node('composer-dest').textContent, 'To “AG Shared” in Antigravity');
+  const agHistReq = h.requests('panel_history').at(-1);
+  assert.deepEqual(agHistReq.message.params.arguments, { app: 'antigravity', session_id: 'shared-id', limit: 100, history_order: 'commit' });
+  // Cross-app history reply (wrong app for same session_id) is rejected!
+  h.reply(agHistReq, { app: 'claude', session_id: 'shared-id', messages: [record('wrong', 'Leaked Claude text')], has_more: false, next_cursor: null, warnings: [] }); await flush();
+  assert.match(h.node('alert-text').textContent, /belongs to another conversation/);
+  assert.equal(bubbles(h).length, 0);
+
+  // Retry loads valid Antigravity history (outgoing + incoming).
+  alertButton(h, 'Retry').dispatch('click'); await flush();
+  h.reply(h.requests('panel_history').at(-1), {
+    app: 'antigravity',
+    session_id: 'shared-id',
+    messages: [{ id: 'ag-in-1', direction: 'to_codex', message: 'Hello from AG', created_at: 1500, status: 'submitted' }],
+    has_more: false,
+    next_cursor: null,
+    warnings: [],
+  });
+  await flush();
+  assert.ok(texts(h, 'message-label').includes('Antigravity'));
+  assert.match(h.node('timeline').textContent, /From Antigravity/);
+
+  // Send to Antigravity: omits nothing, passes app:'antigravity', handles accepted_into_queue:true -> "Handed to Antigravity (queued)"!
+  type(h, 'Queued AG text');
+  h.node('composer').dispatch('submit'); await flush();
+  const agSend = h.requests('panel_send').at(-1);
+  assert.equal(agSend.message.params.arguments.app, 'antigravity');
+  assert.equal(agSend.message.params.arguments.session_id, 'shared-id');
+  const agSendId = agSend.message.params.arguments.message_id;
+  h.reply(agSend, {
+    delivery: { message_id: agSendId, message: 'Queued AG text', from: { app: 'codex', id: 'codex-owner' }, to: { app: 'antigravity', id: 'shared-id' }, created_at: 2100, status: 'submitted', manual: true, accepted_into_queue: true },
+    manual: true,
+    notice_status: 'failed',
+    notice_retryable: true,
+    notice_outcome: { delivered: false, reason: 'target_busy', retry: 'same_id' },
+  });
+  await flush();
+  assert.match(h.node('timeline').textContent, /Handed to Antigravity \(queued\)/);
+
+  // Notice retry passes app:'antigravity'.
+  timelineButton(h, 'Post the copy again').dispatch('click'); await flush();
+  const agRetry = h.requests('panel_retry_notice').at(-1);
+  assert.deepEqual(agRetry.message.params.arguments, { app: 'antigravity', session_id: 'shared-id', message_id: agSendId });
+
+  // Provider reason_override renders Antigravity-specific route_unavailable guidance.
+  type(h, 'Will hit route_unavailable');
+  h.node('composer').dispatch('submit'); await flush();
+  h.result(h.requests('panel_send').at(-1), errorResult('Message not sent. No host.', { delivered: false, retry: 'after_fix', reason: 'route_unavailable' }));
+  await flush();
+  assert.match(h.node('alert-text').textContent, /The Antigravity bridge host is unavailable\./);
+
+  // 4. Synthetic 3rd provider ('windsurf') sends and renders dynamic wording with zero UI code edits!
+  findRow('windsurf', 'ws-1').dispatch('click'); await flush();
+  h.reply(h.requests('panel_history').at(-1), { app: 'windsurf', session_id: 'ws-1', messages: [], has_more: false, next_cursor: null, warnings: [] }); await flush();
+  assert.equal(h.node('composer-dest').textContent, 'To “Windsurf Chat” in Windsurf');
+  type(h, 'Hello Windsurf');
+  h.node('composer').dispatch('submit'); await flush();
+  const wsSend = h.requests('panel_send').at(-1);
+  assert.equal(wsSend.message.params.arguments.app, 'windsurf');
+  h.reply(wsSend, {
+    delivery: { message_id: wsSend.message.params.arguments.message_id, message: 'Hello Windsurf', from: { app: 'codex', id: 'codex-owner' }, to: { app: 'windsurf', id: 'ws-1' }, created_at: 3100, status: 'submitted', manual: true },
+    manual: true,
+    notice_status: 'submitted',
+  });
+  await flush();
+  assert.match(h.node('timeline').textContent, /Handed to Windsurf/);
+
+  // Switching back to Claude restores its isolated draft!
+  findRow('claude', 'shared-id').dispatch('click'); await flush();
+  assert.equal(h.node('message').value, 'Claude-only draft');
+});

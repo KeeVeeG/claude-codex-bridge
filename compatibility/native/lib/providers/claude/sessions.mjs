@@ -370,9 +370,9 @@ export async function resolveClaudeCaller({ registryDir, parentPid = process.ppi
   // exactly "" is absence. Any other value is an assertion that must name the parent's own socket.
   const declared = socketPath === '' ? undefined : socketPath;
   const ownSocket = declared === undefined ? null : canonicalLocalSocket(declared);
-  if (declared !== undefined && !ownSocket) throw failure('Claude caller exported an invalid messaging socket. Reload the bridge in that Code session.', 'caller_invalid');
+  if (declared !== undefined && !ownSocket) throw failure('Claude caller exported an invalid messaging socket. Reload the bridge in that Claude Code session.', 'caller_invalid');
   if (!Number.isSafeInteger(parentPid) || parentPid <= 0) {
-    throw failure('Claude caller has no valid direct parent process. Reload the bridge from the intended Code session.', 'caller_invalid');
+    throw failure('Claude caller has no valid direct parent process. Reload the bridge from the intended Claude Code session.', 'caller_invalid');
   }
   // The caller is its own parent process, even when its conversation is also open in another window.
   const { record, problem } = knownRecord(directory, parentPid);
@@ -381,7 +381,7 @@ export async function resolveClaudeCaller({ registryDir, parentPid = process.ppi
     throw failure('The messaging socket exported to this bridge does not match the Claude Code conversation that started it. Reload the bridge MCP server in this conversation.', 'caller_invalid');
   }
   await proveProcess(record, 'caller', { signal, probe });
-  return readEndpoint(directory, record, 'caller', 'Claude caller changed while resolving its identity. Reload the bridge in that Code session.');
+  return readEndpoint(directory, record, 'caller', 'Claude caller changed while resolving its identity. Reload the bridge in that Claude Code session.');
 }
 
 /** The conversation currently registered for this bridge's parent, read without any process check.
@@ -429,7 +429,7 @@ export async function probeClaudeInbox({ socketPath, signal, timeoutMs = 1500 })
 
 /** Send to the selected window. An active mod acknowledges that a turn took the message.
  * The native inbox acknowledges only the transport write. */
-export async function sendToClaude({ socketPath, token, message, senderName = 'Codex desktop bridge', sessionId, signal,
+export async function sendToClaude({ socketPath, token, message, senderName = 'Multi-Agent Bridge', sessionId, signal,
   stateDir, probe, [RESOLVED_SESSION]: resolved }) {
   throwIfStopped(signal);
   checkEndpoint(socketPath);

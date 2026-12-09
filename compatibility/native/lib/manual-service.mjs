@@ -3,8 +3,9 @@ import { codexIdentity, executeBridgeTool } from './bridge-service.mjs';
 import { beforeWrite, ensureCall, throwIfStopped, waitForSettlement } from './call-time.mjs';
 import { collaboratorNotice, quoted } from './peer-framing.mjs';
 import { sendToCodex } from './providers/codex/desktop.mjs';
+import { DEFAULT_PANEL_APP, getPeerProvider, PEER_PROVIDER_IDS } from './providers/index.mjs';
 import { publicDelivery } from './delivery.mjs';
-import { manualLedgerPaths, readManualEntries, readManualEntry, selectedOverflow, updateManualEntry } from './manual-ledger.mjs';
+import { manualLedgerPaths, manualRecordKey, readManualEntries, readManualEntry, selectedOverflow, updateManualEntry } from './manual-ledger.mjs';
 import { REASONS, errorOutcome, failure, outcome } from './outcome.mjs';
 import { routedRecord, repairSettlement } from './call-store.mjs';
 import { defaultStateDir, ledgerAt, ownerId, processAlive } from './store.mjs';
@@ -16,7 +17,27 @@ const active = new Set();
 const receipts = new Map();
 const safeId = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(value) &&
   value !== 'prototype' && !Object.hasOwn(Object.prototype, value);
-const recordKey = (sessionId, messageId) => hash(JSON.stringify([sessionId, messageId]));
+
+function resolveProvider(app = DEFAULT_PANEL_APP) {
+  const provider = getPeerProvider(app);
+  if (!provider) {
+    const supported = PEER_PROVIDER_IDS.map(id => `"${id}"`).join(', ');
+    throw failure(`app must be one of ${supported}.`, 'invalid_argument');
+  }
+  return provider;
+}
+
+function resolveManualTarget(args) {
+  const provider = resolveProvider(args.app ?? DEFAULT_PANEL_APP);
+  if (args.session_id !== undefined && args.target_id !== undefined && args.session_id !== args.target_id) {
+    throw failure('session_id and target_id must match when both are provided.', 'invalid_argument');
+  }
+  const rawId = args.session_id ?? args.target_id;
+  const label = provider.id === 'claude' ? 'Claude session ID' : `${provider.displayName} conversation ID`;
+  requiredText(rawId, label, 512);
+  const validated = provider.validateSend({ target_id: rawId });
+  return { provider, recipientId: validated.to.id };
+}
 
 function requiredText(value, name, maximum) {
   if (typeof value !== 'string' || !value.trim()) throw failure(`${name} must be nonempty text.`, 'invalid_argument');
@@ -27,20 +48,21 @@ function requiredText(value, name, maximum) {
   return value;
 }
 
-function ledgerPaths(stateDir, threadId) {
+function ledgerPaths(stateDir, threadId, provider) {
   ownerId(threadId);
   if (/[\r\n]/.test(threadId)) throw new Error('Invalid verified Codex task ID.');
-  return manualLedgerPaths(stateDir, threadId, hash(threadId));
+  return manualLedgerPaths(stateDir, threadId, hash(threadId), provider.id, provider.direction);
 }
 
-const routeFor = (owner, recipient) => ({ from: { kind: 'codex', id: owner }, to: { kind: 'claude', id: recipient } });
-const fingerprintFor = (route, message) => hash(JSON.stringify({ direction: 'to_claude', message, route }));
+const routeFor = (owner, app, recipient) => ({ from: { kind: 'codex', id: owner }, to: { kind: app, id: recipient } });
+const fingerprintFor = (direction, route, message) => hash(JSON.stringify({ direction, message, route }));
 
 function checked(record, key, paths, includeMessage = true) {
   if (record === undefined) return undefined;
   if (!/^[a-f0-9]{64}$/.test(key) || !object(record) || !safeId(record.message_id) ||
-      typeof record.session_id !== 'string' || !record.session_id.trim() || Buffer.byteLength(record.session_id) > 256 ||
-      recordKey(record.session_id, record.message_id) !== key || !/^[a-f0-9]{64}$/.test(record.fingerprint) || record.manual !== true ||
+      (record.app !== undefined && typeof record.app !== 'string') || (record.app ?? DEFAULT_PANEL_APP) !== paths.app ||
+      typeof record.session_id !== 'string' || !record.session_id.trim() || Buffer.byteLength(record.session_id) > 512 ||
+      manualRecordKey(paths.app, record.session_id, record.message_id) !== key || !/^[a-f0-9]{64}$/.test(record.fingerprint) || record.manual !== true ||
       !['sending', 'submitted', 'failed', 'uncertain'].includes(record.send_status) ||
       !['pending', 'submitted', 'failed', 'uncertain'].includes(record.notice_status) ||
       typeof record.notice_attempted !== 'boolean' || !Number.isSafeInteger(record.sender_pid) || record.sender_pid <= 0 ||
@@ -56,7 +78,7 @@ function checkedMessage(paths, record, message) {
   if (typeof message !== 'string' || !message.trim() || message.includes('\0') || Buffer.byteLength(message) > 65536) {
     throw new Error('Saved manual message is not valid text.');
   }
-  if (fingerprintFor(routeFor(paths.threadId, record.session_id), message) !== record.fingerprint) {
+  if (fingerprintFor(paths.direction, routeFor(paths.threadId, paths.app, record.session_id), message) !== record.fingerprint) {
     throw new Error('Saved manual message does not match its delivery entry.');
   }
   return message;
@@ -86,7 +108,7 @@ function markInterruptedNotice(record, attempt = record) {
 
 function pendingReceipt(paths, record) {
   const receipt = record.writer_id === writerId && record.sender_pid === process.pid && receipts.get(record.attempt_id);
-  return receipt && receipt.owner === paths.threadId && receipt.session === record.session_id &&
+  return receipt && receipt.app === paths.app && receipt.owner === paths.threadId && receipt.session === record.session_id &&
     receipt.id === record.message_id && receipt.fingerprint === record.fingerprint ? receipt : undefined;
 }
 
@@ -119,13 +141,26 @@ const unclaimedNotice = record => record.send_status === 'submitted' && record.n
 /** Only a verified runtime owner may select threadId. Reads create no directories.
  * Catalogs can omit bodies; a conversation can request just its peer, and load
  * only bodies it cannot recover from primary history. Missing text stays absent. */
-export function readManualRecords({ stateDir, threadId, sessionId, includeMessage = true }) {
-  const paths = ledgerPaths(stateDir, threadId);
-  return projectRecords(paths, sessionId, includeMessage);
+export function readManualRecords({ stateDir, threadId, app, sessionId, includeMessage = true }) {
+  if (app !== undefined) {
+    const provider = resolveProvider(app);
+    return projectRecords(ledgerPaths(stateDir, threadId, provider), sessionId, includeMessage);
+  }
+  if (sessionId !== undefined) {
+    const provider = resolveProvider(DEFAULT_PANEL_APP);
+    return projectRecords(ledgerPaths(stateDir, threadId, provider), sessionId, includeMessage);
+  }
+  const rows = [];
+  for (const peerId of PEER_PROVIDER_IDS) {
+    const provider = resolveProvider(peerId);
+    rows.push(...projectRecords(ledgerPaths(stateDir, threadId, provider), undefined, includeMessage));
+  }
+  return rows;
 }
 
-export async function readManualPage({ stateDir, threadId, sessionId, includeMessage = true, signal }) {
-  const paths = ledgerPaths(stateDir, threadId);
+export async function readManualPage({ stateDir, threadId, app = DEFAULT_PANEL_APP, sessionId, includeMessage = true, signal }) {
+  const provider = resolveProvider(app);
+  const paths = ledgerPaths(stateDir, threadId, provider);
   const { names, verify } = await selectedOverflow(paths, sessionId, signal);
   const rows = projectRecords(paths, sessionId, includeMessage, names); verify(); return rows;
 }
@@ -183,8 +218,8 @@ function resultFor(args, route, record, message, submittedDelivery, { fresh = fa
   outcome: primary ?? primaryOutcome(args, record, { fresh, error }), ...(posted ? { notice_outcome: posted } : {}) };
 }
 
-function noticeText(args) {
-  return collaboratorNotice(`[User sent to Claude session ${quoted(args.session_id)}; bridge message ${quoted(args.message_id)}; context only]`, args.message, 'receipt');
+function noticeText(provider, recipientId, messageId, message) {
+  return collaboratorNotice(`[User sent to ${provider.manualNoticeTarget(recipientId)}; bridge message ${quoted(messageId)}; context only]`, message, 'receipt');
 }
 
 const storageError = error => ['ENOSPC', 'EDQUOT', 'EROFS', 'EACCES', 'EPERM', 'EBUSY', 'EIO'].includes(error?.code);
@@ -196,7 +231,7 @@ const errorText = error => storageError(error) ? stateAdvice : String(error?.mes
 // A replay may finish only this disk write, never the transport. A different
 // process cannot recover a receipt that was never saved.
 async function settle(paths, key, record, patch, signal) {
-  const receipt = { owner: paths.threadId, session: record.session_id, id: record.message_id,
+  const receipt = { app: paths.app, owner: paths.threadId, session: record.session_id, id: record.message_id,
     fingerprint: record.fingerprint, patch: { ...patch, updatedAt: Date.now() } };
   receipts.set(record.attempt_id, receipt);
   const observed = { ...record, ...receipt.patch };
@@ -227,13 +262,13 @@ function claimNotice(record, attempts) {
     notice_retryable: false, notice_error: undefined, notice_reason: undefined }), attempts);
 }
 
-async function submitNotice(args, context, identity, paths, key, claim, errorBeforeWrite) {
+async function submitNotice(provider, recipientId, messageId, messageText, context, identity, paths, key, claim, errorBeforeWrite) {
   let failureOutcome, error;
   try {
     if (errorBeforeWrite) throw errorBeforeWrite;
     beforeWrite(context.signal);
     await sendToCodex({ pipePath: identity.pipePath, contextThreadId: identity.threadId, threadId: identity.threadId,
-      message: noticeText(args), signal: context.signal });
+      message: noticeText(provider, recipientId, messageId, messageText), signal: context.signal });
   } catch (cause) {
     error = cause;
     failureOutcome = errorOutcome(storageError(cause) ? stateFailure() : cause);
@@ -272,12 +307,15 @@ function validatePrimary(message, fingerprint) {
   return message;
 }
 
-function newRecord(args, fingerprint, message) {
+function newRecord(paths, recipientId, messageId, fingerprint, text, message) {
   const now = Date.now();
-  return { message_id: args.message_id, session_id: args.session_id, fingerprint, message: args.message, manual: true,
+  return {
+    ...(paths.app !== DEFAULT_PANEL_APP ? { app: paths.app } : {}),
+    message_id: messageId, session_id: recipientId, fingerprint, message: text, manual: true,
     send_status: message?.status ?? 'sending', notice_status: message ? 'uncertain' : 'pending',
     notice_attempted: Boolean(message), notice_retryable: false,
-    sender_pid: process.pid, createdAt: now, updatedAt: now, ...(message ? { notice_error: missingNotice } : {}) };
+    sender_pid: process.pid, createdAt: now, updatedAt: now, ...(message ? { notice_error: missingNotice } : {}),
+  };
 }
 
 function noOverflowNotice(record) {
@@ -285,9 +323,12 @@ function noOverflowNotice(record) {
   if (record.notice_status !== 'pending') return;
   // 1.0.x can only see notice claims in state.json. It could have read the
   // primary ledger before our reservation and still acquire that shadow later.
-  // The shared primary prevents a repeat Claude write, but cannot fence its notice.
+  // The shared primary prevents a repeat peer write, but cannot fence its notice.
+  const isDefault = !record.app || record.app === DEFAULT_PANEL_APP;
   Object.assign(record, { notice_status: 'failed', notice_reason: 'state_unavailable',
-    notice_error: 'The owner notice was not posted: the compatible manual ledger is full. Check the owning Codex conversation; do not resend the Claude message.' });
+    notice_error: isDefault
+      ? 'The owner notice was not posted: the compatible manual ledger is full. Check the owning Codex conversation; do not resend the Claude message.'
+      : 'The owner notice was not posted: the manual ledger is full. Check the owning Codex conversation; do not resend the message.' });
 }
 
 function reconcile(paths, record, message, attempts, retryFailed) {
@@ -327,18 +368,18 @@ export async function manualSend(args, context = {}) {
 async function doManualSend(args, context, attempts) {
   const { signal } = context;
   throwIfStopped(signal);
-  if (!object(args) || Object.keys(args).some(key => !['session_id', 'message', 'message_id', 'retry_failed'].includes(key))) {
-    throw new Error('Manual send accepts only session_id, message, message_id and retry_failed.');
+  if (!object(args) || Object.keys(args).some(key => !['session_id', 'target_id', 'app', 'message', 'message_id', 'retry_failed'].includes(key))) {
+    throw new Error('Manual send accepts only session_id, target_id, app, message, message_id and retry_failed.');
   }
-  requiredText(args.session_id, 'Claude session ID', 256);
+  const { provider, recipientId } = resolveManualTarget(args);
   requiredText(args.message, 'Message', 65536);
   if (!args.message.isWellFormed()) throw failure('Message text must be valid Unicode. Correct it before sending.', 'invalid_argument');
   if (!safeId(args.message_id)) throw new Error('Manual send requires a stable, valid message_id.');
   const { identity, stateDir } = owningCodexContext(context);
-  const paths = ledgerPaths(stateDir, identity.threadId);
-  const route = routeFor(identity.threadId, args.session_id);
-  const fingerprint = fingerprintFor(route, args.message);
-  const key = recordKey(args.session_id, args.message_id);
+  const paths = ledgerPaths(stateDir, identity.threadId, provider);
+  const route = routeFor(identity.threadId, provider.id, recipientId);
+  const fingerprint = fingerprintFor(provider.direction, route, args.message);
+  const key = manualRecordKey(provider.id, recipientId, args.message_id);
   let message, record, recovered, retainedPrimary;
   const readPrimary = () => originalMessage(stateDir, route, args.message_id, signal, original => { message = validatePrimary(original, fingerprint); });
   try {
@@ -347,7 +388,7 @@ async function doManualSend(args, context, attempts) {
       const saved = checked(entry, key, paths);
       if (!saved) {
         if (args.retry_failed === true && !message) throw failure('No original manual send was found to retry.', 'invalid_argument');
-        const draft = newRecord(args, fingerprint, message);
+        const draft = newRecord(paths, recipientId, args.message_id, fingerprint, args.message, message);
         return message ? draft : beginAttempt(draft, attempts);
       }
       if (saved.fingerprint !== fingerprint) throw failure('This manual message_id already belongs to another message text.', 'id_conflict');
@@ -382,7 +423,7 @@ async function doManualSend(args, context, attempts) {
       }
     } catch (readError) { if (readError.reason === 'id_conflict') throw readError; }
     if (message?.status === 'submitted' || retainedPrimary) {
-      visible ??= newRecord(args, fingerprint, message);
+      visible ??= newRecord(paths, recipientId, args.message_id, fingerprint, args.message, message);
       visible.send_status = 'submitted';
     }
     if (visible && (visible.send_status !== 'sending' || !attempts.has(visible.attempt_id))) {
@@ -404,8 +445,8 @@ async function doManualSend(args, context, attempts) {
     try {
       beforeWrite(signal);
       const sendArgs = {
-        app: 'claude',
-        target_id: args.session_id,
+        app: provider.id,
+        target_id: recipientId,
         message: args.message,
         message_id: args.message_id,
         include_message: false,
@@ -413,7 +454,7 @@ async function doManualSend(args, context, attempts) {
       };
       const sent = await executeBridgeTool('send', sendArgs, { ...context, stateDir, manual: true });
       submittedDelivery = sent.delivery;
-      if (submittedDelivery?.status !== 'submitted') throw Object.assign(new Error('Manual Claude send returned an unsupported outcome.'), { deliveryUnknown: true });
+      if (submittedDelivery?.status !== 'submitted') throw Object.assign(new Error('Manual bridge send returned an unsupported outcome.'), { deliveryUnknown: true });
       primary = sent.outcome ?? outcome('submitted');
       if (primary.reason === 'already_submitted') fresh = false;
     } catch (error) {
@@ -453,15 +494,15 @@ async function doManualSend(args, context, attempts) {
   } catch (error) {
     if (!claim) return resultFor(args, route, record, message, submittedDelivery, { fresh, primary: primaryReceipt,
       notice: errorOutcome(storageError(error) ? stateFailure() : error) });
-    const settled = await submitNotice(args, context, identity, paths, key, claim, error);
+    const settled = await submitNotice(provider, recipientId, args.message_id, args.message, context, identity, paths, key, claim, error);
     return resultFor(args, route, settled.record, message, submittedDelivery, { fresh, primary: primaryReceipt, notice: settled.notice });
   }
   if (!claim) return resultFor(args, route, record, message, submittedDelivery, { fresh, primary: primaryReceipt });
-  const settled = await submitNotice(args, context, identity, paths, key, claim);
+  const settled = await submitNotice(provider, recipientId, args.message_id, args.message, context, identity, paths, key, claim);
   return resultFor(args, route, settled.record, message, submittedDelivery, { fresh, primary: primaryReceipt, notice: settled.notice });
 }
 
-/** Explicit retry must claim the same durable notice slot. It cannot send another Claude message. */
+/** Explicit retry must claim the same durable notice slot. It cannot send another peer message. */
 export async function retryManualNotice(args, context = {}) {
   const call = ensureCall(context.signal);
   const attempts = new Set();
@@ -472,13 +513,13 @@ export async function retryManualNotice(args, context = {}) {
 async function doRetryManualNotice(args, context, attempts) {
   const { signal } = context;
   throwIfStopped(signal);
-  if (!object(args) || Object.keys(args).some(key => !['session_id', 'message_id'].includes(key))) {
-    throw new Error('Notice retry accepts only session_id and message_id.');
+  if (!object(args) || Object.keys(args).some(key => !['session_id', 'target_id', 'app', 'message_id'].includes(key))) {
+    throw new Error('Notice retry accepts only session_id, target_id, app and message_id.');
   }
-  requiredText(args.session_id, 'Claude session ID', 256);
+  const { provider, recipientId } = resolveManualTarget(args);
   if (!safeId(args.message_id)) throw new Error('Notice retry requires the original valid message_id.');
   const { identity, stateDir } = owningCodexContext(context);
-  const route = routeFor(identity.threadId, args.session_id);
+  const route = routeFor(identity.threadId, provider.id, recipientId);
   // The copy is independent of the primary receipt. A validated primary row whose positive receipt is
   // still unsaved keeps that verdict; the durable copy claim alone decides this retry (R3S03).
   let message, primary;
@@ -487,8 +528,8 @@ async function doRetryManualNotice(args, context, attempts) {
     if (!message || error.outcome?.reason !== 'settlement_failed' || error.outcome.delivered !== true) throw error;
     primary = error.outcome;
   }
-  const paths = ledgerPaths(stateDir, identity.threadId);
-  const key = recordKey(args.session_id, args.message_id);
+  const paths = ledgerPaths(stateDir, identity.threadId, provider);
+  const key = manualRecordKey(provider.id, recipientId, args.message_id);
   const confirmed = 'Only a confirmed submitted manual message from this Codex task can retry its owner notice.';
   const open = record => unclaimedNotice(record) || (!record.overflow && record.notice_status === 'failed' && record.notice_retryable === true);
   let claim, originalArgs, claimError, previous, examined = false;
@@ -499,12 +540,12 @@ async function doRetryManualNotice(args, context, attempts) {
       if (!record || record.send_status !== 'submitted' ||
           (message && (message.fingerprint !== record.fingerprint || message.manual !== true))) throw new Error(confirmed);
       const text = record.message ?? message?.message;
-      if (text === undefined || fingerprintFor(route, text) !== record.fingerprint) throw new Error(confirmed);
+      if (text === undefined || fingerprintFor(provider.direction, route, text) !== record.fingerprint) throw new Error(confirmed);
       if (!open(record)) {
         throw failure('This owner notice is not safely retryable. Inspect the current Codex chat before taking another action.', 'prior_uncertain', { outcome: outcome('prior_uncertain') });
       }
       previous = { ...record };
-      originalArgs = { ...args, message: text };
+      originalArgs = { ...args, session_id: recipientId, message: text };
       claim = claimNotice(record, attempts);
       return claim;
     }, { signal, create: false });
@@ -517,9 +558,9 @@ async function doRetryManualNotice(args, context, attempts) {
         let saved;
         try { saved = checked(readManualEntry(paths, key).record, key, paths); } catch { /* cannot prove the slot is open */ }
         const text = saved?.message ?? message?.message;
-        if (saved?.send_status === 'submitted' && open(saved) && text !== undefined && fingerprintFor(route, text) === saved.fingerprint &&
+        if (saved?.send_status === 'submitted' && open(saved) && text !== undefined && fingerprintFor(provider.direction, route, text) === saved.fingerprint &&
             (!message || (message.fingerprint === saved.fingerprint && message.manual === true))) {
-          return resultFor({ ...args, message: text }, route, { ...saved, notice_retryable: true }, message, undefined, { primary, notice: errorOutcome(refused) });
+          return resultFor({ ...args, session_id: recipientId, message: text }, route, { ...saved, notice_retryable: true }, message, undefined, { primary, notice: errorOutcome(refused) });
         }
       }
       throw refused;
@@ -535,6 +576,6 @@ async function doRetryManualNotice(args, context, attempts) {
     } catch { /* cannot prove the old claim is still available */ }
     claimError = error;
   }
-  const settled = await submitNotice(originalArgs, context, identity, paths, key, claim, claimError);
+  const settled = await submitNotice(provider, recipientId, originalArgs.message_id, originalArgs.message, context, identity, paths, key, claim, claimError);
   return resultFor(originalArgs, route, settled.record, message, undefined, { primary, notice: settled.notice });
 }

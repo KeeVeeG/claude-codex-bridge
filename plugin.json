@@ -34,7 +34,7 @@
       "interface": {
         "displayName": "Multi-Agent Bridge",
         "shortDescription": "Send messages between Claude Code, Codex, and Google Antigravity.",
-        "longDescription": "Find conversations and send text between Claude Code, Codex, and Google Antigravity (App, IDE, and CLI). Works across desktop apps, IDEs, and terminals in any combination. Either side can start a conversation or reply. Windows uses native local transports; macOS reaches local Claude and Antigravity directly and Codex through a configured SSH host.",
+        "longDescription": "Find conversations and send text between Claude Code, Codex, and Google Antigravity (App, IDE, and CLI). Works across desktop apps, IDEs, and terminals in any combination. Any peer can start a conversation or reply. Windows uses native local transports; macOS reaches local Claude and Antigravity directly and Codex through a configured SSH host.",
         "developerName": "KeeVeeG",
         "category": "Productivity",
         "capabilities": ["Read", "Write"],
@@ -49,7 +49,7 @@
         "defaultPrompt": [
           "Find the Claude Code or Antigravity conversation I name and send it my message.",
           "Reply to the peer conversation that sent me this bridge message.",
-          "Open the conversation panel to search Claude sessions, read exchanged messages, and send manually.",
+          "Open the conversation panel to search peer conversations, read exchanged messages, and send manually.",
           "Check the bridge status and recent outgoing deliveries."
         ]
       }

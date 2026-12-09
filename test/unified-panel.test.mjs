@@ -1,0 +1,468 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { getBridgeConversation, listAllBridgeContacts } from '../lib/bridge-history.mjs';
+import { executeBridgeTool, PANEL_CATALOG } from '../lib/bridge-service.mjs';
+import { readManualRecords } from '../lib/manual-service.mjs';
+import { failure } from '../lib/outcome.mjs';
+import { createSession, finishMessage, recordMessage } from '../lib/store.mjs';
+import { encodeFrame, messageTool, mockPipe, nativeFixture } from './native-helpers.mjs';
+
+const hash = value => crypto.createHash('sha256').update(value).digest('hex');
+
+async function setupUnifiedPanelFixture(t, { withClaude = true, antigravityConversations = new Map(), noticeFailure } = {}) {
+  const fixture = await nativeFixture(t);
+  const owner = `codex-owner-${crypto.randomUUID()}`;
+  const claudeConfigDir = path.join(fixture.root, 'claude-config');
+  const registryDir = path.join(fixture.root, 'registry');
+  fs.mkdirSync(registryDir, { recursive: true });
+  fs.mkdirSync(path.join(claudeConfigDir, 'projects'), { recursive: true });
+
+  const notices = [];
+  const failureMode = { current: noticeFailure ?? null };
+  const codexPipe = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') {
+        socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, result: { tools: failureMode.current === 'schema' ? [] : [messageTool] } }));
+        return;
+      }
+      if (message.method === 'tools/call' && message.params.tool === 'send_message_to_thread') {
+        notices.push(message.params);
+        socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, result: { success: true, contentItems: [] } }));
+      }
+    },
+  });
+
+  let claudePipe = null;
+  let claudeSessionId = null;
+  const procStart = process.platform === 'win32' ? '133700000000000000' : 'Thu Oct  8 02:03:05 2026';
+  if (withClaude) {
+    claudePipe = await mockPipe(t);
+    claudeSessionId = crypto.randomUUID();
+    const token = crypto.randomUUID().replaceAll('-', '');
+    const pidDomain = `${process.platform}:${os.hostname().toLowerCase()}`;
+    fs.writeFileSync(path.join(registryDir, `${process.pid}.json`), JSON.stringify({
+      pid: process.pid,
+      sessionId: claudeSessionId,
+      name: 'Claude Live Session',
+      cwd: fixture.cwd,
+      entrypoint: 'cli',
+      procStart,
+      pidDomain,
+      messagingSocketPath: claudePipe.pipePath,
+    }));
+    const keyHash = hash(claudePipe.pipePath.toLowerCase());
+    fs.writeFileSync(path.join(registryDir, `${process.pid}.${keyHash}.key`), JSON.stringify({
+      peerToken: token,
+      procStartFt: procStart,
+      pidDomain,
+    }));
+  }
+
+  const agSent = [];
+  const agState = {
+    conversations: new Map(antigravityConversations),
+    listError: null,
+    listDelayMs: 0,
+    sendError: null,
+  };
+  const antigravity = {
+    async list({ signal }) {
+      if (agState.listDelayMs > 0) {
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(resolve, agState.listDelayMs);
+          signal?.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason ?? new Error('aborted')); }, { once: true });
+        });
+      }
+      if (agState.listError) throw agState.listError;
+      return {
+        conversations: [...agState.conversations.values()].filter(c => !c.archived),
+        warnings: [],
+      };
+    },
+    async get({ conversationId }) {
+      const found = agState.conversations.get(conversationId);
+      if (!found || found.archived) {
+        throw failure(`Antigravity conversation "${conversationId}" was not found or is archived.`, 'target_unavailable', { deliveryUnknown: false });
+      }
+      return found;
+    },
+    async send({ conversationId, title, text }) {
+      if (agState.sendError) throw agState.sendError;
+      const found = agState.conversations.get(conversationId);
+      if (!found || found.archived) {
+        throw failure(`Antigravity conversation "${conversationId}" was not found or is archived.`, 'target_unavailable', { deliveryUnknown: false });
+      }
+      agSent.push({ conversationId, title, text });
+      return { status: 'submitted', targetStatus: found.status ?? 'idle' };
+    },
+  };
+
+  const context = {
+    stateDir: fixture.stateDir,
+    registryDir,
+    metadata: { 'x-codex-turn-metadata': { thread_id: owner } },
+    env: {
+      CODEX_APP_TOOLS_PIPE_PATH: codexPipe.pipePath,
+      CLAUDE_CONFIG_DIR: claudeConfigDir,
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    },
+    processProbe: async () => ({ start: procStart }),
+    antigravity,
+  };
+
+  const claudeFrames = () => (claudePipe?.messages ?? []).filter(entry => entry.message?.type === 'user');
+  return { ...fixture, owner, claudeSessionId, claudePipe, claudeFrames, notices, failureMode, agState, agSent, context };
+}
+
+test('bridge_panel returns both Claude and Antigravity sessions with provider descriptors and zero noise when Antigravity is absent', async t => {
+  const agConvs = new Map([
+    ['ag-live-1', { conversation_id: 'ag-live-1', title: 'AG Feature Work', status: 'idle', project_id: 'repo-alpha', updated_at: '2026-12-09T10:00:00Z' }],
+    ['ag-busy-2', { conversation_id: 'ag-busy-2', title: 'AG Running Task', status: 'running', project_id: 'repo-beta', updated_at: '2026-12-09T11:00:00Z' }],
+  ]);
+  const f = await setupUnifiedPanelFixture(t, { withClaude: true, antigravityConversations: agConvs });
+
+  const panel = await executeBridgeTool('bridge_panel', {}, f.context);
+  assert.equal(panel.owner_thread_id, f.owner);
+  assert.equal(panel.application, 'codex');
+  assert.equal(panel.default_app, 'claude');
+  assert.deepEqual(panel.providers.map(p => [p.id, p.accent]), [['claude', '#D97757'], ['antigravity', '#4F8EF7']]);
+  assert.equal(panel.providers.every(p => !('entrypoint_labels' in p) && !('reason_overrides' in p)), true, 'public providers stay compact');
+
+  const metaCatalog = panel[PANEL_CATALOG];
+  assert.equal(metaCatalog.default_app, 'claude');
+  assert.equal(metaCatalog.providers.find(p => p.id === 'claude').entrypoint_labels.cli, 'Claude CLI');
+  assert.ok(metaCatalog.providers.find(p => p.id === 'antigravity').reason_overrides.route_unavailable);
+
+  const byKey = new Map(panel.sessions.map(s => [`${s.app}:${s.session_id}`, s]));
+  assert.equal(byKey.get(`claude:${f.claudeSessionId}`)?.live, true);
+  assert.equal(byKey.get('antigravity:ag-live-1')?.live, true);
+  assert.equal(byKey.get('antigravity:ag-live-1')?.project_id, 'repo-alpha');
+  assert.equal(byKey.get('antigravity:ag-busy-2')?.status, 'running');
+  assert.equal(typeof byKey.get('antigravity:ag-busy-2')?.last_activity_at, 'number');
+  assert.deepEqual(panel.warnings, []);
+
+  // When no Antigravity host / direct env / override exists, Antigravity adds zero warnings.
+  const noAgContext = { ...f.context, antigravity: undefined };
+  const panelNoAg = await executeBridgeTool('bridge_panel', {}, noAgContext);
+  assert.deepEqual(panelNoAg.warnings, []);
+  assert.deepEqual(panelNoAg[PANEL_CATALOG].warnings, []);
+  assert.equal(panelNoAg.sessions.some(s => s.app === 'claude'), true);
+  assert.equal(panelNoAg.sessions.some(s => s.app === 'antigravity'), false);
+});
+
+test('bridge_panel degrades gracefully under partial availability (Antigravity down OR Claude absent)', async t => {
+  const agConvs = new Map([
+    ['ag-hist-1', { conversation_id: 'ag-hist-1', title: 'AG Historical', status: 'idle', updated_at: '2026-12-09T09:00:00Z' }],
+  ]);
+  const f = await setupUnifiedPanelFixture(t, { withClaude: true, antigravityConversations: agConvs });
+
+  // Seed one historical Codex -> Antigravity delivery in the ledger.
+  const ownerLedger = createSession({ stateDir: f.stateDir, threadId: f.owner, cwd: f.cwd });
+  const route = { from: { kind: 'codex', id: f.owner }, to: { kind: 'antigravity', id: 'ag-hist-1' } };
+  recordMessage(ownerLedger, { id: 'seed-1', direction: 'to_antigravity', route, message: 'Prior AG contact' });
+  finishMessage(ownerLedger, 'seed-1', { status: 'submitted', route });
+
+  // (a) Antigravity host fails with private path/token in raw error -> sanitized warning, Claude still live, AG contact stays readable as live:false!
+  f.agState.listError = failure('Raw secret /private/path csrf=SUPERSECRET', 'route_unavailable');
+  const degraded = await executeBridgeTool('bridge_panel', {}, f.context);
+  assert.equal(degraded.sessions.some(s => s.app === 'claude' && s.session_id === f.claudeSessionId && s.live), true);
+  assert.equal(degraded.sessions.some(s => s.app === 'antigravity'), false, 'public sessions contain only live conversations');
+  const histAg = degraded[PANEL_CATALOG].sessions.find(s => s.app === 'antigravity' && s.session_id === 'ag-hist-1');
+  assert.ok(histAg, 'historical Antigravity contact remains in UI catalog');
+  assert.equal(histAg.live, false);
+  assert.ok(histAg.last_contact_at > 0);
+  assert.equal(degraded.warnings.length, 1);
+  assert.doesNotMatch(JSON.stringify(degraded), /SUPERSECRET|\/private\/path/);
+
+  // Claude send still works cleanly while Antigravity is down.
+  const claudeSend = await executeBridgeTool('panel_send', {
+    session_id: f.claudeSessionId,
+    message: 'Claude still works',
+    message_id: 'cl-while-ag-down',
+  }, f.context);
+  assert.equal(claudeSend.delivery.status, 'submitted');
+
+  // (b) Claude has 0 live sessions -> Antigravity sessions still list and send cleanly!
+  const fNoClaude = await setupUnifiedPanelFixture(t, { withClaude: false, antigravityConversations: agConvs });
+  const panelAgOnly = await executeBridgeTool('bridge_panel', {}, fNoClaude.context);
+  assert.equal(panelAgOnly.sessions.length, 1);
+  assert.equal(panelAgOnly.sessions[0].app, 'antigravity');
+  assert.equal(panelAgOnly.sessions[0].session_id, 'ag-hist-1');
+  const agSend = await executeBridgeTool('panel_send', {
+    app: 'antigravity',
+    target_id: 'ag-hist-1',
+    message: 'AG works without Claude',
+    message_id: 'ag-without-claude',
+  }, fNoClaude.context);
+  assert.equal(agSend.delivery.status, 'submitted');
+  assert.equal(agSend.notice_status, 'submitted');
+});
+
+test('panel_history for Antigravity joins both directions, skips peer-to-peer records cleanly, supports target_id, and isolates cursors across apps', async t => {
+  const sharedUuid = crypto.randomUUID();
+  const f = await setupUnifiedPanelFixture(t, { withClaude: true });
+
+  // Populate Codex owner ledger with sends to BOTH Claude and Antigravity sharing the SAME UUID!
+  const ownerLedger = createSession({ stateDir: f.stateDir, threadId: f.owner, cwd: f.cwd });
+  const agIncoming = createSession({ stateDir: f.stateDir, threadId: `antigravity:${sharedUuid}`, cwd: f.cwd });
+  const clIncoming = createSession({ stateDir: f.stateDir, threadId: `claude:${sharedUuid}`, cwd: f.cwd });
+
+  const toAg = { from: { kind: 'codex', id: f.owner }, to: { kind: 'antigravity', id: sharedUuid } };
+  const fromAg = { from: { kind: 'antigravity', id: sharedUuid }, to: { kind: 'codex', id: f.owner } };
+  const toCl = { from: { kind: 'codex', id: f.owner }, to: { kind: 'claude', id: sharedUuid } };
+  const agToCl = { from: { kind: 'antigravity', id: sharedUuid }, to: { kind: 'claude', id: sharedUuid } };
+  const clToAg = { from: { kind: 'claude', id: sharedUuid }, to: { kind: 'antigravity', id: sharedUuid } };
+
+  recordMessage(ownerLedger, { id: 'msg-1', direction: 'to_antigravity', route: toAg, message: 'Codex to AG 1' });
+  finishMessage(ownerLedger, 'msg-1', { status: 'submitted', route: toAg });
+  recordMessage(agIncoming, { id: 'msg-2', direction: 'to_codex', route: fromAg, message: 'AG to Codex 2' });
+  finishMessage(agIncoming, 'msg-2', { status: 'submitted', route: fromAg });
+  // Peer-to-peer records in both peer ledgers must NOT trigger RECORD_INVALID!
+  recordMessage(agIncoming, { id: 'p2p-1', direction: 'to_claude', route: agToCl, message: 'AG to Claude peer' });
+  finishMessage(agIncoming, 'p2p-1', { status: 'submitted', route: agToCl });
+  recordMessage(clIncoming, { id: 'p2p-2', direction: 'to_antigravity', route: clToAg, message: 'Claude to AG peer' });
+  finishMessage(clIncoming, 'p2p-2', { status: 'submitted', route: clToAg });
+  // Same-UUID Claude records must never bleed into Antigravity history!
+  recordMessage(ownerLedger, { id: 'cl-1', direction: 'to_claude', route: toCl, message: 'Codex to Claude 1' });
+  finishMessage(ownerLedger, 'cl-1', { status: 'submitted', route: toCl });
+  recordMessage(ownerLedger, { id: 'cl-2', direction: 'to_claude', route: toCl, message: 'Codex to Claude 2' });
+  finishMessage(ownerLedger, 'cl-2', { status: 'submitted', route: toCl });
+
+  // Verify one-pass listAllBridgeContacts sees both apps accurately with zero warnings.
+  const allContacts = await listAllBridgeContacts({ stateDir: f.stateDir, ownerThreadId: f.owner });
+  assert.deepEqual(allContacts.warnings, []);
+  assert.equal(allContacts.byApp.get('antigravity').contacts.has(sharedUuid), true);
+  assert.equal(allContacts.byApp.get('claude').contacts.has(sharedUuid), true);
+
+  // panel_history works with target_id and returns only Antigravity two-way messages, zero warnings.
+  const agHist = await executeBridgeTool('panel_history', { app: 'antigravity', target_id: sharedUuid }, f.context);
+  assert.equal(agHist.app, 'antigravity');
+  assert.equal(agHist.session_id, sharedUuid);
+  assert.deepEqual(agHist.warnings, []);
+  assert.deepEqual(agHist.messages.map(m => [m.id, m.direction, m.message]), [
+    ['msg-1', 'to_antigravity', 'Codex to AG 1'],
+    ['msg-2', 'to_codex', 'AG to Codex 2'],
+  ]);
+
+  // Conflicting session_id and target_id rejects cleanly.
+  await assert.rejects(
+    executeBridgeTool('panel_history', { app: 'antigravity', session_id: sharedUuid, target_id: 'other-id' }, f.context),
+    err => err.reason === 'invalid_argument',
+  );
+
+  // Pagination works in both civil & commit order for Antigravity, AND Claude cursor rejects on Antigravity (even with identical UUID!).
+  for (const historyOrder of [undefined, 'commit']) {
+    const p1 = await getBridgeConversation({ stateDir: f.stateDir, ownerThreadId: f.owner, app: 'antigravity', sessionId: sharedUuid, limit: 1, historyOrder });
+    assert.equal(p1.has_more, true);
+    assert.equal(p1.messages.length, 1);
+    const p2 = await getBridgeConversation({ stateDir: f.stateDir, ownerThreadId: f.owner, app: 'antigravity', sessionId: sharedUuid, limit: 1, cursor: p1.next_cursor });
+    assert.equal(p2.has_more, false);
+    assert.deepEqual([...p2.messages, ...p1.messages].map(m => m.id).sort(), ['msg-1', 'msg-2']);
+
+    const clPage = await getBridgeConversation({ stateDir: f.stateDir, ownerThreadId: f.owner, app: 'claude', sessionId: sharedUuid, limit: 1, historyOrder });
+    assert.ok(clPage.next_cursor);
+    await assert.rejects(
+      getBridgeConversation({ stateDir: f.stateDir, ownerThreadId: f.owner, app: 'antigravity', sessionId: sharedUuid, cursor: clPage.next_cursor }),
+      /Invalid conversation cursor/,
+    );
+    await assert.rejects(
+      getBridgeConversation({ stateDir: f.stateDir, ownerThreadId: f.owner, app: 'claude', sessionId: sharedUuid, cursor: p1.next_cursor }),
+      /Invalid conversation cursor/,
+    );
+  }
+});
+
+test('panel_send to Antigravity covers idle/running queued receipt, human framing, idempotency, retry_failed, pre-write refusal, and panel_retry_notice', async t => {
+  const agConvs = new Map([
+    ['ag-idle', { conversation_id: 'ag-idle', title: 'Idle AG', status: 'idle' }],
+    ['ag-running', { conversation_id: 'ag-running', title: 'Running AG', status: 'running' }],
+    ['ag-archived', { conversation_id: 'ag-archived', title: 'Archived AG', status: 'idle', archived: true }],
+  ]);
+  const f = await setupUnifiedPanelFixture(t, { withClaude: false, antigravityConversations: agConvs });
+
+  // 1. Idle target: submitted, manual human framing, Codex notice names Antigravity conversation.
+  const idleRes = await executeBridgeTool('panel_send', {
+    app: 'antigravity',
+    session_id: 'ag-idle',
+    message: 'Manual hello to idle AG',
+    message_id: 'ag-manual-idle',
+  }, f.context);
+  assert.equal(idleRes.delivery.status, 'submitted');
+  assert.equal(idleRes.delivery.to.app, 'antigravity');
+  assert.equal(idleRes.delivery.accepted_into_queue, undefined);
+  assert.equal(idleRes.manual, true);
+  assert.equal(idleRes.notice_status, 'submitted');
+  assert.equal(f.agSent.length, 1);
+  assert.equal(f.agSent[0].title, 'Manual bridge message from Codex');
+  assert.match(f.agSent[0].text, /manual="true"/);
+  assert.match(f.agSent[0].text, /Your user typed this in another conversation’s panel/);
+  assert.equal(f.notices.length, 1);
+  assert.match(f.notices[0].arguments.prompt, /^\[User sent to Antigravity conversation "ag-idle"; bridge message "ag-manual-idle"; context only\]/);
+
+  // Idempotent replay neither resends to Antigravity nor posts another Codex notice.
+  const idleReplay = await executeBridgeTool('panel_send', {
+    app: 'antigravity',
+    target_id: 'ag-idle',
+    message: 'Manual hello to idle AG',
+    message_id: 'ag-manual-idle',
+  }, f.context);
+  assert.equal(idleReplay.outcome.reason, 'already_submitted');
+  assert.equal(f.agSent.length, 1);
+  assert.equal(f.notices.length, 1);
+
+  // 2. Running target: sets delivery.accepted_into_queue = true (and replay preserves it!).
+  const runRes = await executeBridgeTool('panel_send', {
+    app: 'antigravity',
+    session_id: 'ag-running',
+    message: 'Queued manual message',
+    message_id: 'ag-manual-run',
+  }, f.context);
+  assert.equal(runRes.delivery.status, 'submitted');
+  assert.equal(runRes.delivery.accepted_into_queue, true);
+  const runReplay = await executeBridgeTool('panel_send', {
+    app: 'antigravity',
+    session_id: 'ag-running',
+    message: 'Queued manual message',
+    message_id: 'ag-manual-run',
+  }, f.context);
+  assert.equal(runReplay.delivery.accepted_into_queue, true);
+  assert.equal(f.agSent.length, 2);
+
+  // 3. Pre-write refusals (404 / archived / overlong) post zero Codex notices and never write primary ledger.
+  const missingRes = await executeBridgeTool('panel_send', {
+    app: 'antigravity',
+    session_id: 'ag-missing',
+    message: 'Will not send',
+    message_id: 'ag-refused-404',
+  }, f.context);
+  assert.equal(missingRes.delivery.status, 'failed');
+  assert.equal(missingRes.outcome.delivered, false);
+  assert.equal(missingRes.outcome.reason, 'target_unavailable');
+  assert.equal(f.notices.length, 2);
+
+  const archivedRes = await executeBridgeTool('panel_send', {
+    app: 'antigravity',
+    session_id: 'ag-archived',
+    message: 'Will not send archived',
+    message_id: 'ag-refused-arch',
+  }, f.context);
+  assert.equal(archivedRes.delivery.status, 'failed');
+  assert.equal(archivedRes.outcome.delivered, false);
+  assert.equal(f.notices.length, 2);
+
+  const overlongRes = await executeBridgeTool('panel_send', {
+    app: 'antigravity',
+    session_id: 'ag-idle',
+    message: 'x'.repeat(20_000),
+    message_id: 'ag-refused-overlong',
+  }, { ...f.context, platform: 'win32' });
+  assert.equal(overlongRes.delivery.status, 'failed');
+  assert.equal(overlongRes.outcome.delivered, false);
+  assert.equal(overlongRes.outcome.reason, 'queued_message_too_long');
+  assert.equal(f.agSent.length, 2);
+  assert.equal(f.notices.length, 2);
+
+  // Fix missing conversation and retry with retry_failed: true using same message_id.
+  f.agState.conversations.set('ag-missing', { conversation_id: 'ag-missing', title: 'Now Open', status: 'idle' });
+  const retriedSend = await executeBridgeTool('panel_send', {
+    app: 'antigravity',
+    session_id: 'ag-missing',
+    message: 'Will not send',
+    message_id: 'ag-refused-404',
+    retry_failed: true,
+  }, f.context);
+  assert.equal(retriedSend.delivery.status, 'submitted');
+  assert.equal(retriedSend.notice_status, 'submitted');
+  assert.equal(f.agSent.length, 3);
+  assert.equal(f.notices.length, 3);
+
+  // 4. panel_retry_notice after definitive Codex notice failure posts notice WITHOUT resending Antigravity!
+  f.failureMode.current = 'schema';
+  const failedNotice = await executeBridgeTool('panel_send', {
+    app: 'antigravity',
+    session_id: 'ag-idle',
+    message: 'Notice will fail first',
+    message_id: 'ag-notice-retry',
+  }, f.context);
+  assert.equal(failedNotice.delivery.status, 'submitted');
+  assert.equal(failedNotice.notice_status, 'failed');
+  assert.equal(failedNotice.notice_retryable, true);
+  assert.equal(failedNotice.notice_retry_action, 'panel_retry_notice');
+  assert.equal(f.agSent.length, 4);
+  assert.equal(f.notices.length, 3);
+
+  f.failureMode.current = null;
+  const retriedNotice = await executeBridgeTool('panel_retry_notice', {
+    app: 'antigravity',
+    target_id: 'ag-idle',
+    message_id: 'ag-notice-retry',
+  }, f.context);
+  assert.equal(retriedNotice.delivery.status, 'submitted');
+  assert.equal(retriedNotice.notice_status, 'submitted');
+  assert.equal(retriedNotice.notice_retryable, false);
+  assert.equal(f.agSent.length, 4, 'panel_retry_notice must never resend to Antigravity');
+  assert.equal(f.notices.length, 4);
+  assert.match(f.notices[3].arguments.prompt, /^\[User sent to Antigravity conversation "ag-idle"; bridge message "ag-notice-retry"; context only\]/);
+});
+
+test('manual ledger partitions isolate identical session_id UUID and message_id across Claude and Antigravity while keeping Claude v1.0.6 format intact', async t => {
+  const f = await setupUnifiedPanelFixture(t, { withClaude: true });
+  const sharedId = f.claudeSessionId;
+  // Register an Antigravity conversation with the EXACT SAME UUID as the live Claude session!
+  f.agState.conversations.set(sharedId, { conversation_id: sharedId, title: 'Same UUID AG', status: 'idle' });
+  const sharedMsgId = 'shared-manual-id';
+
+  const claudeRes = await executeBridgeTool('panel_send', {
+    session_id: sharedId,
+    message: 'Message intended for Claude only',
+    message_id: sharedMsgId,
+  }, f.context);
+  const agRes = await executeBridgeTool('panel_send', {
+    app: 'antigravity',
+    session_id: sharedId,
+    message: 'Message intended for Antigravity only',
+    message_id: sharedMsgId,
+  }, f.context);
+
+  assert.equal(claudeRes.delivery.status, 'submitted');
+  assert.equal(agRes.delivery.status, 'submitted');
+  assert.equal(f.claudeFrames().length, 1);
+  assert.equal(f.agSent.length, 1);
+
+  // Verify on-disk partitioning: Claude stays at manual/<ownerKey>/state.json with NO app field (v1.0.6 compatible),
+  // Antigravity lives at manual/<ownerKey>/antigravity/state.json WITH app: 'antigravity'.
+  const ownerKey = hash(f.owner);
+  const claudeLedgerPath = path.join(f.stateDir, 'manual', ownerKey, 'state.json');
+  const agLedgerPath = path.join(f.stateDir, 'manual', ownerKey, 'antigravity', 'state.json');
+  const claudeLedger = JSON.parse(fs.readFileSync(claudeLedgerPath, 'utf8'));
+  const agLedger = JSON.parse(fs.readFileSync(agLedgerPath, 'utf8'));
+
+  assert.equal(Object.hasOwn(claudeLedger, 'app'), false, 'Claude manual ledger must omit app for v1.0.6 compatibility');
+  assert.equal(agLedger.app, 'antigravity');
+  const clKey = hash(JSON.stringify([sharedId, sharedMsgId]));
+  const agKey = hash(JSON.stringify(['antigravity', sharedId, sharedMsgId]));
+  assert.notEqual(clKey, agKey);
+  assert.ok(claudeLedger.records[clKey]);
+  assert.equal(Object.hasOwn(claudeLedger.records[clKey], 'app'), false);
+  assert.ok(agLedger.records[agKey]);
+  assert.equal(agLedger.records[agKey].app, 'antigravity');
+
+  // readManualRecords isolates by app and combines on owner scan.
+  const clRecords = readManualRecords({ stateDir: f.stateDir, threadId: f.owner, app: 'claude' });
+  const agRecords = readManualRecords({ stateDir: f.stateDir, threadId: f.owner, app: 'antigravity' });
+  const allRecords = readManualRecords({ stateDir: f.stateDir, threadId: f.owner });
+  assert.deepEqual(clRecords.map(r => r.message), ['Message intended for Claude only']);
+  assert.deepEqual(agRecords.map(r => r.message), ['Message intended for Antigravity only']);
+  assert.equal(allRecords.length, 2);
+
+  // panel_history returns each app's exact message without cross-contamination!
+  const clHistory = await executeBridgeTool('panel_history', { session_id: sharedId }, f.context);
+  const agHistory = await executeBridgeTool('panel_history', { app: 'antigravity', session_id: sharedId }, f.context);
+  assert.deepEqual(clHistory.messages.map(m => [m.direction, m.message]), [['to_claude', 'Message intended for Claude only']]);
+  assert.deepEqual(agHistory.messages.map(m => [m.direction, m.message]), [['to_antigravity', 'Message intended for Antigravity only']]);
+});

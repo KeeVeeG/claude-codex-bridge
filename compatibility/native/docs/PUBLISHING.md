@@ -43,7 +43,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Claude marketplace validation failed' }
 Then run the two Windows checks against the released 1.0.6. Export the pinned Git tag `v1.0.6` into an empty disposable directory (`git archive v1.0.6 --output=bridge-106.tar`, then extract that archive there).
 
 - **Released writer:** `node test/released-writer.mjs <export-directory>`. It requires the real-writer test to pass and rejects a skipped test or the wrong version. The ordinary suite without the export does not cover the released writer.
-- **Packaged upgrade:** `node test/packaged-upgrade.mjs "dist/multi-agent-bridge-$version.zip" <export-directory>`. In a disposable profile it installs 1.0.6 into both clients with the real `claude.exe` and Codex CLIs, upgrades with the packaged ZIP's installer, and verifies that each client loads the packaged version and panel. It does not use or change your own profile.
+- **Packaged upgrade:** `node test/packaged-upgrade.mjs "dist/multi-agent-bridge-$version.zip" <export-directory>`. In a disposable profile it installs 1.0.6 into Claude and Codex with the real `claude.exe` and Codex CLIs, upgrades with the packaged ZIP's installer, and verifies that each client loads the packaged version and panel. It does not use or change your own profile.
 
 The packager writes these artifacts under `dist/`:
 

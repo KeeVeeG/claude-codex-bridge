@@ -46,6 +46,38 @@ function readPinnedSidecarEnv(configUrl = STAGED_MCP_CONFIG_URL) {
   return pinned;
 }
 
+function createStderrWriter(stderr) {
+  let pendingWrites = 0;
+  let finished = false;
+  const ignoreStderrError = () => {};
+  const detachIfDone = () => {
+    if (finished && pendingWrites === 0) stderr?.off?.('error', ignoreStderrError);
+  };
+  stderr?.on?.('error', ignoreStderrError);
+  return {
+    write(text) {
+      if (!stderr || stderr.destroyed || stderr.writableEnded) return;
+      pendingWrites++;
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        pendingWrites--;
+        detachIfDone();
+      };
+      try {
+        stderr.write(text, done);
+      } catch {
+        done();
+      }
+    },
+    dispose() {
+      finished = true;
+      detachIfDone();
+    },
+  };
+}
+
 export async function runAntigravityHostSidecar({
   env = process.env,
   argv = process.argv.slice(2),
@@ -56,121 +88,125 @@ export async function runAntigravityHostSidecar({
   livenessTimeoutMs = DEFAULT_LIVENESS_TIMEOUT_MS,
   livenessFailureLimit = DEFAULT_LIVENESS_FAILURE_LIMIT,
 } = {}) {
-  if (hasUnsafeNodeDebug(env)) {
-    stderr.write(`Antigravity bridge host did not start: ${UNSAFE_NODE_DEBUG_ADVICE}\n`);
-    return 1;
-  }
-  const lsAddress = env.ANTIGRAVITY_LS_ADDRESS;
-  const csrfToken = env.ANTIGRAVITY_CSRF_TOKEN;
-  if (!lsAddress || !csrfToken) {
-    stderr.write('Antigravity bridge host requires ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN in the environment.\n');
-    return 1;
-  }
-
-  const effectiveEnv = { ...env };
-  const pinned = readPinnedSidecarEnv(configUrl);
-  for (const key of PINNED_SIDECAR_KEYS) {
-    if (!effectiveEnv[key] && pinned[key]) effectiveEnv[key] = pinned[key];
-  }
-
-  let host;
+  const logError = createStderrWriter(stderr);
   try {
-    const stateDir = defaultStateDir({ env: effectiveEnv });
-    const existing = await findLiveAntigravityHostForLs({ stateDir, lsAddress, csrfToken });
-    if (existing) {
-      stderr.write(`Antigravity bridge host is already running for this Language Server (pid ${existing.pid}, port ${existing.port}).\n`);
-      return 0;
+    if (hasUnsafeNodeDebug(env)) {
+      logError.write(`Antigravity bridge host did not start: ${UNSAFE_NODE_DEBUG_ADVICE}\n`);
+      return 1;
     }
-    host = await startAntigravityHostServer({
-      stateDir,
-      lsAddress,
-      csrfToken,
-      env: effectiveEnv,
-      unref: false,
-    });
-  } catch (error) {
-    stderr.write(`Antigravity bridge host failed to start: ${error instanceof Error ? error.message : 'unknown error'}\n`);
-    return 1;
-  }
+    const lsAddress = env.ANTIGRAVITY_LS_ADDRESS;
+    const csrfToken = env.ANTIGRAVITY_CSRF_TOKEN;
+    if (!lsAddress || !csrfToken) {
+      logError.write('Antigravity bridge host requires ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN in the environment.\n');
+      return 1;
+    }
 
-  const exitOnStdinClose = argv.includes('--exit-on-stdin-close');
-  await new Promise(resolve => {
-    let stopping = false;
-    let probing = false;
-    let consecutiveFailures = 0;
-    let probeController = null;
-    let livenessTimer = null;
+    const effectiveEnv = { ...env };
+    const pinned = readPinnedSidecarEnv(configUrl);
+    for (const key of PINNED_SIDECAR_KEYS) {
+      if (!effectiveEnv[key] && pinned[key]) effectiveEnv[key] = pinned[key];
+    }
 
-    const shutdown = () => {
-      if (stopping) return;
-      stopping = true;
-      if (livenessTimer) {
-        clearInterval(livenessTimer);
-        livenessTimer = null;
+    let host;
+    try {
+      const stateDir = defaultStateDir({ env: effectiveEnv });
+      const existing = await findLiveAntigravityHostForLs({ stateDir, lsAddress, csrfToken });
+      if (existing) {
+        logError.write(`Antigravity bridge host is already running for this Language Server (pid ${existing.pid}, port ${existing.port}).\n`);
+        return 0;
       }
-      if (probeController) {
-        try { probeController.abort(); } catch { /* ignore */ }
-        probeController = null;
-      }
-      process.off('SIGINT', shutdown);
-      process.off('SIGTERM', shutdown);
-      if (exitOnStdinClose) {
-        stdin.off('end', shutdown);
-        stdin.off('close', shutdown);
-        stdin.off('error', shutdown);
-      }
-      Promise.resolve(host.close()).catch(() => {}).then(resolve);
-    };
+      host = await startAntigravityHostServer({
+        stateDir,
+        lsAddress,
+        csrfToken,
+        env: effectiveEnv,
+        unref: false,
+      });
+    } catch (error) {
+      logError.write(`Antigravity bridge host failed to start: ${error instanceof Error ? error.message : 'unknown error'}\n`);
+      return 1;
+    }
 
-    if (Number.isFinite(livenessIntervalMs) && livenessIntervalMs > 0) {
-      livenessTimer = setInterval(async () => {
-        if (stopping || probing) return;
-        probing = true;
-        probeController = new AbortController();
-        try {
-          await listAntigravityConversationsDirect({
-            lsAddress,
-            csrfToken,
-            limit: 1,
-            signal: probeController.signal,
-            timeoutMs: livenessTimeoutMs,
-          });
-          consecutiveFailures = 0;
-        } catch (error) {
-          if (stopping) return;
-          if (error?.reason === 'route_unavailable' || error?.reason === 'access_denied') {
-            consecutiveFailures++;
-            if (consecutiveFailures >= livenessFailureLimit) {
-              try {
-                stderr.write('Antigravity Language Server is no longer reachable; shutting down bridge host.\n');
-              } catch { /* ignore closed stderr pipe */ }
-              shutdown();
-            }
-          }
-        } finally {
-          probing = false;
+    const exitOnStdinClose = argv.includes('--exit-on-stdin-close');
+    await new Promise(resolve => {
+      let stopping = false;
+      let probing = false;
+      let consecutiveFailures = 0;
+      let probeController = null;
+      let livenessTimer = null;
+
+      const shutdown = () => {
+        if (stopping) return;
+        stopping = true;
+        if (livenessTimer) {
+          clearInterval(livenessTimer);
+          livenessTimer = null;
+        }
+        if (probeController) {
+          try { probeController.abort(); } catch { /* ignore */ }
           probeController = null;
         }
-      }, livenessIntervalMs);
-      livenessTimer.unref?.();
-    }
+        process.off('SIGINT', shutdown);
+        process.off('SIGTERM', shutdown);
+        if (exitOnStdinClose) {
+          stdin.off('end', shutdown);
+          stdin.off('close', shutdown);
+          stdin.off('error', shutdown);
+        }
+        Promise.resolve(host.close()).catch(() => {}).then(resolve);
+      };
 
-    process.on('SIGINT', shutdown);
-    process.on('SIGTERM', shutdown);
-    if (exitOnStdinClose) {
-      if (stdin.destroyed || stdin.readableEnded) {
-        shutdown();
-        return;
+      if (Number.isFinite(livenessIntervalMs) && livenessIntervalMs > 0) {
+        livenessTimer = setInterval(async () => {
+          if (stopping || probing) return;
+          probing = true;
+          probeController = new AbortController();
+          try {
+            await listAntigravityConversationsDirect({
+              lsAddress,
+              csrfToken,
+              limit: 1,
+              signal: probeController.signal,
+              timeoutMs: livenessTimeoutMs,
+            });
+            consecutiveFailures = 0;
+          } catch (error) {
+            if (stopping) return;
+            if (error?.reason === 'route_unavailable' || error?.reason === 'access_denied') {
+              consecutiveFailures++;
+              if (consecutiveFailures >= livenessFailureLimit) {
+                logError.write('Antigravity Language Server is no longer reachable; shutting down bridge host.\n');
+                shutdown();
+              }
+            }
+          } finally {
+            probing = false;
+            probeController = null;
+          }
+        }, livenessIntervalMs);
+        livenessTimer.unref?.();
       }
-      stdin.on('end', shutdown);
-      stdin.on('close', shutdown);
-      stdin.on('error', shutdown);
-      stdin.resume();
-    }
-  });
-  return 0;
+
+      process.on('SIGINT', shutdown);
+      process.on('SIGTERM', shutdown);
+      if (exitOnStdinClose) {
+        if (stdin.destroyed || stdin.readableEnded) {
+          shutdown();
+          return;
+        }
+        stdin.on('end', shutdown);
+        stdin.on('close', shutdown);
+        stdin.on('error', shutdown);
+        stdin.resume();
+      }
+    });
+    return 0;
+  } finally {
+    logError.dispose();
+  }
 }
 
 if (isMainModule(import.meta.url)) {
+  process.stderr.on('error', () => {});
   process.exitCode = await runAntigravityHostSidecar();
 }

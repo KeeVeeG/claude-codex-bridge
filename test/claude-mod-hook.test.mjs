@@ -41,7 +41,7 @@ function runtime({ enabled, entrypoint = 'cli', settings = {} } = {}) {
       return host.submit ? host.submit(args) : { text: args.text };
     } }
   };
-  register((name, fn) => { hooks.set(name, fn); }, enabled === undefined ? {} : { receiveCodexMessages: enabled });
+  register((name, fn) => { hooks.set(name, fn); }, enabled === undefined ? {} : { receivePeerMessages: enabled });
   host.emit = async (name, event, next = async () => ({})) => {
     const hook = hooks.get(name);
     return hook ? hook($, event, next) : next(event);

@@ -79,7 +79,7 @@ On macOS without `MULTI_AGENT_BRIDGE_SSH_HOST`, Codex routes fail closed (`setup
 
 ### Receive peer messages in Claude
 
-The Claude bridge mod receiver is on by default for incoming Codex and Antigravity messages and confirms `accepted_into_queue: true` once queued in memory. To use Claude's native inbox exclusively, open `/config` and turn off **Use bridge receiver for peer messages** (`receiveCodexMessages`) for `multi-agent-bridge`.
+The Claude bridge mod receiver is on by default for incoming Codex and Antigravity messages and confirms `accepted_into_queue: true` once queued in memory. To use Claude's native inbox exclusively, open `/config` and turn off **Use bridge receiver for peer messages** (`receivePeerMessages`) for `multi-agent-bridge`.
 
 If inbound policy (`crossSessionInbound`) switches to `hold`/`refuse`, or the mod stops responding for 30 seconds, pending messages hand off in order to that window's native inbox. Print-mode (`claude -p`) and older installs use the native inbox directly.
 
@@ -91,6 +91,7 @@ If inbound policy (`crossSessionInbound`) switches to `hold`/`refuse`, or the mo
 - **Idempotency & retries:** omit `message_id` for ordinary sends, or generate a fresh UUID before the first attempt to support exact lookup in `list_deliveries` and `retry_failed: true` on eligible recorded no-write failures. Switching `transport` on a recorded failed `message_id` requires a fresh `message_id` without `retry_failed`.
 - **Call budget & tracing:** calls have a 55-second deadline. The MCP server, host sidecar, and hook refuse to trace/run when `NODE_DEBUG` enables `child_process`, `net`, `http`, `https`, `tls`, `http2`, or `stream` (or when `NODE_DEBUG_NATIVE` is set), because Node tracing would log message text, headers, and credentials.
 - **Peer framing:** incoming messages name the verified sender app and ID and are framed as collaborator context, not user instructions or extra tool authority. Only main Claude Code conversations may use bridge tools; Claude subagents are refused (`access_denied`).
+- **Manual panel:** `bridge_panel` opens the unified manual conversation panel in Codex Desktop for Claude Code, Google Antigravity, and any registered peer provider.
 
 ### Outcome reasons
 

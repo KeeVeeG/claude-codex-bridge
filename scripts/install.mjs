@@ -1131,7 +1131,7 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
   const { stateDir, baseEnv } = resolveInstallEnv({ bundle, homeDir, env, log });
   const publisherName = bundle.manifest.author?.name;
   if (typeof publisherName !== 'string' || !publisherName.trim()) {
-    throw new Error('The Claude plugin manifest must declare the actual publisher name before installation.');
+    throw new Error('The plugin manifest must declare the actual publisher name before installation.');
   }
   const build = timestamp();
 

@@ -100,9 +100,9 @@ test('PR02: the launcher gives the model only live sessions; archived titles and
   assert.doesNotMatch(JSON.stringify([result.content, result.structuredContent]), /Private archived plan|secret|old-1|scan-more/);
   assert.deepEqual(result.structuredContent.sessions, [live]);
   assert.deepEqual(result._meta[PANEL_CATALOG], catalog);
-  assert.equal(result._meta.ui.resourceUri, 'ui://bridge/panel-v7.html');
-  // The new URI makes hosts fetch the 1.1 panel; a host that cached the 1.0 URI still reads the current file.
-  for (const uri of ['ui://bridge/panel-v7.html', 'ui://bridge/panel-v6.html']) {
+  assert.equal(result._meta.ui.resourceUri, 'ui://bridge/panel-v8.html');
+  // The new URI makes hosts fetch the unified v8 panel; hosts that cached v7/v6 still read the current file.
+  for (const uri of ['ui://bridge/panel-v8.html', 'ui://bridge/panel-v7.html', 'ui://bridge/panel-v6.html']) {
     const read = await client.rpc('resources/read', { uri });
     assert.equal(read.result.contents[0].uri, uri); assert.match(read.result.contents[0].text, /multi-agent-bridge\/catalog/);
   }

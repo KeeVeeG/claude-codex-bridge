@@ -6,6 +6,18 @@ import { verifiedClaudeSessions } from './sessions.mjs';
 import { listBridgeContacts, validateHistoryOwner, validateClaudeHistoryId } from '../../bridge-history.mjs';
 import { throwIfAborted } from '../../call-time.mjs';
 
+export const PUBLIC_CLAUDE_CATALOG_WARNINGS = new Set([
+  'Some Claude custom title metadata was unreadable or unsafe; a fallback title is shown.',
+  'Some Claude conversation metadata was unreadable or unsafe and was skipped. Check read access, then retry.',
+  'Some Claude inboxes could not be verified.',
+  'Some live Claude session identifiers are unsupported.',
+  'The live Claude session registry could not be read.',
+  'The Claude project metadata directory changed during the read; native metadata was skipped. Refresh to retry.',
+  'The Claude project metadata directory could not be verified; native metadata was skipped. Check read access, then retry.',
+  'Some Claude project metadata directories changed during the read and were skipped. Refresh to retry.',
+  'Some Claude project metadata directories could not be verified. Check read access, then retry.',
+]);
+
 const MAX_PROJECTS = 256;
 const MAX_HISTORY_FILES = 4096;
 const WINDOW_BYTES = 64 * 1024;
@@ -255,7 +267,7 @@ async function scanNative(root, before, signal, warnings) {
  * the live sessions or bridge contacts, which are always current observations.
  */
 export async function listClaudeConversations({ registryDir, projectsDir = path.join(os.homedir(), '.claude', 'projects'),
-  stateDir, ownerThreadId, cursor, signal, probe } = {}) {
+  stateDir, ownerThreadId, cursor, signal, probe, exchange } = {}) {
   validateHistoryOwner(ownerThreadId);
   checkCancellation(signal);
   const warnings = new Set();
@@ -274,8 +286,8 @@ export async function listClaudeConversations({ registryDir, projectsDir = path.
       liveSessions.push(live);
     }
   } catch { warnings.add('The live Claude session registry could not be read.'); }
-  const exchange = await listBridgeContacts({ stateDir, ownerThreadId, signal });
-  for (const warning of exchange.warnings) warnings.add(warning);
+  const resolvedExchange = exchange === undefined ? await listBridgeContacts({ stateDir, ownerThreadId, signal }) : exchange;
+  for (const warning of resolvedExchange.warnings ?? []) warnings.add(warning);
   // Keep native metadata private until final ancestor checks pass. A root or
   // project replacement cannot authorize following a new junction and cannot
   // turn earlier snapshots into catalog results for a different directory.
@@ -310,14 +322,14 @@ export async function listClaudeConversations({ registryDir, projectsDir = path.
       entrypoint: live.entrypoint,
       last_activity_at: prior?.last_activity_at ?? null, last_contact_at: null });
   }
-  for (const [sessionId, lastContact] of exchange.contacts) {
+  for (const [sessionId, lastContact] of resolvedExchange.contacts) {
     const prior = conversations.get(sessionId) ?? { session_id: sessionId, title: '', cwd: '', live: false,
       last_activity_at: null, last_contact_at: null };
     prior.last_contact_at = lastContact;
     conversations.set(sessionId, prior);
   }
   const result = [...conversations.values()]
-    .sort((left, right) => (exchange.orders.get(right.session_id) ?? 0) - (exchange.orders.get(left.session_id) ?? 0) ||
+    .sort((left, right) => (resolvedExchange.orders.get(right.session_id) ?? 0) - (resolvedExchange.orders.get(left.session_id) ?? 0) ||
       (right.last_activity_at ?? 0) - (left.last_activity_at ?? 0) || left.session_id.localeCompare(right.session_id));
   const nextCursor = rootUnchanged && next ? nextToken(scope, next) : null;
   if (nextCursor) warnings.add('The catalog scan is incomplete. Continue discovery to search more archived Claude conversations.');

@@ -3,9 +3,9 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { beforeWrite } from '../../call-time.mjs';
+import { beforeWrite, remainingMs, startCall, throwIfStopped } from '../../call-time.mjs';
 import { failure } from '../../outcome.mjs';
-import { codexPeerContent, formatSenderLabel } from '../../peer-framing.mjs';
+import { codexPeerContent, formatSenderLabel, quoted, sanitizeSingleLine } from '../../peer-framing.mjs';
 import { ownerId } from '../../store.mjs';
 import { validateAntigravityMessageArgs } from './binary.mjs';
 import { hasFreshAntigravityCaller } from './caller.mjs';
@@ -15,13 +15,52 @@ import { getAntigravityConversation, getAntigravityHosts, listAntigravityConvers
 export const id = 'antigravity';
 export const displayName = 'Antigravity';
 export const direction = 'to_antigravity';
+export const ledgerPrefix = 'antigravity:';
+export const issueSources = Object.freeze(['antigravity']);
 export const maxListLimit = 100;
+export const supportsCatalogCursor = false;
+export const panel = Object.freeze({
+  shortName: 'Antigravity',
+  accent: '#4F8EF7',
+  handoffTooltip: 'The bridge handed this message to the Antigravity conversation. Antigravity may queue or reject it; this is not a read receipt.',
+  reasonOverrides: Object.freeze({
+    route_unavailable: Object.freeze([
+      'The Antigravity bridge host is unavailable.',
+      'Start the Antigravity bridge host or run bridge_doctor, then refresh the list.',
+      'refresh',
+    ]),
+  }),
+});
+
+const PANEL_LIST_BUDGET_MS = 4000;
+const SAFE_ANTIGRAVITY_CATALOG_WARNINGS = new Set([
+  'Some registered Antigravity hosts did not answer; the conversation list may be incomplete.',
+]);
 
 // Identity & formatting helpers
 export const ledgerId = who => `antigravity:${who.conversationId}`;
 export const senderEndpoint = who => ({ kind: 'antigravity', id: who.conversationId });
 export const senderLabel = who => formatSenderLabel('Antigravity conversation', who.conversationId);
 export const clientName = () => 'antigravity';
+export const manualNoticeTarget = conversationId => `Antigravity conversation ${quoted(conversationId)}`;
+
+export function validateHistoryId(conversationId) {
+  const trimmed = typeof conversationId === 'string' ? conversationId.trim() : '';
+  if (typeof conversationId !== 'string' || !trimmed || conversationId !== trimmed || /[\r\n\0]/.test(conversationId) || trimmed.startsWith('-')) {
+    throw failure('An explicit Antigravity conversation ID is required.', 'invalid_argument');
+  }
+  try { return ownerId(trimmed); }
+  catch { throw failure('Invalid Antigravity conversation ID.', 'invalid_argument'); }
+}
+
+function parseEpochMsOrNull(value) {
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? Math.trunc(value) : null;
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : null;
+  }
+  return null;
+}
 
 export async function isRelevant(config, { who, application, signal } = {}) {
   if (who?.kind === 'antigravity' || application === 'antigravity' ||
@@ -78,24 +117,101 @@ export async function list(args, context, config) {
   return { app: 'antigravity', conversations, warnings: res.warnings ?? [], ...(issues.length ? { issues } : {}) };
 }
 
+export async function listPanelCatalog({ config, exchange, signal }) {
+  throwIfStopped(signal);
+  const warnings = new Set();
+  const conversations = new Map();
+  const hasDirect = Boolean(config.antigravity) ||
+    (Boolean(config.env.ANTIGRAVITY_LS_ADDRESS) && Boolean(config.env.ANTIGRAVITY_CSRF_TOKEN));
+  let shouldQueryLive = hasDirect;
+  if (!shouldQueryLive) {
+    try {
+      const hosts = await getAntigravityHosts({ stateDir: config.stateDir, signal });
+      shouldQueryLive = hosts.length > 0;
+    } catch {
+      throwIfStopped(signal);
+      warnings.add('Antigravity host records could not be read. Check access to the shared bridge state, then retry.');
+    }
+  }
+  if (shouldQueryLive) {
+    const sub = startCall({ cancelSignal: signal, deadlineMs: Math.min(PANEL_LIST_BUDGET_MS, remainingMs(signal)) });
+    try {
+      const res = await listAntigravityConversations({
+        stateDir: config.stateDir,
+        env: config.env,
+        limit: maxListLimit,
+        signal: sub.signal,
+        antigravity: config.antigravity,
+      });
+      for (const warning of res.warnings ?? []) {
+        if (SAFE_ANTIGRAVITY_CATALOG_WARNINGS.has(warning)) warnings.add(warning);
+      }
+      for (const conv of res.conversations ?? []) {
+        if (typeof conv?.conversation_id !== 'string' || !conv.conversation_id) continue;
+        try { validateHistoryId(conv.conversation_id); } catch { continue; }
+        const projectId = sanitizeSingleLine(conv.project_id, 512, '').toWellFormed();
+        const status = sanitizeSingleLine(conv.status, 64, '').toWellFormed();
+        conversations.set(conv.conversation_id, {
+          app: id,
+          session_id: conv.conversation_id,
+          title: sanitizeSingleLine(conv.title, 512, '').toWellFormed(),
+          cwd: '',
+          ...(projectId ? { project_id: projectId } : {}),
+          ...(status ? { status } : {}),
+          live: !conv.archived,
+          last_activity_at: parseEpochMsOrNull(conv.updated_at),
+          last_contact_at: null,
+        });
+      }
+    } catch (error) {
+      throwIfStopped(signal);
+      if (error?.reason === 'state_unavailable') {
+        warnings.add('Antigravity host records could not be read. Check access to the shared bridge state, then retry.');
+      } else if (error?.reason === 'route_unverified' || error?.code === 'BRIDGE_DEADLINE' || sub.signal.aborted) {
+        warnings.add('Antigravity did not respond in time; live Antigravity conversations are temporarily unavailable.');
+      } else {
+        warnings.add('The Antigravity bridge host is unavailable; live Antigravity conversations are not listed.');
+      }
+    } finally {
+      sub.dispose();
+    }
+  }
+  if (exchange?.contacts) {
+    for (const [conversationId, lastContact] of exchange.contacts) {
+      const prior = conversations.get(conversationId) ?? {
+        app: id,
+        session_id: conversationId,
+        title: '',
+        cwd: '',
+        live: false,
+        last_activity_at: null,
+        last_contact_at: null,
+      };
+      prior.last_contact_at = lastContact;
+      conversations.set(conversationId, prior);
+    }
+  }
+  const warningList = [...warnings];
+  return {
+    sessions: [...conversations.values()],
+    warnings: warningList,
+    publicWarnings: warningList,
+    next_cursor: null,
+  };
+}
+
 export function validateSend(args) {
   if (args.transport !== undefined) {
     throw failure('transport is only supported when app is "codex".', 'invalid_argument');
   }
-  const rawId = args.target_id;
-  const trimmed = typeof rawId === 'string' ? rawId.trim() : '';
-  if (typeof rawId !== 'string' || !trimmed || rawId !== trimmed || /[\r\n\0]/.test(rawId) || trimmed.startsWith('-')) {
-    throw failure('An explicit Antigravity conversation ID is required.', 'invalid_argument');
-  }
-  let targetConversationId;
-  try { targetConversationId = ownerId(trimmed); }
-  catch { throw failure('Invalid Antigravity conversation ID.', 'invalid_argument'); }
+  const targetConversationId = validateHistoryId(args.target_id);
   return { to: { kind: 'antigravity', id: targetConversationId }, draftExtra: {} };
 }
 
-export async function deliver({ route, messageId, message, who, config, signal, commit = fn => fn() }) {
-  const remote = config.platform === 'darwin' && who.kind === 'codex';
-  const replyHint = !remote && who.kind === 'codex' && who.transport === 'terminal' && config.platform === 'win32'
+export async function deliver({ route, messageId, message, who, context, config, signal, commit = fn => fn() }) {
+  const isManual = context?.manual === true;
+  const remote = !isManual && config.platform === 'darwin' && who.kind === 'codex';
+  const replyHint = !isManual && !remote && who.kind === 'codex' && who.transport === 'terminal' && config.platform === 'win32'
     ? 'Return transport to the sender’s Codex terminal not verified.'
     : '';
   const antigravityText = codexPeerContent({
@@ -105,6 +221,7 @@ export async function deliver({ route, messageId, message, who, config, signal, 
     body: message,
     remote,
     replyHint,
+    manual: isManual,
   });
   // Refuse overlong or NUL-containing bodies before recordMessage reserves the ID.
   validateAntigravityMessageArgs(antigravityText, { platform: config.platform });
@@ -128,7 +245,7 @@ export async function deliver({ route, messageId, message, who, config, signal, 
       stateDir: config.stateDir,
       env: config.env,
       conversationId: route.to.id,
-      title: `Bridge message from ${who.kind}`,
+      title: isManual ? 'Manual bridge message from Codex' : `Bridge message from ${who.kind}`,
       text: antigravityText,
       signal,
       antigravity: config.antigravity,
@@ -185,13 +302,20 @@ export const antigravityProvider = Object.freeze({
   id,
   displayName,
   direction,
+  ledgerPrefix,
+  issueSources,
   maxListLimit,
+  supportsCatalogCursor,
+  panel,
   ledgerId,
   senderEndpoint,
   senderLabel,
   clientName,
+  manualNoticeTarget,
+  validateHistoryId,
   isRelevant,
   list,
+  listPanelCatalog,
   validateSend,
   deliver,
   doctor,

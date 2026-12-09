@@ -204,9 +204,9 @@ export function compatibilityFiles(manifest, mcp) {
     '.claude-plugin/plugin.json': {
       ...metadata, skills: './skills/', mcpServers: { [PLUGIN_NAME]: claudeServer },
       userConfig: {
-        receiveCodexMessages: {
+        receivePeerMessages: {
           type: 'boolean', title: 'Use bridge receiver for peer messages', default: true,
-          description: 'Trust the bridge to submit peer messages from Codex and Antigravity automatically. Explicit inbound restrictions still apply. Turn off to use Claude’s native inbox and its permission-mode checks.',
+          description: 'Trust the bridge to submit incoming peer messages automatically. Explicit inbound restrictions still apply. Turn off to use Claude’s native inbox and its permission-mode checks.',
         },
       },
     },

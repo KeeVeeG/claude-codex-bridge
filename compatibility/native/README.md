@@ -40,7 +40,7 @@ See [docs/REFERENCE.md](docs/REFERENCE.md) for [Git marketplace install](docs/RE
 | `send` | Send a message to `{ app, target_id }` in another app (`transport` applies to `"codex"` only). |
 | `list_deliveries` | Read-only view of your outgoing transport records (optional `message_id` and `limit`). |
 | `bridge_doctor` | Diagnose setup, caller identity, transports, and shared state without sending. |
-| `bridge_panel` | Open the manual Claude conversation panel beside a local Codex Desktop chat. |
+| `bridge_panel` | Open the unified manual conversation panel in Codex Desktop for Claude Code, Google Antigravity, and any registered peer provider. |
 
 ```json
 { "name": "list_conversations", "arguments": { "app": "antigravity", "limit": 20 } }

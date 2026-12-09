@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -851,4 +852,57 @@ test('runAntigravityHostSidecar deduplicates live same-lsKey hosts and shuts dow
   assert.equal(code3, 0);
   assert.match(err3, /no longer reachable/i);
   assert.equal(fs.existsSync(hostFile), false, 'LS disconnect shutdown must unpublish antigravity-host.json');
+});
+
+test('runAntigravityHostSidecar exits 0 and removes antigravity-host.json cleanly when stderr pipe is destroyed before LS shutdown (EPIPE guard)', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = `csrf-epipe-${crypto.randomUUID()}`;
+  const ls = await mockLsServer(t, { csrfToken, conversations: new Map() });
+  const hostModuleUrl = new URL('../scripts/antigravity-host.mjs', import.meta.url).href;
+  const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
+
+  const child = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import { runAntigravityHostSidecar } from ${JSON.stringify(hostModuleUrl)};
+       process.exitCode = await runAntigravityHostSidecar({ livenessIntervalMs: 35, livenessTimeoutMs: 1000, livenessFailureLimit: 2 });`,
+    ],
+    {
+      env: {
+        ...process.env,
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+        ANTIGRAVITY_LS_ADDRESS: ls.lsAddress,
+        ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    },
+  );
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+  });
+
+  // Wait until the child host has published antigravity-host.json.
+  const deadline = Date.now() + 5000;
+  while (!fs.existsSync(hostFile) && Date.now() < deadline) await delay(20);
+  assert.equal(fs.existsSync(hostFile), true, 'child host should publish antigravity-host.json');
+
+  // Close the read end of the child's stderr pipe so subsequent stderr.write triggers async EPIPE!
+  child.stderr.destroy();
+  await delay(50);
+
+  // Shut down the mock LS so liveness checks hit livenessFailureLimit and write to the broken stderr pipe.
+  await ls.close();
+
+  const [exitCode, exitSignal] = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Sidecar child did not exit in time after LS close')), 10_000);
+    child.once('exit', (code, signal) => { clearTimeout(timer); resolve([code, signal]); });
+    child.once('error', err => { clearTimeout(timer); reject(err); });
+  });
+
+  assert.equal(exitSignal, null);
+  assert.equal(exitCode, 0, 'broken stderr pipe must not crash sidecar with unhandled EPIPE');
+  assert.equal(fs.existsSync(hostFile), false, 'sidecar must cleanly remove antigravity-host.json on exit');
 });

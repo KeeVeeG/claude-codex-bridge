@@ -581,14 +581,18 @@ test('MCP advertises direct, addressed messages without pair-management tools or
     assert.equal(tool.annotations.idempotentHint, !sending);
   }
   const panelTool = listed.result.tools.find(tool => tool.name === 'bridge_panel');
+  assert.equal(panelTool.title, 'Multi-Agent Bridge');
   assert.deepEqual(panelTool._meta['openai/ui'].entrypoints, [{ type: 'thread' }]);
   assert.equal(panelTool._meta['openai/iconStyle'], undefined);
   assert.equal(panelTool.icons[0].mimeType, 'image/svg+xml');
   assert.match(panelTool.icons[0].src, /^data:image\/svg\+xml;base64,[A-Za-z0-9+/]+=*$/);
   const panelIconSvg = Buffer.from(panelTool.icons[0].src.split(',')[1], 'base64').toString('utf8');
+  assert.equal(panelIconSvg, fs.readFileSync(new URL('../assets/bridge.svg', import.meta.url), 'utf8'));
   assert.doesNotMatch(panelIconSvg, /currentColor/);
-  assert.match(panelIconSvg, /#D97757/);
+  assert.match(panelIconSvg, /#DF7F5F/);
   assert.match(panelIconSvg, /#FFF9F1/);
+  assert.match(panelIconSvg, /#4E4BFF/);
+  assert.match(panelIconSvg, /#2F80FF/);
   const listSchema = listed.result.tools.find(tool => tool.name === 'list_conversations').inputSchema;
   assert.equal(listSchema.properties.limit.maximum, 100);
   assert.deepEqual(listSchema.properties.app.enum, ['claude', 'codex', 'antigravity']);
@@ -638,7 +642,7 @@ test('a server started through a folder link keeps the code it started with when
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-in-place-'));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const root = path.join(temp, 'plugin');
-  for (const entry of ['scripts', 'lib', 'ui', 'plugin.json', 'package.json'])
+  for (const entry of ['scripts', 'lib', 'ui', 'assets', 'plugin.json', 'package.json'])
     copyTree(fileURLToPath(new URL(`../${entry}`, import.meta.url)), path.join(root, entry));
   // A link in the launch path (macOS /tmp, a Windows junction) must not stop the server from starting.
   fs.symlinkSync(root, path.join(temp, 'link'), 'junction');
@@ -1192,4 +1196,76 @@ test('an unrelated abandoned state directory does not break Claude discovery or 
   const status = toolValue(await callTool(peer, 'list_deliveries'));
   assert.match(JSON.stringify(status), /Claude works despite unrelated incomplete state/);
   assert.equal(fs.readFileSync(path.join(abandoned, 'unfinished.tmp'), 'utf8'), 'Unrelated unfinished session initialization.');
+});
+
+test('unified panel MCP schemas derive peer apps from provider registry, accept session_id or target_id, and validate Antigravity outputs', async t => {
+  const { PEER_PROVIDER_IDS } = await import('../lib/providers/index.mjs');
+  const calls = [];
+  const client = memoryMcp(t, async (name, args) => {
+    calls.push({ name, args });
+    if (name === 'bridge_panel') {
+      return {
+        owner_thread_id: 'codex-owner',
+        application: 'codex',
+        default_app: 'claude',
+        providers: [
+          { id: 'claude', display_name: 'Claude Code', short_name: 'Claude', direction: 'to_claude', accent: '#D97757' },
+          { id: 'antigravity', display_name: 'Antigravity', short_name: 'Antigravity', direction: 'to_antigravity', accent: '#4F8EF7' },
+        ],
+        sessions: [
+          { app: 'antigravity', session_id: 'ag-1', title: 'AG Session', cwd: '', project_id: 'proj-1', status: 'running', live: true, last_activity_at: 100, last_contact_at: 50 },
+        ],
+        warnings: [],
+        composer_enter_behavior: 'cmdAlways',
+      };
+    }
+    if (name === 'panel_history') {
+      return {
+        app: args.app ?? 'claude',
+        session_id: args.session_id ?? args.target_id,
+        messages: [{ id: 'm1', direction: 'to_antigravity', message: 'Hi AG', created_at: 100, status: 'submitted', manual: true }],
+        next_cursor: null,
+        has_more: false,
+        warnings: [],
+      };
+    }
+    return {
+      delivery: {
+        message_id: args.message_id,
+        from: { app: 'codex', id: 'codex-owner' },
+        to: { app: args.app ?? 'claude', id: args.session_id ?? args.target_id },
+        message: args.message ?? 'Hi AG',
+        status: 'submitted',
+        accepted_into_queue: true,
+        manual: true,
+        created_at: 100,
+      },
+      manual: true,
+      notice_status: 'submitted',
+    };
+  });
+  await initialize(client);
+
+  for (const name of ['panel_history', 'panel_send', 'panel_retry_notice']) {
+    const tool = TOOLS.find(item => item.name === name);
+    assert.deepEqual(tool.inputSchema.properties.app.enum, [...PEER_PROVIDER_IDS]);
+  }
+
+  // bridge_panel structured output with providers + Antigravity session matches outputSchema.
+  assert.notEqual((await callTool(client, 'bridge_panel', {})).result.isError, true);
+
+  // session_id, target_id, and matching both succeed; neither, conflicting, or non-peer app fail before executor.
+  for (const [name, base] of [
+    ['panel_history', { app: 'antigravity' }],
+    ['panel_send', { app: 'antigravity', message: 'Hi AG', message_id: 'msg-1' }],
+    ['panel_retry_notice', { app: 'antigravity', message_id: 'msg-1' }],
+  ]) {
+    assert.notEqual((await callTool(client, name, { ...base, session_id: 'ag-1' })).result.isError, true);
+    assert.notEqual((await callTool(client, name, { ...base, target_id: 'ag-1' })).result.isError, true);
+    assert.notEqual((await callTool(client, name, { ...base, session_id: 'ag-1', target_id: 'ag-1' })).result.isError, true);
+    assert.equal((await callTool(client, name, { ...base })).result.isError, true, `${name} must reject missing session_id and target_id`);
+    assert.equal((await callTool(client, name, { ...base, session_id: 'ag-1', target_id: 'ag-2' })).result.isError, true, `${name} must reject conflicting session_id and target_id`);
+    assert.equal((await callTool(client, name, { ...base, app: 'codex', session_id: 'ag-1' })).result.isError, true, `${name} must reject non-peer app`);
+  }
+  assert.equal(calls.length, 10);
 });

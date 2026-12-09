@@ -19,6 +19,7 @@ import { validateSshHostAlias } from './ssh.mjs';
 export const id = 'codex';
 export const displayName = 'Codex';
 export const direction = 'to_codex';
+export const issueSources = Object.freeze(['desktop', 'terminal', 'ssh']);
 export const maxListLimit = MAX_CODEX_CHAT_LIMIT;
 
 // Desktop probes are repeatable reads. Bound the entire search as well as each transient attempt.
@@ -539,7 +540,7 @@ export async function doctor(context, config, state = {}) {
   const checks = [];
   const add = (name, status, detail, reason) => checks.push({ name, status, detail, ...(status === 'pass' ? {} : { reason }) });
   const found = { acceptedContext: false, daemonReachable: false, terminalSessions: 0 };
-  const outbound = who?.kind === 'claude' || who?.kind === 'antigravity';
+  const outbound = Boolean(who && who.kind !== 'codex');
   let diagnosis;
   if (config.platform === 'darwin') {
     let ssh;
@@ -653,6 +654,7 @@ export const codexProvider = Object.freeze({
   id,
   displayName,
   direction,
+  issueSources,
   maxListLimit,
   listRequiresCaller: true,
   ledgerId,

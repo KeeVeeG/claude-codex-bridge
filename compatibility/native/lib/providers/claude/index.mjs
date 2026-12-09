@@ -1,23 +1,57 @@
 // Claude Code provider facade: local session discovery, inbox delivery, and diagnostics.
 // Wraps native Claude sockets and mod-receiver transports behind the standard provider contract.
 
+import os from 'node:os';
+import path from 'node:path';
 import { failure } from '../../outcome.mjs';
 import { collaboratorNotice, formatSenderLabel, quoted } from '../../peer-framing.mjs';
+import { listClaudeConversations, PUBLIC_CLAUDE_CATALOG_WARNINGS } from './history.mjs';
 import { resolveClaudeSession, sendToClaude, verifiedClaudeSessions } from './sessions.mjs';
 
 // Provider metadata
 export const id = 'claude';
 export const displayName = 'Claude Code';
 export const direction = 'to_claude';
+export const ledgerPrefix = 'claude:';
+export const issueSources = Object.freeze(['claude']);
 export const maxListLimit = 100;
+export const supportsCatalogCursor = true;
+export const panel = Object.freeze({
+  shortName: 'Claude',
+  accent: '#D97757',
+  entrypointLabels: Object.freeze({
+    'claude-desktop': 'Claude Desktop',
+    'claude-desktop-3p': 'Claude Desktop',
+    cli: 'Claude CLI',
+    'sdk-cli': 'Claude CLI (print)',
+    'claude-vscode': 'Claude VS Code',
+  }),
+  handoffTooltip: 'The bridge wrote this message to the Claude Code conversation. Claude Code may still hold or refuse it; this is not a read receipt.',
+  reasonOverrides: Object.freeze({
+    target_unavailable: Object.freeze([
+      'The Claude Code inbox is unavailable.',
+      'Check its Peer address in Claude Code, then refresh the list.',
+      'refresh',
+    ]),
+  }),
+});
 
 const DOCTOR_INBOX_MS = 4500;
+const SESSION_UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 
 // Identity & formatting helpers
 export const ledgerId = who => `claude:${who.endpoint.sessionId}`;
 export const senderEndpoint = who => ({ kind: 'claude', id: who.endpoint.sessionId });
 export const senderLabel = who => formatSenderLabel('Claude session', who.endpoint.sessionId);
 export const clientName = who => who.endpoint.entrypoint;
+export const manualNoticeTarget = sessionId => `Claude session ${quoted(sessionId)}`;
+
+export function validateHistoryId(sessionId) {
+  if (typeof sessionId !== 'string' || !SESSION_UUID.test(sessionId)) {
+    throw new Error('An exact Claude Code session UUID is required.');
+  }
+  return sessionId;
+}
 
 function doctorFact(detail) {
   const end = detail?.indexOf('. ');
@@ -116,7 +150,7 @@ export async function doctor(context, config, state = {}) {
       : observation ?? (reason === 'target_unverified' ? 'Claude inbox availability could not be verified.'
       : 'No eligible Claude inbox was verified.'), reason);
   let diagnosis;
-  if (who?.kind === 'codex' && !inboxAvailable && !slow) {
+  if (who && who.kind !== 'claude' && !inboxAvailable && !slow) {
     if (registryIssue && !result.candidates) {
       diagnosis = { reason: registryIssue.reason, next_action: 'Check read access to the Claude session registry configured for the bridge.' };
     } else if (!registryIssue && result.issues.every(issue => issue.reason === 'target_unavailable')) {
@@ -130,17 +164,48 @@ export async function doctor(context, config, state = {}) {
   return { checks, inboxAvailable, reachable: inboxAvailable, diagnosis };
 }
 
+export async function listPanelCatalog({ config, context, ownerThreadId, exchange, cursor, signal }) {
+  const catalog = await listClaudeConversations({
+    registryDir: config.registryDir,
+    projectsDir: path.join(config.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects'),
+    stateDir: config.stateDir,
+    ownerThreadId,
+    cursor,
+    signal,
+    probe: context?.processProbe,
+    exchange,
+  });
+  const sessions = catalog.conversations.map(row => ({ app: id, ...row }));
+  const publicWarnings = [
+    ...catalog.warnings.filter(w => PUBLIC_CLAUDE_CATALOG_WARNINGS.has(w)),
+    ...(catalog.next_cursor ? ['Some Claude metadata was omitted because the scan limit was reached.'] : []),
+  ];
+  return {
+    sessions,
+    warnings: catalog.warnings,
+    publicWarnings,
+    next_cursor: catalog.next_cursor,
+  };
+}
+
 // Standardized provider export
 export const claudeProvider = Object.freeze({
   id,
   displayName,
   direction,
+  ledgerPrefix,
+  issueSources,
   maxListLimit,
+  supportsCatalogCursor,
+  panel,
   ledgerId,
   senderEndpoint,
   senderLabel,
   clientName,
+  manualNoticeTarget,
+  validateHistoryId,
   list,
+  listPanelCatalog,
   validateSend,
   deliver,
   doctor,
