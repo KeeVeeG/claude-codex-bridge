@@ -986,7 +986,14 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
       if (!antigravityStageKind(agDestination)) throw new Error('The Antigravity staging destination changed before replacement.');
       agBackupDirectory = path.join(configDir, `.${PLUGIN_NAME}.backup-${build}-${randomUUID()}`);
       if (!contained(configDir, agBackupDirectory)) throw new Error('Invalid Antigravity staging backup path.');
-      renameDirectoryWithRetry(agDestination, agBackupDirectory);
+      try {
+        renameDirectoryWithRetry(agDestination, agBackupDirectory);
+      } catch (error) {
+        if (process.platform === 'win32' && ['EBUSY', 'EPERM', 'EACCES'].includes(error?.code)) {
+          throw new Error(`Could not replace ${agDestination} because it is in use (${error.code}). Fully quit Antigravity (App, IDE, and any agy CLI sessions) and stop any running antigravity-host.mjs process, then retry.`);
+        }
+        throw error;
+      }
     }
     try { renameDirectoryWithRetry(agTemporary, agDestination); } catch (error) {
       if (agBackupDirectory) {

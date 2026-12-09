@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isLocalAbsolutePath } from '../lib/child-env.mjs';
-import { isMainModule } from '../lib/entry-point.mjs';
+import { isMainModule, releaseOwnCwd } from '../lib/entry-point.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../lib/node-debug.mjs';
 import { readBoundedJson } from '../lib/state-files.mjs';
 import { defaultStateDir } from '../lib/store.mjs';
@@ -216,6 +216,7 @@ export async function runAntigravityHostSidecar({
 }
 
 if (isMainModule(import.meta.url)) {
+  releaseOwnCwd(import.meta.url);
   process.stderr.on('error', () => {});
   process.exitCode = await runAntigravityHostSidecar();
 }

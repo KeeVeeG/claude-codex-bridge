@@ -959,3 +959,54 @@ test('runAntigravityHostSidecar does not emit uncaught EPIPE on immediate fast r
   assert.equal(exitCode, 42, `expected clean mapped exit 42 (not uncaught 99/1); stdout=${JSON.stringify(stdout)}`);
   assert.match(stdout, /CLEAN:1:LISTENERS:0/, 'clean fast return must survive EPIPE tick and detach stderr error listener');
 });
+
+test('releaseOwnCwd releases Windows plugin directory lock so an atomic rename succeeds while the server is running', { skip: process.platform !== 'win32' }, async t => {
+  const fixture = await nativeFixture(t);
+  const pluginDir = path.join(fixture.root, 'staged-plugin');
+  const renamedDir = path.join(fixture.root, 'staged-plugin-backup');
+  fs.mkdirSync(path.join(pluginDir, 'scripts'), { recursive: true });
+  const entryPointUrl = new URL('../lib/entry-point.mjs', import.meta.url).href;
+
+  const child = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import path from 'node:path';
+       import { pathToFileURL } from 'node:url';
+       import { releaseOwnCwd } from ${JSON.stringify(entryPointUrl)};
+       releaseOwnCwd(pathToFileURL(path.join(process.cwd(), 'scripts', 'mcp.mjs')).href);
+       process.stdout.write('READY:' + process.cwd() + '\\n');
+       process.stdin.resume();`,
+    ],
+    {
+      cwd: pluginDir,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    },
+  );
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+  });
+
+  const readyLine = await new Promise((resolve, reject) => {
+    let out = '';
+    const timer = setTimeout(() => reject(new Error('Child did not become ready in time')), 10_000);
+    child.stdout.setEncoding('utf8').on('data', chunk => {
+      out += chunk;
+      const nl = out.indexOf('\n');
+      if (nl >= 0) { clearTimeout(timer); resolve(out.slice(0, nl)); }
+    });
+    child.once('error', err => { clearTimeout(timer); reject(err); });
+    child.once('exit', code => { clearTimeout(timer); reject(new Error(`Child exited early (${code}): ${out}`)); });
+  });
+
+  assert.equal(readyLine.startsWith('READY:'), true);
+  assert.notEqual(readyLine.slice('READY:'.length).toLowerCase(), pluginDir.toLowerCase(), 'cwd must move out of pluginDir');
+
+  // While the child is STILL RUNNING, renaming its original cwd directory must succeed without EBUSY!
+  fs.renameSync(pluginDir, renamedDir);
+  assert.equal(fs.existsSync(renamedDir), true);
+  assert.equal(fs.existsSync(pluginDir), false);
+  child.stdin.end();
+});

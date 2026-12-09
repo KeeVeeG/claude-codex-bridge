@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import path from 'node:path';
 import fs from 'node:fs';
-import { isMainModule } from '../lib/entry-point.mjs';
+import { isMainModule, releaseOwnCwd } from '../lib/entry-point.mjs';
 import os from 'node:os';
 import { defaultStateDir } from '../lib/store.mjs';
 import { CLAUDE_ENTRYPOINTS, callerSessionId, resolveClaudeCaller, sendToClaude } from '../lib/providers/claude/sessions.mjs';
@@ -800,6 +800,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
 
 // Node resolves the entry module through links (macOS /tmp is /private/tmp), so compare real paths.
 if (isMainModule(import.meta.url)) {
+  releaseOwnCwd(import.meta.url);
   // Node logs child argv, network headers, and environments in the parent before any child-side redaction (PR01).
   if (hasUnsafeNodeDebug()) {
     process.stderr.write(`Multi-Agent Bridge did not start: ${UNSAFE_NODE_DEBUG_ADVICE}\n`);
