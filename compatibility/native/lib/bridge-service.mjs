@@ -278,8 +278,7 @@ async function bridgeDoctor(context, config) {
         locations.push(['manual_lock', manualOwnerDir]);
         for (const peerId of PEER_PROVIDER_IDS) {
           if (peerId === DEFAULT_PANEL_APP) continue;
-          const partitionDir = path.join(manualOwnerDir, peerId);
-          if (fs.existsSync(partitionDir)) locations.push([`manual_lock_${peerId}`, partitionDir]);
+          locations.push([`manual_lock_${peerId}`, path.join(manualOwnerDir, peerId)]);
         }
       }
     }

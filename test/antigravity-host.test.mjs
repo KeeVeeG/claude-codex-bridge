@@ -906,3 +906,42 @@ test('runAntigravityHostSidecar exits 0 and removes antigravity-host.json cleanl
   assert.equal(exitCode, 0, 'broken stderr pipe must not crash sidecar with unhandled EPIPE');
   assert.equal(fs.existsSync(hostFile), false, 'sidecar must cleanly remove antigravity-host.json on exit');
 });
+
+test('runAntigravityHostSidecar does not emit uncaught EPIPE on immediate fast return with broken stderr pipe', async t => {
+  const hostModuleUrl = new URL('../scripts/antigravity-host.mjs', import.meta.url).href;
+  const child = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import { runAntigravityHostSidecar } from ${JSON.stringify(hostModuleUrl)};
+       process.stdin.once('data', async () => {
+         process.exitCode = await runAntigravityHostSidecar({ env: {} });
+       });`,
+    ],
+    {
+      env: { ...process.env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    },
+  );
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+  });
+
+  // Destroy stderr read end BEFORE the child writes its fast-return error message so
+  // dispose() runs synchronously right after stderr.write() and before nextTick EPIPE.
+  child.stderr.destroy();
+  await delay(50);
+  child.stdin.write('go\n');
+  child.stdin.end();
+
+  const [exitCode, exitSignal] = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Fast-return child did not exit in time')), 10_000);
+    child.once('exit', (code, signal) => { clearTimeout(timer); resolve([code, signal]); });
+    child.once('error', err => { clearTimeout(timer); reject(err); });
+  });
+
+  assert.equal(exitSignal, null);
+  assert.equal(exitCode, 1, 'fast return must exit with code 1 instead of uncaught EPIPE');
+});

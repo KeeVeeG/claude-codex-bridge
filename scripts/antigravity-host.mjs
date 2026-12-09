@@ -49,14 +49,23 @@ function readPinnedSidecarEnv(configUrl = STAGED_MCP_CONFIG_URL) {
 function createStderrWriter(stderr) {
   let pendingWrites = 0;
   let finished = false;
+  let detachTimer = null;
   const ignoreStderrError = () => {};
   const detachIfDone = () => {
-    if (finished && pendingWrites === 0) stderr?.off?.('error', ignoreStderrError);
+    if (!finished || pendingWrites !== 0 || detachTimer) return;
+    // Node's Writable onwriteError invokes write callbacks before emitting 'error'
+    // on process.nextTick; defer detachment to setImmediate so async EPIPE never escapes.
+    detachTimer = setImmediate(() => {
+      detachTimer = null;
+      if (finished && pendingWrites === 0) stderr?.off?.('error', ignoreStderrError);
+    });
+    detachTimer.unref?.();
   };
   stderr?.on?.('error', ignoreStderrError);
   return {
     write(text) {
       if (!stderr || stderr.destroyed || stderr.writableEnded) return;
+      if (detachTimer) { clearImmediate(detachTimer); detachTimer = null; }
       pendingWrites++;
       let settled = false;
       const done = () => {

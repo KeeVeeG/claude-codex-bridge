@@ -466,3 +466,31 @@ test('manual ledger partitions isolate identical session_id UUID and message_id 
   assert.deepEqual(clHistory.messages.map(m => [m.direction, m.message]), [['to_claude', 'Message intended for Claude only']]);
   assert.deepEqual(agHistory.messages.map(m => [m.direction, m.message]), [['to_antigravity', 'Message intended for Antigravity only']]);
 });
+
+test('bridge_panel parses numeric-string Antigravity updated_at timestamps and isolates corrupted non-Claude manual partitions', async t => {
+  const numericEpochMs = 1765274400000;
+  const agConvs = new Map([
+    ['ag-num-ts', { conversation_id: 'ag-num-ts', title: 'Numeric Epoch Chat', status: 'idle', updated_at: String(numericEpochMs) }],
+  ]);
+  const f = await setupUnifiedPanelFixture(t, { withClaude: true, antigravityConversations: agConvs });
+
+  const panel = await executeBridgeTool('bridge_panel', {}, f.context);
+  const agSession = panel.sessions.find(s => s.app === 'antigravity' && s.session_id === 'ag-num-ts');
+  assert.equal(agSession?.last_activity_at, numericEpochMs, 'numeric epoch string must map to integer last_activity_at');
+
+  // Record a valid Claude manual contact, then corrupt the Antigravity manual partition only.
+  await executeBridgeTool('panel_send', {
+    app: 'claude',
+    session_id: f.claudeSessionId,
+    message: 'Survives damaged AG manual partition',
+    message_id: 'cl-survives-ag-corrupt',
+  }, f.context);
+  const ownerKey = hash(f.owner);
+  const agManualDir = path.join(f.stateDir, 'manual', ownerKey, 'antigravity');
+  fs.mkdirSync(agManualDir, { recursive: true });
+  fs.writeFileSync(path.join(agManualDir, 'state.json'), '{not-valid-json');
+
+  const contacts = await listAllBridgeContacts({ stateDir: f.stateDir, ownerThreadId: f.owner });
+  assert.equal(contacts.byApp.get('claude')?.contacts.has(f.claudeSessionId), true, 'Claude manual contact survives damaged AG partition');
+  assert.equal(contacts.warnings.length, 1, 'corrupted partition emits one deduplicated manual warning');
+});

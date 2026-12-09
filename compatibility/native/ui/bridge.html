@@ -700,7 +700,7 @@
     return changed;
   }
   function checkPage(chat, data) {
-    if (data.session_id !== chat.session_id || (data.app !== undefined && data.app !== chat.app) || !Array.isArray(data.messages)) {
+    if (data.session_id !== chat.session_id || (data.app ?? state.defaultApp) !== chat.app || !Array.isArray(data.messages)) {
       throw new Error('History belongs to another conversation. Refresh the panel.');
     }
   }
