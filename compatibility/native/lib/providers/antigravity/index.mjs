@@ -53,13 +53,20 @@ export function validateHistoryId(conversationId) {
   catch { throw failure('Invalid Antigravity conversation ID.', 'invalid_argument'); }
 }
 
+const MAX_EPOCH_MS = 8.64e15;
+
+function validEpochMs(value) {
+  if (!Number.isFinite(value)) return null;
+  const truncated = Math.trunc(value);
+  return truncated > 0 && truncated <= MAX_EPOCH_MS ? truncated : null;
+}
+
 function parseEpochMsOrNull(value) {
-  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? Math.trunc(value) : null;
+  if (typeof value === 'number') return validEpochMs(value);
   if (typeof value === 'string' && value.trim()) {
     const numeric = Number(value);
-    if (Number.isFinite(numeric) && numeric > 0) return Math.trunc(numeric);
-    const parsed = Date.parse(value);
-    return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : null;
+    if (Number.isFinite(numeric)) return validEpochMs(numeric);
+    return validEpochMs(Date.parse(value));
   }
   return null;
 }

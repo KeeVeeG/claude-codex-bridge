@@ -915,8 +915,18 @@ test('runAntigravityHostSidecar does not emit uncaught EPIPE on immediate fast r
       '--input-type=module',
       '-e',
       `import { runAntigravityHostSidecar } from ${JSON.stringify(hostModuleUrl)};
+       process.on('uncaughtException', err => {
+         process.stdout.write('UNCAUGHT:' + (err?.code ?? err?.message ?? 'unknown') + '\\n');
+         process.exit(99);
+       });
        process.stdin.once('data', async () => {
-         process.exitCode = await runAntigravityHostSidecar({ env: {} });
+         const code = await runAntigravityHostSidecar({ env: {} });
+         setImmediate(() => {
+           setImmediate(() => {
+             process.stdout.write('CLEAN:' + code + ':LISTENERS:' + process.stderr.listenerCount('error') + '\\n');
+             process.exitCode = code === 1 ? 42 : code;
+           });
+         });
        });`,
     ],
     {
@@ -928,6 +938,9 @@ test('runAntigravityHostSidecar does not emit uncaught EPIPE on immediate fast r
   t.after(() => {
     if (child.exitCode === null && child.signalCode === null) child.kill();
   });
+
+  let stdout = '';
+  child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
 
   // Destroy stderr read end BEFORE the child writes its fast-return error message so
   // dispose() runs synchronously right after stderr.write() and before nextTick EPIPE.
@@ -943,5 +956,6 @@ test('runAntigravityHostSidecar does not emit uncaught EPIPE on immediate fast r
   });
 
   assert.equal(exitSignal, null);
-  assert.equal(exitCode, 1, 'fast return must exit with code 1 instead of uncaught EPIPE');
+  assert.equal(exitCode, 42, `expected clean mapped exit 42 (not uncaught 99/1); stdout=${JSON.stringify(stdout)}`);
+  assert.match(stdout, /CLEAN:1:LISTENERS:0/, 'clean fast return must survive EPIPE tick and detach stderr error listener');
 });

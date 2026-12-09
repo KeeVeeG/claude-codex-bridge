@@ -471,12 +471,20 @@ test('bridge_panel parses numeric-string Antigravity updated_at timestamps and i
   const numericEpochMs = 1765274400000;
   const agConvs = new Map([
     ['ag-num-ts', { conversation_id: 'ag-num-ts', title: 'Numeric Epoch Chat', status: 'idle', updated_at: String(numericEpochMs) }],
+    ['ag-zero-ts', { conversation_id: 'ag-zero-ts', title: 'Zero Epoch Chat', status: 'idle', updated_at: '0' }],
+    ['ag-neg-ts', { conversation_id: 'ag-neg-ts', title: 'Neg Epoch Chat', status: 'idle', updated_at: '-1' }],
+    ['ag-sub-ts', { conversation_id: 'ag-sub-ts', title: 'Sub-ms Epoch Chat', status: 'idle', updated_at: '0.5' }],
+    ['ag-huge-ts', { conversation_id: 'ag-huge-ts', title: 'Huge Epoch Chat', status: 'idle', updated_at: '1e300' }],
   ]);
   const f = await setupUnifiedPanelFixture(t, { withClaude: true, antigravityConversations: agConvs });
 
   const panel = await executeBridgeTool('bridge_panel', {}, f.context);
-  const agSession = panel.sessions.find(s => s.app === 'antigravity' && s.session_id === 'ag-num-ts');
-  assert.equal(agSession?.last_activity_at, numericEpochMs, 'numeric epoch string must map to integer last_activity_at');
+  const byId = new Map(panel.sessions.filter(s => s.app === 'antigravity').map(s => [s.session_id, s]));
+  assert.equal(byId.get('ag-num-ts')?.last_activity_at, numericEpochMs, 'numeric epoch string must map to integer last_activity_at');
+  assert.equal(byId.get('ag-zero-ts')?.last_activity_at, null, '"0" must not fall through to Date.parse("0")');
+  assert.equal(byId.get('ag-neg-ts')?.last_activity_at, null, '"-1" must not fall through to Date.parse("-1")');
+  assert.equal(byId.get('ag-sub-ts')?.last_activity_at, null, 'sub-ms "0.5" must not truncate to 0');
+  assert.equal(byId.get('ag-huge-ts')?.last_activity_at, null, 'out-of-range "1e300" must become null');
 
   // Record a valid Claude manual contact, then corrupt the Antigravity manual partition only.
   await executeBridgeTool('panel_send', {
