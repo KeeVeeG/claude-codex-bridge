@@ -168,8 +168,21 @@ test('getOpenCodeSession identifies root, child/subagent, archived, 404, and 401
 });
 
 test('sendOpenCodePrompt queues idempotently with deterministic msg_bridge_* ID and classifies all error modes safely', async t => {
-  assert.equal(deterministicPromptId('550e8400-e29b-41d4-a716-446655440000'), 'msg_bridge_550e8400e29b41d4a716446655440000');
-  assert.equal(deterministicPromptId('abc_123-XYZ'), 'msg_bridge_abc123XYZ');
+  const idA = deterministicPromptId('msg_1', { fromKind: 'claude', fromId: 'cl-1' });
+  const idB = deterministicPromptId('msg-1', { fromKind: 'claude', fromId: 'cl-1' });
+  const idC = deterministicPromptId('msg1', { fromKind: 'claude', fromId: 'cl-1' });
+  assert.match(idA, /^msg_bridge_[0-9a-f]{32}$/);
+  assert.match(idB, /^msg_bridge_[0-9a-f]{32}$/);
+  assert.match(idC, /^msg_bridge_[0-9a-f]{32}$/);
+  assert.equal(new Set([idA, idB, idC]).size, 3, 'msg_1, msg-1, and msg1 from same sender must produce 3 distinct IDs');
+
+  const idCodex = deterministicPromptId('msg-1', { fromKind: 'codex', fromId: 'cx-1' });
+  assert.notEqual(idB, idCodex, 'Claude msg-1 and Codex msg-1 must produce distinct prompt IDs');
+  assert.equal(
+    deterministicPromptId('msg-1', { fromKind: 'claude', fromId: 'cl-1' }),
+    idB,
+    'exact retry with same sender + messageId must produce identical prompt ID',
+  );
 
   const password = 'SEND_PASSWORD_3';
   let promptMode = 'ok';
@@ -212,16 +225,19 @@ test('sendOpenCodePrompt queues idempotently with deterministic msg_bridge_* ID 
   const metadata = { bridge_source: 'multi-agent-bridge', bridge_message_id: 'msg-1', bridge_from_app: 'claude', bridge_from_id: 'cl-1' };
 
   // Success -> { status: 'queued', queue_id, acknowledged: true }
+  const expectedPromptId = deterministicPromptId('msg-1', { fromKind: 'claude', fromId: 'cl-1' });
   const sent = await sendOpenCodePrompt({
     sessionId: 'ses_target_1',
     messageId: 'msg-1',
+    fromKind: 'claude',
+    fromId: 'cl-1',
     text: 'Hello OpenCode!',
     metadata,
     opencode,
   });
-  assert.deepEqual(sent, { status: 'queued', queue_id: 'msg_bridge_msg1', acknowledged: true });
+  assert.deepEqual(sent, { status: 'queued', queue_id: expectedPromptId, acknowledged: true });
   assert.deepEqual(promptCalls[0], {
-    id: 'msg_bridge_msg1',
+    id: expectedPromptId,
     text: 'Hello OpenCode!',
     delivery: 'queue',
     resume: true,
@@ -263,4 +279,98 @@ test('sendOpenCodePrompt queues idempotently with deterministic msg_bridge_* ID 
       `mode ${mode}`,
     );
   }
+});
+
+test('security H2 & L10d: listOpenCodeSessions and sendOpenCodePrompt abort stalled 200 OK bodies promptly, reject invalid UTF-8, and fail closed on NODE_DEBUG_NATIVE', async t => {
+  let listMode = 'stall';
+  let promptMode = 'stall';
+  let promptHits = 0;
+
+  const stub = await startOpenCodeStub(t, (req, res) => {
+    if (req.url === '/api/info') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ version: '2.5.0', pid: 600 }));
+      return;
+    }
+    if (req.url === '/api/session/active') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+      return;
+    }
+    if (req.url.startsWith('/api/session?')) {
+      if (listMode === 'stall') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.flushHeaders();
+        return;
+      }
+      if (listMode === 'bad_utf8') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(Buffer.from([0x7b, 0xff, 0xfe, 0x7d]));
+        return;
+      }
+    }
+    if (req.method === 'POST' && req.url === '/api/session/ses_target_1/prompt') {
+      promptHits++;
+      if (promptMode === 'stall') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.flushHeaders();
+        return;
+      }
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const opencode = { url: stub.url };
+
+  // 1. listOpenCodeSessions aborts stalled body via timeoutMs and AbortSignal.
+  const t0 = Date.now();
+  await assert.rejects(
+    listOpenCodeSessions({ opencode, timeoutMs: 120 }),
+    err => err.reason === 'route_unverified',
+  );
+  assert.ok(Date.now() - t0 < 3000, 'stalled /api/session body must abort within timeoutMs');
+
+  const acList = new AbortController();
+  setTimeout(() => acList.abort(new Error('cancel-list')), 70);
+  await assert.rejects(
+    listOpenCodeSessions({ opencode, signal: acList.signal, timeoutMs: 10_000 }),
+    err => err.name === 'AbortError' || err.code === 'ABORT_ERR',
+  );
+
+  // 2. Invalid UTF-8 in /api/session fails cleanly with protocol_incompatible.
+  listMode = 'bad_utf8';
+  await assert.rejects(
+    listOpenCodeSessions({ opencode, timeoutMs: 1000 }),
+    err => err.reason === 'protocol_incompatible',
+  );
+
+  // 3. sendOpenCodePrompt aborts stalled 200 OK body via timeoutMs and AbortSignal (deliveryUnknown: true).
+  const t1 = Date.now();
+  await assert.rejects(
+    sendOpenCodePrompt({ sessionId: 'ses_target_1', messageId: 'stall-1', text: 'Hi', opencode, timeoutMs: 120 }),
+    err => err.reason === 'delivery_unconfirmed' && err.deliveryUnknown === true,
+  );
+  assert.ok(Date.now() - t1 < 3000, 'stalled POST /prompt body must abort within timeoutMs');
+
+  const acSend = new AbortController();
+  setTimeout(() => acSend.abort(new Error('cancel-send')), 70);
+  await assert.rejects(
+    sendOpenCodePrompt({ sessionId: 'ses_target_1', messageId: 'stall-2', text: 'Hi', opencode, signal: acSend.signal, timeoutMs: 10_000 }),
+    err => err.reason === 'delivery_unconfirmed' && err.deliveryUnknown === true && err.name === 'AbortError',
+  );
+
+  // 4. NODE_DEBUG_NATIVE fails closed with access_denied and deliveryUnknown: false before dispatching POST.
+  const beforeHits = promptHits;
+  await assert.rejects(
+    sendOpenCodePrompt({
+      sessionId: 'ses_target_1',
+      messageId: 'debug-blocked',
+      text: 'Secret',
+      env: { NODE_DEBUG_NATIVE: 'http' },
+      opencode,
+    }),
+    err => err.reason === 'access_denied' && err.deliveryUnknown === false,
+  );
+  assert.equal(promptHits, beforeHits);
 });

@@ -1065,3 +1065,102 @@ test('OpenCode works out-of-the-box in ui/bridge.html with zero UI edits across 
   const metaNode = descendants(h.node('timeline')).find(n => n.className === 'message-meta');
   assert.equal(metaNode.title, ocDescriptor.handoff_tooltip);
 });
+
+test('security M7: 12s quiet poll preserves page-2+ live OpenCode sessions while next_cursor exists, keeps Claude demotion untouched, and marks live:false when next_cursor is null', async () => {
+  const { panelProviderDescriptors } = await import('../lib/providers/index.mjs');
+  const descriptors = panelProviderDescriptors();
+  const publicDescriptors = panelProviderDescriptors({ publicOnly: true });
+  assert.equal(descriptors.find(p => p.id === 'opencode')?.paginates_live, true);
+  assert.equal(descriptors.find(p => p.id === 'claude')?.paginates_live, undefined);
+
+  const page1Sessions = [
+    { app: 'claude', session_id: 'cl-live-1', title: 'Claude Live', cwd: 'C:/work/cl', live: true, last_contact_at: 3000, last_activity_at: 3000 },
+    { app: 'opencode', session_id: 'ses_p1_live', title: 'OpenCode Page 1', cwd: 'C:/work/oc1', status: 'idle', live: true, last_contact_at: 2000, last_activity_at: 2500 },
+  ];
+  const page2Sessions = [
+    { app: 'opencode', session_id: 'ses_p2_live', title: 'OpenCode Page 2', cwd: 'C:/work/oc2', status: 'running', live: true, last_contact_at: 1000, last_activity_at: 2000 },
+  ];
+  const makePage = (sessions, cursor) => ({
+    structuredContent: {
+      owner_thread_id: 'codex-owner',
+      application: 'codex',
+      default_app: 'claude',
+      providers: publicDescriptors,
+      sessions: sessions.filter(s => s.live),
+      warnings: [],
+    },
+    _meta: {
+      [CATALOG]: {
+        history_order: 'commit',
+        default_app: 'claude',
+        providers: descriptors,
+        sessions,
+        warnings: [],
+        next_cursor: cursor,
+      },
+    },
+  });
+
+  const h = harness();
+  h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+  await flush();
+
+  // Initial load emits page 1 with next_cursor -> UI automatically fetches page 2.
+  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: makePage(page1Sessions, 'oc_page_2') });
+  await flush();
+  const page2Req = h.requests('bridge_panel').at(-1);
+  assert.equal(page2Req?.message.params.arguments.cursor, 'oc_page_2');
+  h.result(page2Req, makePage(page2Sessions, null));
+  await flush();
+  await h.bootstrap;
+
+  // Select the page-2 live OpenCode session and verify its composer is active.
+  const findRow = (app, id) => h.node('chat-list').children.find(n => n.dataset.app === app && n.dataset.sessionId === id);
+  const p2Row = findRow('opencode', 'ses_p2_live');
+  assert.ok(p2Row);
+  assert.match(p2Row.textContent, /Open · Running/);
+  p2Row.dispatch('click');
+  await flush();
+  h.reply(h.requests('panel_history').at(-1), { app: 'opencode', session_id: 'ses_p2_live', messages: [], has_more: false, next_cursor: null, warnings: [] });
+  await flush();
+  assert.equal(h.node('composer').hidden, false);
+  assert.equal(h.node('composer-inactive').hidden, true);
+
+  // Trigger 12s quiet poll returning ONLY page 1 (without cl-live-1 and without ses_p2_live) WITH next_cursor!
+  h.intervals[0]();
+  await flush();
+  const poll1Req = h.requests('bridge_panel').at(-1);
+  assert.deepEqual(poll1Req.message.params.arguments, {});
+  h.result(poll1Req, makePage([page1Sessions[1]], 'oc_page_2'));
+  await flush();
+  // Answer background history refresh triggered by poll.
+  const histPoll1 = h.requests('panel_history').at(-1);
+  if (histPoll1) {
+    h.reply(histPoll1, { app: 'opencode', session_id: 'ses_p2_live', messages: [], has_more: false, next_cursor: null, warnings: [] });
+    await flush();
+  }
+
+  // Page-2 OpenCode session MUST STAY live: true with composer enabled!
+  assert.equal(h.node('composer').hidden, false, 'partial poll must not demote page-2 live OpenCode session');
+  assert.equal(h.node('composer-inactive').hidden, true);
+  assert.match(findRow('opencode', 'ses_p2_live').textContent, /Open · Running/);
+  // Meanwhile Claude (paginates_live omitted) that vanished from page 1 MUST demote to Not open!
+  assert.match(findRow('claude', 'cl-live-1').textContent, /Not open/);
+
+  // Now trigger 12s quiet poll returning page 1 with next_cursor: null (complete refresh without ses_p2_live).
+  h.intervals[0]();
+  await flush();
+  const poll2Req = h.requests('bridge_panel').at(-1);
+  h.result(poll2Req, makePage([page1Sessions[1]], null));
+  await flush();
+  const histPoll2 = h.requests('panel_history').at(-1);
+  if (histPoll2) {
+    h.reply(histPoll2, { app: 'opencode', session_id: 'ses_p2_live', messages: [], has_more: false, next_cursor: null, warnings: [] });
+    await flush();
+  }
+
+  // Complete refresh without ses_p2_live transitions it cleanly to live: false and disables composer!
+  assert.equal(h.node('composer').hidden, true, 'complete poll without ses_p2_live must transition it to live: false');
+  assert.equal(h.node('composer-inactive').hidden, false);
+  assert.match(findRow('opencode', 'ses_p2_live').textContent, /Not open/);
+});

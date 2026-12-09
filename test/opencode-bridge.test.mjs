@@ -10,6 +10,7 @@ import { executeBridgeTool } from '../lib/bridge-service.mjs';
 import { canonicalClaudeSocket } from '../lib/providers/claude/sessions.mjs';
 import { publishCodexHost } from '../lib/providers/codex/host.mjs';
 import { OPENCODE_META_KEY, STANDALONE_REPLY_HINT } from '../lib/providers/opencode/caller.mjs';
+import { deterministicPromptId } from '../lib/providers/opencode/client.mjs';
 import { basicAuthHeader } from '../lib/providers/opencode/service.mjs';
 import { runMcpServer } from '../scripts/mcp.mjs';
 import { encodeFrame, messageTool, mockPipe, nativeFixture } from './native-helpers.mjs';
@@ -275,7 +276,7 @@ test('4-app cross-messaging: OpenCode <-> Claude, Codex, Antigravity with standa
   assert.equal(clToOc.delivery.accepted_into_queue, true);
   assert.equal(clToOc.summary, 'Accepted into the recipient’s queue. No resend needed.');
   assert.equal(ocServer.prompts.length, 1);
-  assert.equal(ocServer.prompts[0].id, 'msg_bridge_cloc1');
+  assert.equal(ocServer.prompts[0].id, deterministicPromptId('cl-oc-1', { fromKind: 'claude', fromId: claude.sessionId }));
   assert.equal(ocServer.prompts[0].delivery, 'queue');
   assert.equal(ocServer.prompts[0].resume, true);
   assert.match(ocServer.prompts[0].text, /<cross-session-message from-kind="claude"/);
@@ -492,4 +493,62 @@ test('MCP server detects clientInfo.name === "opencode", refuses claude_mod_inbo
   });
   assert.equal(modWithOcMeta.result.isError, true);
   assert.equal(modWithOcMeta.result._meta['multi-agent-bridge/outcome'].outcome.reason, 'access_denied');
+});
+
+test('security L9: OpenCode inheriting CODEX_APP_TOOLS_PIPE_PATH neither publishes a Codex host nor mislabels application="codex" nor allows Codex _meta hijacking', async t => {
+  const fixture = await nativeFixture(t);
+  const codex = await setupCodexFixture(t, fixture.cwd, 'inherited-codex-thread');
+  const ocSessions = new Map([['ses_oc_iso', { id: 'ses_oc_iso', title: 'Isolated OC', time: { updated: 1765274400000 } }]]);
+  const ocServer = await startOpenCodeServer(t, { sessions: ocSessions });
+
+  const inheritedEnv = {
+    MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+    CODEX_APP_TOOLS_PIPE_PATH: codex.pipe.pipePath,
+    CODEX_THREAD_ID: codex.threadId,
+    MULTI_AGENT_BRIDGE_OPENCODE_URL: ocServer.url,
+    MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD: ocServer.password,
+    MULTI_AGENT_BRIDGE_DAEMON: 'off',
+  };
+
+  // 1. MCP initialize from clientInfo.name === 'opencode' must NOT publish codex-host.json!
+  const mcp = await createInMemoryMcp(t, {
+    clientInfo: { name: 'opencode', version: '2.5.0' },
+    env: inheritedEnv,
+  });
+  assert.equal(fs.existsSync(path.join(fixture.stateDir, 'codex-host.json')), false, 'OpenCode MCP init must not publish Codex host');
+
+  // 2. bridge_doctor with missing OpenCode metadata reports application === 'opencode' (NOT 'codex')!
+  const docMissingMeta = await mcp.rpc('tools/call', {
+    name: 'bridge_doctor',
+    arguments: {},
+    _meta: {},
+  });
+  assert.equal(docMissingMeta.result.isError, undefined);
+  assert.equal(docMissingMeta.result.structuredContent.application, 'opencode');
+
+  // 3. Codex _meta passed by an OpenCode client CANNOT hijack caller identity to Codex!
+  const spoofedDelivery = await mcp.rpc('tools/call', {
+    name: 'list_deliveries',
+    arguments: {},
+    _meta: { 'openai/threadId': codex.threadId },
+  });
+  assert.equal(spoofedDelivery.result.isError, true);
+  assert.equal(spoofedDelivery.result._meta['multi-agent-bridge/outcome'].outcome.reason, 'caller_invalid');
+
+  // 4. Direct executeBridgeTool with MULTI_AGENT_BRIDGE_CLIENT=opencode + Codex _meta also refuses Codex hijacking!
+  await assert.rejects(
+    executeBridgeTool('list_deliveries', {}, {
+      stateDir: fixture.stateDir,
+      metadata: { 'openai/threadId': codex.threadId },
+      env: { ...inheritedEnv, MULTI_AGENT_BRIDGE_CLIENT: 'opencode' },
+    }),
+    err => err.reason === 'caller_invalid' && err.application === 'opencode',
+  );
+  const envDoc = await executeBridgeTool('bridge_doctor', {}, {
+    stateDir: fixture.stateDir,
+    metadata: {},
+    env: { ...inheritedEnv, MULTI_AGENT_BRIDGE_CLIENT: 'opencode' },
+  });
+  assert.equal(envDoc.application, 'opencode');
+  assert.equal(fs.existsSync(path.join(fixture.stateDir, 'codex-host.json')), false);
 });

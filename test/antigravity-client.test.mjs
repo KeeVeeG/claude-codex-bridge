@@ -708,3 +708,41 @@ test('Live Antigravity 2.0 ListConversations/GetConversation metadata.projectId 
     ],
   );
 });
+
+test('security M5: sendAntigravityMessageDirect scrubs OPENCODE_SERVER_PASSWORD and MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD from child env', async () => {
+  let capturedEnv = null;
+  const mockExecFile = (_command, _args, options, callback) => {
+    capturedEnv = options.env;
+    queueMicrotask(() => callback(null, JSON.stringify({ response: { sendMessage: { recipientId: 'conv-scrub-1' } } }), ''));
+    return { kill() {} };
+  };
+
+  const result = await sendAntigravityMessageDirect({
+    lsAddress: '127.0.0.1:44555',
+    csrfToken: 'ag-csrf-secret',
+    conversationId: 'conv-scrub-1',
+    text: 'Hello scrubbed child',
+    binary: { command: 'fake-agy', prefixArgs: ['agentapi'] },
+    env: {
+      PATH: 'C:\\Windows\\System32',
+      OPENCODE_SERVER_PASSWORD: 'LEAK_OC_PASSWORD_1',
+      MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD: 'LEAK_OC_PASSWORD_2',
+      opencode_server_password: 'LEAK_OC_PASSWORD_LOWER',
+      ANTIGRAVITY_CONVERSATION_ID: 'strip-conv-id',
+      ANTIGRAVITY_PROJECT_ID: 'strip-proj-id',
+      SAFE_KEEP_VAR: 'kept',
+    },
+    execFileImpl: mockExecFile,
+  });
+
+  assert.equal(result.status, 'submitted');
+  assert.ok(capturedEnv);
+  assert.equal(capturedEnv.OPENCODE_SERVER_PASSWORD, undefined);
+  assert.equal(capturedEnv.MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD, undefined);
+  assert.equal(capturedEnv.opencode_server_password, undefined);
+  assert.equal(capturedEnv.ANTIGRAVITY_CONVERSATION_ID, undefined);
+  assert.equal(capturedEnv.ANTIGRAVITY_PROJECT_ID, undefined);
+  assert.equal(capturedEnv.ANTIGRAVITY_LS_ADDRESS, '127.0.0.1:44555');
+  assert.equal(capturedEnv.ANTIGRAVITY_CSRF_TOKEN, 'ag-csrf-secret');
+  assert.equal(capturedEnv.SAFE_KEEP_VAR, 'kept');
+});

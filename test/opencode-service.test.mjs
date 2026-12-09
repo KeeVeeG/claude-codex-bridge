@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { findOpenCodeBinary, resolveOpenCodeConfigDir } from '../lib/providers/opencode/binary.mjs';
 import {
   basicAuthHeader,
   discoverOpenCodeRegistrations,
+  hasLiveOrDamagedRegistration,
   MAX_SERVICE_FILE_BYTES,
   probeOpenCodeService,
+  requestBounded,
   resolveLiveOpenCodeService,
   resolveOpenCodeStateDir,
   validateLoopbackUrl,
@@ -81,8 +85,13 @@ test('validateLoopbackUrl enforces strict loopback http:// URLs and never leaks 
   for (const candidate of invalidUrls) {
     assert.throws(
       () => validateLoopbackUrl(candidate),
-      err => err.reason === 'route_unavailable' && !err.message.includes('SECRET_PW_999'),
+      err => err.reason === 'invalid_argument' && !err.message.includes('SECRET_PW_999'),
       `must reject ${String(candidate)}`,
+    );
+    assert.throws(
+      () => validateLoopbackUrl(candidate, { reason: 'state_unavailable' }),
+      err => err.reason === 'state_unavailable' && !err.message.includes('SECRET_PW_999'),
+      `must honor state_unavailable for ${String(candidate)}`,
     );
   }
 });
@@ -294,9 +303,37 @@ test('resolveOpenCodeConfigDir and findOpenCodeBinary isolate Windows/POSIX envs
   const customConfig = path.join(root, 'custom-oc-cfg');
   const xdgConfig = path.join(root, 'xdg-cfg');
   assert.equal(resolveOpenCodeConfigDir({ OPENCODE_CONFIG_DIR: customConfig, XDG_CONFIG_HOME: xdgConfig }), customConfig);
-  assert.equal(resolveOpenCodeConfigDir({ XDG_CONFIG_HOME: xdgConfig }, { platform: 'posix' }), path.posix.join(xdgConfig, 'opencode'));
+  assert.equal(resolveOpenCodeConfigDir({ XDG_CONFIG_HOME: '/home/alice/.xdg-cfg' }, { platform: 'posix' }), '/home/alice/.xdg-cfg/opencode');
   assert.equal(resolveOpenCodeConfigDir({ HOME: '/home/alice' }, { platform: 'darwin' }), '/home/alice/.config/opencode');
   assert.equal(resolveOpenCodeConfigDir({ USERPROFILE: 'C:\\Users\\alice' }, { platform: 'win32' }), 'C:\\Users\\alice\\.config\\opencode');
+
+  // Relative and UNC/SMB paths in XDG_CONFIG_HOME, OPENCODE_CONFIG_DIR, XDG_STATE_HOME are ignored and fall back to local home.
+  assert.equal(
+    resolveOpenCodeConfigDir({ OPENCODE_CONFIG_DIR: '\\\\evil\\share\\cfg', XDG_CONFIG_HOME: './rel-cfg', USERPROFILE: 'C:\\Users\\alice' }, { platform: 'win32' }),
+    'C:\\Users\\alice\\.config\\opencode',
+  );
+  assert.equal(
+    resolveOpenCodeConfigDir({ OPENCODE_CONFIG_DIR: './rel-cfg', XDG_CONFIG_HOME: 'relative/xdg', HOME: '/home/alice' }, { platform: 'darwin' }),
+    '/home/alice/.config/opencode',
+  );
+  assert.equal(
+    resolveOpenCodeStateDir({ XDG_STATE_HOME: '\\\\evil\\share\\state', USERPROFILE: 'C:\\Users\\alice' }, { platform: 'win32' }),
+    'C:\\Users\\alice\\.local\\state\\opencode',
+  );
+  assert.equal(
+    resolveOpenCodeStateDir({ XDG_STATE_HOME: './rel-state', HOME: '/home/alice' }, { platform: 'darwin' }),
+    '/home/alice/.local/state/opencode',
+  );
+
+  // Quoted Windows PATH entries (e.g. "C:\Program Files\OpenCode") are trimmed and unquoted before isLocalAbsolutePath.
+  const quotedExe = 'C:\\Program Files\\OpenCode\\opencode.exe';
+  assert.equal(
+    findOpenCodeBinary(
+      { PATH: ' "C:\\Program Files\\OpenCode" ; ./relative ', USERPROFILE: '', APPDATA: '', LOCALAPPDATA: '' },
+      { platform: 'win32', exists: candidate => candidate === quotedExe },
+    ),
+    quotedExe,
+  );
 
   // Missing-binary isolation on Windows (all 4 env vars empty -> null even if host has opencode installed!)
   assert.equal(
@@ -349,4 +386,329 @@ test('resolveOpenCodeConfigDir and findOpenCodeBinary isolate Windows/POSIX envs
   // discoverOpenCodeRegistrations with isolated empty env returns empty without probing host home.
   const emptyDiscovery = discoverOpenCodeRegistrations({ env: {} });
   assert.deepEqual(emptyDiscovery, { configured: false, registrations: [], issues: [] });
+});
+
+function runChildEval(code, env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', code], {
+      env: {
+        ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+        ...(process.env.PATH ? { PATH: process.env.PATH } : {}),
+        ...env,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', codeOut => resolve({ code: codeOut, stdout, stderr }));
+  });
+}
+
+test('security H1: bypasses HTTP_PROXY/NODE_USE_ENV_PROXY, blocks NODE_DEBUG=http with access_denied, and verifies localhost DNS strictly loopback before sending credentials', async t => {
+  const secretPw = 'DIRECT_LOOPBACK_SECRET_1';
+  let trapHits = 0;
+  let realHits = 0;
+  let receivedAuth = null;
+
+  const trapProxy = await startStubServer(t, (_req, res) => {
+    trapHits++;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ version: '9.9.9', pid: 999 }));
+  });
+  const realServer = await startStubServer(t, (req, res) => {
+    realHits++;
+    receivedAuth = req.headers.authorization ?? null;
+    if (req.headers.authorization !== basicAuthHeader('opencode', secretPw)) {
+      res.writeHead(401); res.end(); return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ version: '2.5.0', pid: 555 }));
+  });
+
+  const serviceUrl = pathToFileURL(path.resolve('lib/providers/opencode/service.mjs')).href;
+
+  // 1. NODE_USE_ENV_PROXY=1 + HTTP_PROXY pointing at trap proxy must NOT touch trap proxy and reaches real loopback server directly.
+  const proxyChild = await runChildEval(
+    `import { probeOpenCodeService } from ${JSON.stringify(serviceUrl)};
+     const res = await probeOpenCodeService({ env: process.env });
+     console.log(JSON.stringify(res));`,
+    {
+      NODE_USE_ENV_PROXY: '1',
+      HTTP_PROXY: trapProxy.url,
+      http_proxy: trapProxy.url,
+      MULTI_AGENT_BRIDGE_OPENCODE_URL: realServer.url,
+      MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD: secretPw,
+    },
+  );
+  assert.equal(proxyChild.code, 0, proxyChild.stderr);
+  const proxyOut = JSON.parse(proxyChild.stdout.trim());
+  assert.equal(proxyOut.reachable, true);
+  assert.equal(proxyOut.version, '2.5.0');
+  assert.equal(trapHits, 0, 'trap HTTP_PROXY must never receive loopback traffic or credentials');
+  assert.equal(realHits, 1);
+
+  // 2. NODE_DEBUG=http fails closed with access_denied (deliveryUnknown: false) without making any HTTP request.
+  const hitsBeforeDebug = realHits;
+  const debugChild = await runChildEval(
+    `import { probeOpenCodeService, resolveLiveOpenCodeService } from ${JSON.stringify(serviceUrl)};
+     const probe = await probeOpenCodeService({ env: process.env });
+     let thrown = null;
+     try { await resolveLiveOpenCodeService({ env: process.env }); } catch (e) { thrown = { reason: e.reason, deliveryUnknown: e.deliveryUnknown }; }
+     console.log(JSON.stringify({ probe, thrown }));`,
+    {
+      NODE_DEBUG: 'http',
+      MULTI_AGENT_BRIDGE_OPENCODE_URL: realServer.url,
+      MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD: secretPw,
+    },
+  );
+  assert.equal(debugChild.code, 0, debugChild.stderr);
+  const debugOut = JSON.parse(debugChild.stdout.trim());
+  assert.equal(debugOut.probe.reachable, false);
+  assert.equal(debugOut.probe.reason, 'access_denied');
+  assert.deepEqual(debugOut.thrown, { reason: 'access_denied', deliveryUnknown: false });
+  assert.equal(realHits, hitsBeforeDebug, 'NODE_DEBUG=http must block requests before touching network');
+
+  // 3. Poisoned localhost DNS (non-loopback IP) fails closed BEFORE connecting or sending Authorization header.
+  receivedAuth = null;
+  const hitsBeforeDns = realHits;
+  const poisonedLookupSingle = (_host, opts, cb) => {
+    const callback = typeof opts === 'function' ? opts : cb;
+    if (opts?.all) callback(null, [{ address: '127.0.0.1', family: 4 }, { address: '93.184.216.34', family: 4 }]);
+    else callback(null, '93.184.216.34', 4);
+  };
+  const dnsProbe = await probeOpenCodeService({
+    opencode: { url: `http://localhost:${realServer.port}`, password: secretPw, lookup: poisonedLookupSingle },
+  });
+  assert.equal(dnsProbe.reachable, false);
+  assert.equal(dnsProbe.reason, 'route_unverified');
+  assert.match(dnsProbe.detail, /non-loopback/i);
+  await assert.rejects(
+    resolveLiveOpenCodeService({
+      opencode: { url: `http://localhost:${realServer.port}`, password: secretPw, lookup: poisonedLookupSingle },
+    }),
+    err => err.reason === 'route_unverified' && err.deliveryUnknown === false,
+  );
+  assert.equal(realHits, hitsBeforeDns);
+  assert.equal(receivedAuth, null);
+
+  // 4. Non-strict loopback IP (127.0.0.2) is also rejected fail-closed.
+  const nonStrictLookup = (_host, opts, cb) => {
+    const callback = typeof opts === 'function' ? opts : cb;
+    if (opts?.all) callback(null, [{ address: '127.0.0.2', family: 4 }]);
+    else callback(null, '127.0.0.2', 4);
+  };
+  const nonStrictProbe = await probeOpenCodeService({
+    opencode: { url: `http://localhost:${realServer.port}`, password: secretPw, lookup: nonStrictLookup },
+  });
+  assert.equal(nonStrictProbe.reachable, false);
+  assert.equal(nonStrictProbe.reason, 'route_unverified');
+});
+
+test('security H2 & L10d: stalled 200 OK body aborts promptly on timeoutMs and AbortSignal (both node:http and fetchImpl), and rejects invalid UTF-8', async t => {
+  let mode = 'stall';
+  const stub = await startStubServer(t, (_req, res) => {
+    if (mode === 'stall') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.flushHeaders();
+      // Intentionally never ends response body.
+      return;
+    }
+    if (mode === 'bad_utf8') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(Buffer.from([0x7b, 0x22, 0x76, 0x22, 0x3a, 0xff, 0xfe, 0x7d]));
+      return;
+    }
+    if (mode === 'pid_zero') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ version: '2.5.0', pid: 0 }));
+      return;
+    }
+  });
+
+  // 1. Stalled body times out promptly via timeoutMs.
+  const t0 = Date.now();
+  const timedOut = await probeOpenCodeService({ opencode: { url: stub.url }, timeoutMs: 120 });
+  const elapsedMs = Date.now() - t0;
+  assert.equal(timedOut.reachable, false);
+  assert.equal(timedOut.reason, 'route_unverified');
+  assert.ok(elapsedMs < 3000, `stalled body must abort within timeoutMs, took ${elapsedMs}ms`);
+
+  // 2. Stalled body aborts promptly via parent AbortSignal.
+  const ac = new AbortController();
+  const t1 = Date.now();
+  setTimeout(() => ac.abort(new Error('cancel-stalled')), 80);
+  await assert.rejects(
+    resolveLiveOpenCodeService({ opencode: { url: stub.url }, signal: ac.signal, timeoutMs: 10_000 }),
+    err => err.name === 'AbortError' || err.code === 'ABORT_ERR',
+  );
+  assert.ok(Date.now() - t1 < 3000, 'parent AbortSignal must cancel stalled body promptly');
+
+  // 3. Injected fetchImpl with stalled ReadableStream cancels reader and aborts within timeoutMs.
+  let cancelled = false;
+  const stalledFetch = async () => ({
+    status: 200,
+    body: {
+      getReader() {
+        return {
+          read() { return new Promise(() => {}); },
+          async cancel() { cancelled = true; },
+          releaseLock() {},
+        };
+      },
+    },
+  });
+  const t2 = Date.now();
+  await assert.rejects(
+    requestBounded(`${stub.url}/api/info`, { timeoutMs: 100, fetchImpl: stalledFetch }),
+    err => err.code === 'OPENCODE_TIMEOUT',
+  );
+  assert.equal(cancelled, true, 'reader.cancel() must be invoked on timeout');
+  assert.ok(Date.now() - t2 < 3000);
+
+  // 4. Invalid UTF-8 bytes fail closed as protocol_incompatible (fatal TextDecoder).
+  mode = 'bad_utf8';
+  const badUtf8 = await probeOpenCodeService({ opencode: { url: stub.url } });
+  assert.equal(badUtf8.reachable, false);
+  assert.equal(badUtf8.reason, 'protocol_incompatible');
+
+  // 5. pid: 0 in /api/info is invalid and rejected (L10a).
+  mode = 'pid_zero';
+  const pidZero = await probeOpenCodeService({ opencode: { url: stub.url } });
+  assert.equal(pidZero.reachable, false);
+  assert.equal(pidZero.reason, 'protocol_incompatible');
+});
+
+test('security M8 & L10a: rejects UNC/relative service files, pid <= 0, symlinks, POSIX unsafe perms, and retries transient EBUSY cleanly', async t => {
+  const root = makeTempDir(t);
+  const serviceFile = path.join(root, 'service.json');
+  fs.writeFileSync(serviceFile, JSON.stringify({ url: 'http://127.0.0.1:4096', pid: process.pid, version: '2.5.0' }));
+
+  // 1. UNC and relative MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE fail closed with state_unavailable.
+  for (const [badPath, platform] of [
+    ['\\\\evil\\share\\service.json', 'win32'],
+    ['./service.json', 'win32'],
+    ['./service.json', 'darwin'],
+    ['relative/service.json', 'linux'],
+  ]) {
+    const disc = discoverOpenCodeRegistrations({
+      env: { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: badPath },
+      platform,
+    });
+    assert.equal(disc.registrations.length, 0, badPath);
+    assert.equal(disc.issues.length, 1, badPath);
+    assert.equal(disc.issues[0].reason, 'state_unavailable', badPath);
+  }
+
+  // 2. Poisoned non-loopback URL in service.json -> state_unavailable; poisoned env URL -> invalid_argument.
+  const poisonedFile = path.join(root, 'poisoned-service.json');
+  fs.writeFileSync(poisonedFile, JSON.stringify({ url: 'http://evil.example:4096', pid: process.pid, version: '2.5.0' }));
+  const discPoisonFile = discoverOpenCodeRegistrations({ env: { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: poisonedFile } });
+  assert.equal(discPoisonFile.issues[0]?.reason, 'state_unavailable');
+
+  const discPoisonEnv = discoverOpenCodeRegistrations({ env: { MULTI_AGENT_BRIDGE_OPENCODE_URL: 'http://evil.example:4096' } });
+  assert.equal(discPoisonEnv.issues[0]?.reason, 'invalid_argument');
+
+  // 3. pid: 0 and negative pid in service.json are rejected with state_unavailable; hasLiveOrDamagedRegistration never treats pid: 0 as live.
+  for (const badPid of [0, -1, 1.5]) {
+    const badPidFile = path.join(root, `pid-${badPid}.json`);
+    fs.writeFileSync(badPidFile, JSON.stringify({ url: 'http://127.0.0.1:4096', pid: badPid, version: '2.5.0' }));
+    const disc = discoverOpenCodeRegistrations({ env: { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: badPidFile } });
+    assert.equal(disc.registrations.length, 0);
+    assert.equal(disc.issues[0]?.reason, 'state_unavailable');
+  }
+  assert.equal(hasLiveOrDamagedRegistration({ issues: [], registrations: [{ fromDisk: true, pid: 0 }] }), false);
+  assert.equal(hasLiveOrDamagedRegistration({ issues: [], registrations: [{ fromDisk: true, pid: process.pid }] }), true);
+
+  // 4. Transient EBUSY on openSync retries and succeeds cleanly.
+  let openAttempts = 0;
+  const flakyFs = {
+    lstatSync: (...a) => fs.lstatSync(...a),
+    realpathSync: (...a) => fs.realpathSync(...a),
+    fstatSync: (...a) => fs.fstatSync(...a),
+    readSync: (...a) => fs.readSync(...a),
+    closeSync: (...a) => fs.closeSync(...a),
+    readdirSync: (...a) => fs.readdirSync(...a),
+    openSync: (...a) => {
+      openAttempts++;
+      if (openAttempts <= 2) {
+        const err = new Error('resource busy');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      return fs.openSync(...a);
+    },
+  };
+  const retried = discoverOpenCodeRegistrations({
+    env: { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: serviceFile },
+    fsImpl: flakyFs,
+  });
+  assert.equal(openAttempts, 3);
+  assert.equal(retried.issues.length, 0);
+  assert.equal(retried.registrations.length, 1);
+  assert.equal(retried.registrations[0].origin, 'http://127.0.0.1:4096');
+
+  // 5. Symlinked service.json (verified deterministically via lstatSync / ELOOP even without Windows symlink privileges).
+  const symlinkFs = {
+    ...flakyFs,
+    openSync: (...a) => fs.openSync(...a),
+    lstatSync: target => {
+      const real = fs.lstatSync(target);
+      if (path.resolve(target) === path.resolve(serviceFile)) {
+        return { ...real, isFile: () => true, isDirectory: () => false, isSymbolicLink: () => true };
+      }
+      return real;
+    },
+  };
+  const symDisc = discoverOpenCodeRegistrations({
+    env: { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: serviceFile },
+    fsImpl: symlinkFs,
+  });
+  assert.equal(symDisc.registrations.length, 0);
+  assert.equal(symDisc.issues[0]?.reason, 'state_unavailable');
+
+  // 6. POSIX world-writable directory / file rejected fail-closed.
+  const worldWritableFs = {
+    lstatSync: target => {
+      const real = fs.lstatSync(target);
+      return {
+        dev: real.dev,
+        ino: real.ino,
+        size: real.size,
+        uid: typeof process.getuid === 'function' ? process.getuid() : 1000,
+        mode: real.isDirectory() ? 0o40777 : 0o100644,
+        isDirectory: () => real.isDirectory(),
+        isFile: () => real.isFile(),
+        isSymbolicLink: () => false,
+      };
+    },
+    realpathSync: () => '/var/state/opencode',
+    openSync: (...a) => fs.openSync(...a),
+    fstatSync: (...a) => fs.fstatSync(...a),
+    readSync: (...a) => fs.readSync(...a),
+    closeSync: (...a) => fs.closeSync(...a),
+    readdirSync: (...a) => fs.readdirSync(...a),
+  };
+  const wwDisc = discoverOpenCodeRegistrations({
+    env: { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: '/var/state/opencode/service.json' },
+    platform: 'linux',
+    fsImpl: {
+      ...worldWritableFs,
+      lstatSync: target => ({
+        dev: 1,
+        ino: target.endsWith('.json') ? 2 : 1,
+        size: 100,
+        uid: typeof process.getuid === 'function' ? process.getuid() : 1000,
+        mode: target.endsWith('.json') ? 0o100644 : 0o40777,
+        isDirectory: () => !target.endsWith('.json'),
+        isFile: () => target.endsWith('.json'),
+        isSymbolicLink: () => false,
+      }),
+    },
+  });
+  assert.equal(wwDisc.registrations.length, 0);
+  assert.equal(wwDisc.issues[0]?.reason, 'state_unavailable');
 });

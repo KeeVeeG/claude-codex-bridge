@@ -5,10 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { getBridgeConversation, listAllBridgeContacts } from '../lib/bridge-history.mjs';
-import { executeBridgeTool, PANEL_CATALOG } from '../lib/bridge-service.mjs';
+import { decodePanelCursor, encodePanelCursor, executeBridgeTool, MAX_PANEL_CURSOR_LENGTH, PANEL_CATALOG } from '../lib/bridge-service.mjs';
 import { readManualRecords } from '../lib/manual-service.mjs';
 import { failure } from '../lib/outcome.mjs';
 import { canonicalClaudeSocket } from '../lib/providers/claude/sessions.mjs';
+import { deterministicPromptId } from '../lib/providers/opencode/client.mjs';
 import { createSession, finishMessage, recordMessage } from '../lib/store.mjs';
 import { encodeFrame, messageTool, mockPipe, nativeFixture } from './native-helpers.mjs';
 
@@ -579,9 +580,12 @@ test('bridge_panel supports OpenCode cursor pagination, manual/<owner>/opencode/
     ['opencode', '#10B981'],
   ]);
   assert.equal(page1.sessions.some(s => s.app === 'opencode' && s.session_id === 'ses_page1_a' && s.status === 'running' && s.live), true);
+  assert.equal(page1.providers.find(p => p.id === 'opencode')?.paginates_live, true);
+  assert.equal(page1.providers.find(p => p.id === 'claude')?.paginates_live, undefined);
+  assert.equal(page1[PANEL_CATALOG].providers.find(p => p.id === 'opencode')?.paginates_live, true);
   const nextCursor = page1[PANEL_CATALOG].next_cursor;
   assert.equal(typeof nextCursor, 'string');
-  assert.ok(nextCursor.length > 0 && nextCursor.length <= 512);
+  assert.ok(nextCursor.length > 0 && nextCursor.length <= MAX_PANEL_CURSOR_LENGTH);
 
   // Page 2 routes to OpenCode, returns ses_page2_b as live: true with its preserved last_contact_at, and clears next_cursor.
   const page2 = await executeBridgeTool('bridge_panel', { cursor: nextCursor }, f.context);
@@ -605,7 +609,7 @@ test('bridge_panel supports OpenCode cursor pagination, manual/<owner>/opencode/
   assert.equal(sendRes.manual, true);
   assert.equal(sendRes.notice_status, 'submitted');
   assert.equal(f.ocSent.length, 1);
-  assert.equal(f.ocSent[0].id, 'msg_bridge_ocmanual1');
+  assert.equal(f.ocSent[0].id, deterministicPromptId('oc-manual-1', { fromKind: 'codex', fromId: f.owner }));
   assert.match(f.ocSent[0].text, /manual="true"/);
   assert.match(f.notices[0].arguments.prompt, /^\[User sent to OpenCode session "ses_page1_a"; bridge message "oc-manual-1"; context only\]/);
 
@@ -644,4 +648,81 @@ test('bridge_panel supports OpenCode cursor pagination, manual/<owner>/opencode/
     executeBridgeTool('bridge_panel', { cursor: badV2Cursor }, f.context),
     err => err.reason === 'invalid_argument',
   );
+});
+
+test('security M6 & L10c: panel v2 cursor supports 2048 chars losslessly, unwraps Claude-only queue, rejects duplicate providers, warns on truncation, and preserves contactsResult warnings on page 2+', async t => {
+  assert.equal(MAX_PANEL_CURSOR_LENGTH, 2048);
+
+  // 1. Realistic 282-char Claude v1 cursor + realistic 200-char OpenCode cursor encode/decode losslessly.
+  const realisticClaudeCursor = 'c'.repeat(282);
+  const realisticOpenCodeCursor = 'o'.repeat(200);
+  const encoded = encodePanelCursor([
+    { app: 'claude', cursor: realisticClaudeCursor },
+    { app: 'opencode', cursor: realisticOpenCodeCursor },
+  ]);
+  assert.equal(encoded.truncated, false);
+  assert.ok(typeof encoded.cursor === 'string' && encoded.cursor.length > 512 && encoded.cursor.length <= 2048);
+  const decoded = decodePanelCursor(encoded.cursor);
+  assert.deepEqual(decoded, {
+    current: { app: 'claude', cursor: realisticClaudeCursor },
+    rest: [{ app: 'opencode', cursor: realisticOpenCodeCursor }],
+  });
+
+  // 2. Claude-only queue unwraps directly to raw v1 cursor string (zero wrapper overhead).
+  const claudeOnly = encodePanelCursor([{ app: 'claude', cursor: realisticClaudeCursor }]);
+  assert.deepEqual(claudeOnly, { cursor: realisticClaudeCursor, truncated: false });
+
+  // 3. Duplicate provider IDs in forged v2 cursor are rejected with invalid_argument.
+  const dupCursor = Buffer.from(JSON.stringify({ v: 2, q: [['opencode', 'cur_1'], ['opencode', 'cur_2']] })).toString('base64url');
+  assert.throws(() => decodePanelCursor(dupCursor), err => err.reason === 'invalid_argument');
+
+  // 4. Overflow beyond 2048 chars signals truncated: true and emits a warning in bridge_panel instead of silently dropping pages.
+  const hugeCursor = encodePanelCursor([
+    { app: 'claude', cursor: 'a'.repeat(1400) },
+    { app: 'opencode', cursor: 'b'.repeat(400) },
+  ]);
+  assert.equal(hugeCursor.truncated, true);
+  assert.equal(hugeCursor.cursor, 'a'.repeat(1400), 'truncating down to Claude-only still unwraps raw v1 cursor');
+
+  // 5. End-to-end bridge_panel test: duplicate v2 cursor rejected, AND page 2+ preserves contactsResult.warnings!
+  const ocSessions = new Map([
+    ['ses_warn_p1', { id: 'ses_warn_p1', title: 'OC Page 1', status: 'idle', time: { updated: 1765274400000 } }],
+    ['ses_warn_p2', { id: 'ses_warn_p2', title: 'OC Page 2', status: 'idle', time: { updated: 1765270800000 } }],
+  ]);
+  const ocPages = new Map([
+    ['first', { sessions: [ocSessions.get('ses_warn_p1')], nextCursor: 'oc_warn_cur_2' }],
+    ['oc_warn_cur_2', { sessions: [ocSessions.get('ses_warn_p2')], nextCursor: null }],
+  ]);
+  const f = await setupUnifiedPanelFixture(t, { withClaude: false, opencodeSessions: ocSessions, opencodePages: ocPages });
+
+  await assert.rejects(
+    executeBridgeTool('bridge_panel', { cursor: dupCursor }, f.context),
+    err => err.reason === 'invalid_argument',
+  );
+
+  // Corrupt the Antigravity manual partition so listAllBridgeContacts emits a history warning.
+  const ownerKey = hash(f.owner);
+  const agManualDir = path.join(f.stateDir, 'manual', ownerKey, 'antigravity');
+  fs.mkdirSync(agManualDir, { recursive: true });
+  fs.writeFileSync(path.join(agManualDir, 'state.json'), '{broken-json');
+
+  const p1 = await executeBridgeTool('bridge_panel', {}, f.context);
+  assert.ok(p1[PANEL_CATALOG].next_cursor);
+  assert.equal(p1[PANEL_CATALOG].warnings.length, 1);
+
+  const p2 = await executeBridgeTool('bridge_panel', { cursor: p1[PANEL_CATALOG].next_cursor }, f.context);
+  assert.equal(p2[PANEL_CATALOG].warnings.length, 1, 'page 2+ for non-default provider must preserve contactsResult.warnings');
+  assert.deepEqual(p2[PANEL_CATALOG].warnings, p1[PANEL_CATALOG].warnings);
+  assert.deepEqual(p2.warnings, p1.warnings);
+
+  // 6. Cursor exceeding MAX_PANEL_CURSOR_LENGTH emits an explicit warning in bridge_panel instead of silently dropping pages.
+  const fOverflow = await setupUnifiedPanelFixture(t, {
+    withClaude: false,
+    opencodeSessions: ocSessions,
+    opencodePages: new Map([['first', { sessions: [ocSessions.get('ses_warn_p1')], nextCursor: 'z'.repeat(2100) }]]),
+  });
+  const overflowPage = await executeBridgeTool('bridge_panel', {}, fOverflow.context);
+  assert.equal(overflowPage[PANEL_CATALOG].next_cursor, null);
+  assert.ok(overflowPage.warnings.some(w => /catalog cursor/i.test(w)), 'overflow must emit public warning');
+  assert.ok(overflowPage[PANEL_CATALOG].warnings.some(w => /catalog cursor/i.test(w)), 'overflow must emit catalog warning');
 });

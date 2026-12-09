@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import {
   hasOpenCodeCallerMetadata,
@@ -182,4 +185,139 @@ test('resolveOpenCodeCaller verifies main sessions, rejects missing/spoofed/suba
     }),
     err => err.reason === 'caller_unverified',
   );
+});
+
+test('security H4: resolveOpenCodeCaller fails closed on degraded live service (503/500/timeout), live-PID registration, or poisoned URL/service.json while genuine --standalone still works', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-caller-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  let mode = '503';
+  const sockets = new Set();
+  const degradedServer = http.createServer((req, res) => {
+    req.on('error', () => {});
+    res.on('error', () => {});
+    if (mode === '503') { res.writeHead(503); res.end('Starting'); return; }
+    if (mode === '500') { res.writeHead(500); res.end('Internal Error'); return; }
+    if (mode === 'timeout') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.flushHeaders();
+      return;
+    }
+    if (mode === 'session_500') {
+      if (req.url === '/api/info') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ version: '2.5.0', pid: process.pid }));
+        return;
+      }
+      res.writeHead(500);
+      res.end('Session lookup boom');
+      return;
+    }
+    res.writeHead(500);
+    res.end();
+  });
+  degradedServer.on('connection', socket => {
+    sockets.add(socket);
+    socket.on('error', () => {});
+    socket.once('close', () => sockets.delete(socket));
+  });
+  await new Promise((resolve, reject) => {
+    degradedServer.once('error', reject);
+    degradedServer.listen(0, '127.0.0.1', () => { degradedServer.off('error', reject); resolve(); });
+  });
+  t.after(async () => {
+    for (const s of sockets) s.destroy();
+    if (degradedServer.listening) await new Promise(resolve => degradedServer.close(resolve));
+  });
+  const degradedUrl = `http://127.0.0.1:${degradedServer.address().port}`;
+
+  // 1. Degraded live service (503, 500, timeout on /api/info, and 500 on /api/session/:id) fails closed with caller_unverified (never standalone!).
+  for (const nextMode of ['503', '500', 'timeout', 'session_500']) {
+    mode = nextMode;
+    await assert.rejects(
+      resolveOpenCodeCaller({
+        metadata: { [OPENCODE_META_KEY]: 'ses_possible_subagent' },
+        env: { MULTI_AGENT_BRIDGE_OPENCODE_URL: degradedUrl },
+        opencodeClient: true,
+        verify: true,
+        timeoutMs: 120,
+      }),
+      err => err.reason === 'caller_unverified' && err.application === 'opencode',
+      `degraded mode ${nextMode} must fail closed with caller_unverified`,
+    );
+  }
+
+  // 2. Live-PID service.json on disk pointing at degraded 503 service fails closed with caller_unverified (never standalone!).
+  mode = '503';
+  const liveXdg = path.join(root, 'xdg-live');
+  fs.mkdirSync(path.join(liveXdg, 'opencode'), { recursive: true });
+  fs.writeFileSync(path.join(liveXdg, 'opencode', 'service.json'), JSON.stringify({
+    url: degradedUrl, pid: process.pid, version: '2.5.0',
+  }));
+  await assert.rejects(
+    resolveOpenCodeCaller({
+      metadata: { [OPENCODE_META_KEY]: 'ses_live_disk' },
+      env: { XDG_STATE_HOME: liveXdg },
+      opencodeClient: true,
+      verify: true,
+    }),
+    err => err.reason === 'caller_unverified',
+  );
+
+  // 3. Poisoned non-loopback URL inside service.json fails closed with state_unavailable (never standalone!).
+  const poisonedXdg = path.join(root, 'xdg-poison');
+  fs.mkdirSync(path.join(poisonedXdg, 'opencode'), { recursive: true });
+  fs.writeFileSync(path.join(poisonedXdg, 'opencode', 'service.json'), JSON.stringify({
+    url: 'http://evil.example:4096', pid: process.pid, version: '2.5.0',
+  }));
+  await assert.rejects(
+    resolveOpenCodeCaller({
+      metadata: { [OPENCODE_META_KEY]: 'ses_poison_disk' },
+      env: { XDG_STATE_HOME: poisonedXdg },
+      opencodeClient: true,
+      verify: true,
+    }),
+    err => err.reason === 'state_unavailable' && err.application === 'opencode',
+  );
+
+  // 4. Poisoned non-loopback MULTI_AGENT_BRIDGE_OPENCODE_URL fails closed with invalid_argument (never standalone!).
+  await assert.rejects(
+    resolveOpenCodeCaller({
+      metadata: { [OPENCODE_META_KEY]: 'ses_poison_env' },
+      env: { MULTI_AGENT_BRIDGE_OPENCODE_URL: 'https://evil.example:4096' },
+      opencodeClient: true,
+      verify: true,
+    }),
+    err => err.reason === 'invalid_argument' && err.application === 'opencode',
+  );
+
+  // 5. Poisoned UNC/relative MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE fails closed with state_unavailable.
+  await assert.rejects(
+    resolveOpenCodeCaller({
+      metadata: { [OPENCODE_META_KEY]: 'ses_poison_file' },
+      env: { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: './relative-service.json' },
+      opencodeClient: true,
+      verify: true,
+    }),
+    err => err.reason === 'state_unavailable' && err.application === 'opencode',
+  );
+
+  // 6. Genuine --standalone with a stale dead-PID service.json and no env override still works with standalone: true + replyHint!
+  const deadXdg = path.join(root, 'xdg-dead');
+  fs.mkdirSync(path.join(deadXdg, 'opencode'), { recursive: true });
+  fs.writeFileSync(path.join(deadXdg, 'opencode', 'service.json'), JSON.stringify({
+    url: 'http://127.0.0.1:49999', pid: 2147483000, version: '2.5.0',
+  }));
+  const genuineStandalone = await resolveOpenCodeCaller({
+    metadata: { [OPENCODE_META_KEY]: 'ses_genuine_standalone' },
+    env: { XDG_STATE_HOME: deadXdg },
+    opencodeClient: true,
+    verify: true,
+  });
+  assert.deepEqual(genuineStandalone, {
+    kind: 'opencode',
+    sessionId: 'ses_genuine_standalone',
+    standalone: true,
+    replyHint: STANDALONE_REPLY_HINT,
+  });
 });

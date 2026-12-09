@@ -99,6 +99,7 @@ const panelProvider = schema({
   short_name: outputText,
   direction: { type: 'string', enum: [...PEER_DIRECTIONS] },
   accent: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' },
+  paginates_live: { type: 'boolean' },
 }, ['id', 'display_name', 'short_name', 'direction', 'accent']);
 const panelConversation = schema({
   app: { type: 'string', enum: PEER_APPS },
@@ -186,7 +187,7 @@ export const TOOLS = [
     name: 'bridge_panel',
     title: 'Multi-Agent Bridge',
     description: `Open the unified manual conversation panel (${formatList(PEER_APP_NAMES, 'and')}) beside this Codex Desktop chat.`,
-    inputSchema: schema({ cursor: textProperty('Panel use only: continues the panel\'s archived-conversation scan.', 512) }),
+    inputSchema: schema({ cursor: textProperty('Panel use only: continues the panel\'s archived-conversation scan.', 2048) }),
     outputSchema: schema({ owner_thread_id: outputText, application: { type: 'string', const: 'codex' },
       default_app: { type: 'string', enum: PEER_APPS },
       providers: { type: 'array', items: panelProvider },
@@ -391,9 +392,15 @@ function* rejectBatch(messages) {
   }
 }
 
-function publishHostOnInitialize(env) {
+function publishHostOnInitialize(env, { claudeClient = false, antigravityClient = false, opencodeClient = false } = {}) {
   try {
-    if (!env.CODEX_APP_TOOLS_PIPE_PATH || env.CLAUDE_CODE_MESSAGING_SOCKET ||
+    if (!env.CODEX_APP_TOOLS_PIPE_PATH ||
+      claudeClient ||
+      antigravityClient ||
+      opencodeClient ||
+      env.MULTI_AGENT_BRIDGE_CLIENT === 'opencode' ||
+      env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity' ||
+      env.CLAUDE_CODE_MESSAGING_SOCKET ||
       fs.existsSync(path.join(registryOf(env), `${process.ppid}.json`))) return;
     const stateDir = defaultStateDir({ env });
     // Optional registration never blocks control input, even if an older writer owns the registry.
@@ -534,7 +541,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
       claudeClient = params.clientInfo?.name === 'claude-code';
       antigravityClient = params.clientInfo?.name === 'antigravity-client';
       opencodeClient = params.clientInfo?.name === 'opencode';
-      const publishing = publishHostOnInitialize(env);
+      const publishing = publishHostOnInitialize(env, { claudeClient, antigravityClient, opencodeClient });
       const startingAgHost = startAntigravityHostOnInitialize(env, { claudeClient, antigravityClient, opencodeClient });
       if (startingAgHost) {
         antigravityHostPromise = startingAgHost.then(host => {
@@ -598,7 +605,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
         }
         let agMeta = false;
         try { agMeta = hasAntigravityCallerMetadata(context.metadata); } catch { agMeta = true; }
-        if (agMeta || antigravityClient) {
+        if (agMeta || antigravityClient || env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity') {
           throw tagged(new Error('Antigravity callers cannot claim a Claude receiver.'), 'access_denied');
         }
         let ocMeta = false;
