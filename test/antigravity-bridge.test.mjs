@@ -151,16 +151,18 @@ async function codexDesktopFixture(t, cwd, { threadId = `codex-${crypto.randomUU
   return { pipe, threadId, sentPrompts };
 }
 
-async function invokeCallerHook(payload, env) {
+async function invokeCallerHook(payload, env, argv = []) {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   let output = '';
   stdout.setEncoding('utf8');
   stdout.on('data', chunk => { output += chunk; });
-  const run = runAntigravityCallerHook({ stdin, stdout, env });
-  stdin.end(JSON.stringify(payload));
+  const run = runAntigravityCallerHook({ stdin, stdout, env, argv });
+  stdin.end(typeof payload === 'string' ? payload : JSON.stringify(payload));
   await run;
-  assert.equal(output, '{}\n');
+  const isPreToolUse = argv.includes('--event=PreToolUse') || (payload && typeof payload === 'object' && (payload.hookEventName ?? payload.hook_event_name ?? payload.event) === 'PreToolUse');
+  assert.equal(output, isPreToolUse ? '' : '{}\n');
+  return output;
 }
 
 async function createInMemoryMcpClient(t, { env = {}, clientInfo = { name: 'test-client', version: '1.0.0' }, executor } = {}) {
@@ -1525,7 +1527,7 @@ test('Live Antigravity PreToolUse call_mcp_tool unwrapping ignores unrelated ser
   const hookEnv = { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir };
   const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
 
-  // Unrelated MCP servers, spoofed *_multi-agent-bridge suffixes, missing ServerName, and non-bridge tools emit `{}\n` and write NOTHING.
+  // Unrelated MCP servers, spoofed *_multi-agent-bridge suffixes, missing ServerName, and non-bridge tools emit empty stdout "" and write NOTHING.
   for (const payload of [
     {
       hookEventName: 'PreToolUse',
@@ -1782,5 +1784,45 @@ test('runMcpServer handles pre-init server/discover -> -32601 and detects antigr
   assert.equal(doctor.result.structuredContent.application, 'antigravity');
   assert.equal(doctor.result.structuredContent.ready, false);
   assert.equal(doctor.result.structuredContent.diagnosis?.reason, 'route_unavailable');
-  assert.match(doctor.result.structuredContent.diagnosis?.next_action ?? '', /Multi-Agent Bridge Host.*Automations/i);
+  assert.match(doctor.result.structuredContent.diagnosis?.next_action ?? '', /multi-agent-bridge-host.*config\.json/i);
+  assert.match(doctor.result.structuredContent.diagnosis?.next_action ?? '', /antigravity-host\.mjs/i);
+  assert.doesNotMatch(doctor.result.structuredContent.diagnosis?.next_action ?? '', /Automations/i);
+});
+
+test('PreToolUse hook emits empty stdout "" across normal, ignored, malformed, oversized, and unsafe NODE_DEBUG paths while SessionStart/PreInvocation emit "{}\\n"', async t => {
+  const fixture = await nativeFixture(t);
+  const hookEnv = { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir };
+
+  // SessionStart and PreInvocation still emit "{}\n"
+  assert.equal(await invokeCallerHook({ hookEventName: 'SessionStart', conversationId: 'ag-evt-1' }, hookEnv), '{}\n');
+  assert.equal(await invokeCallerHook({ hookEventName: 'PreInvocation', conversationId: 'ag-evt-1' }, hookEnv), '{}\n');
+
+  // PreToolUse with --event=PreToolUse emits "" on normal call, malformed JSON, oversized stdin, and unsafe NODE_DEBUG!
+  assert.equal(
+    await invokeCallerHook({
+      hookEventName: 'PreToolUse',
+      conversationId: 'ag-evt-1',
+      toolCall: { id: 'tc-empty-out', name: 'call_mcp_tool', args: { ServerName: 'multi-agent-bridge', ToolName: 'bridge_doctor', Arguments: {} } },
+    }, hookEnv, ['--event=PreToolUse']),
+    '',
+  );
+  assert.equal(await invokeCallerHook('{not valid json', hookEnv, ['--event=PreToolUse']), '');
+  assert.equal(await invokeCallerHook('x'.repeat(2 * 1024 * 1024 + 64), hookEnv, ['--event=PreToolUse']), '');
+  assert.equal(
+    await invokeCallerHook({
+      hookEventName: 'PreToolUse',
+      conversationId: 'ag-evt-debug',
+      toolCall: { id: 'tc-debug', name: 'call_mcp_tool', args: { ServerName: 'multi-agent-bridge', ToolName: 'send', Arguments: {} } },
+    }, { ...hookEnv, NODE_DEBUG: 'http' }, ['--event=PreToolUse']),
+    '',
+  );
+
+  // PreToolUse WITHOUT --event=PreToolUse still detects payload event and emits "", even when conversationId is missing.
+  assert.equal(await invokeCallerHook({ hookEventName: 'PreToolUse' }, hookEnv), '');
+
+  // Unsafe NODE_DEBUG on PreInvocation (without --event=PreToolUse) still emits "{}\n".
+  assert.equal(
+    await invokeCallerHook({ hookEventName: 'PreInvocation', conversationId: 'ag-evt-debug-2' }, { ...hookEnv, NODE_DEBUG: 'net' }),
+    '{}\n',
+  );
 });

@@ -523,7 +523,7 @@ test('the native archive installer stages an Antigravity plugin and sidecar whos
   assert.equal(agHooks['multi-agent-bridge-caller'].SessionStart[0].command, 'node ./hooks/antigravity-caller.mjs');
   assert.equal(agHooks['multi-agent-bridge-caller'].PreInvocation[0].command, 'node ./hooks/antigravity-caller.mjs');
   assert.equal(agHooks['multi-agent-bridge-caller'].PreToolUse[0].matcher, 'call_mcp_tool');
-  assert.equal(agHooks['multi-agent-bridge-caller'].PreToolUse[0].hooks[0].command, 'node ./hooks/antigravity-caller.mjs');
+  assert.equal(agHooks['multi-agent-bridge-caller'].PreToolUse[0].hooks[0].command, 'node ./hooks/antigravity-caller.mjs --event=PreToolUse');
 
   const agSidecar = JSON.parse(fs.readFileSync(agSidecarPath, 'utf8'));
   assert.equal(agSidecar.command, 'node');

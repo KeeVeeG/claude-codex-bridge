@@ -118,3 +118,64 @@ test('a pnpm-style layout on disk resolves through real junctions with the defau
   assert.equal(resolveCodexExecutable({ env: { PATH: shims }, arch: 'x64' }), exe);
   assert.equal(resolveCodexExecutable({ env: { PATH: shims }, arch: 'arm64' }), exe);
 });
+
+test('Windows falls back to LOCALAPPDATA Programs\\OpenAI\\Codex\\bin\\codex.exe when PATH is trimmed, without bypassing a broken override', () => {
+  const localAppData = 'C:\\Users\\Alice\\AppData\\Local';
+  const expected = path.win32.join(localAppData, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe');
+
+  // Empty/trimmed PATH resolves default Windows OpenAI Codex install location (both LOCALAPPDATA and mixed-case LocalAppData).
+  assert.equal(
+    resolveCodexExecutable({
+      env: { PATH: 'C:\\Windows\\System32', LOCALAPPDATA: localAppData },
+      exists: filesOnly([expected]),
+      platform: 'win32',
+    }),
+    expected,
+  );
+  assert.equal(
+    resolveCodexExecutable({
+      env: { PATH: '', LocalAppData: localAppData },
+      exists: filesOnly([expected]),
+      platform: 'win32',
+    }),
+    expected,
+  );
+
+  // Broken MULTI_AGENT_BRIDGE_CODEX_BIN still returns null without falling back to LOCALAPPDATA.
+  assert.equal(
+    resolveCodexExecutable({
+      env: { MULTI_AGENT_BRIDGE_CODEX_BIN: 'C:\\missing\\codex.exe', PATH: '', LOCALAPPDATA: localAppData },
+      exists: filesOnly([expected]),
+      platform: 'win32',
+    }),
+    null,
+  );
+
+  // UNC or relative LOCALAPPDATA is rejected.
+  assert.equal(
+    resolveCodexExecutable({
+      env: { PATH: '', LOCALAPPDATA: '\\\\evil\\share' },
+      exists: () => true,
+      platform: 'win32',
+    }),
+    null,
+  );
+  assert.equal(
+    resolveCodexExecutable({
+      env: { PATH: '', LOCALAPPDATA: 'relative\\local' },
+      exists: () => true,
+      platform: 'win32',
+    }),
+    null,
+  );
+
+  // Non-Windows platforms ignore LOCALAPPDATA fallback.
+  assert.equal(
+    resolveCodexExecutable({
+      env: { PATH: '', LOCALAPPDATA: localAppData },
+      exists: filesOnly([expected]),
+      platform: 'darwin',
+    }),
+    null,
+  );
+});

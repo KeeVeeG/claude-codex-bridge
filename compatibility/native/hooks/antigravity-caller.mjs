@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Antigravity hook script (SessionStart, PreInvocation, PreToolUse) that records
 // the active conversation identity into the lock-free shared bridge caller store.
-// Fails open silently and always emits `{}` on stdout so it never blocks user work.
+// Fails open silently: PreToolUse emits empty stdout "" (so Antigravity never interprets
+// `{}` as an empty decision and denies the tool call), while SessionStart/PreInvocation emit `{}\n`.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -94,23 +95,23 @@ export async function runAntigravityCallerHook({
   stdin = process.stdin,
   stdout = process.stdout,
   env = process.env,
+  argv = process.argv.slice(2),
   now = Date.now(),
   configUrl = STAGED_MCP_CONFIG_URL,
 } = {}) {
+  let isPreToolUse = Array.isArray(argv) && argv.includes('--event=PreToolUse');
   try {
-    if (hasUnsafeNodeDebug(env)) {
-      stdout.write('{}\n');
-      return;
-    }
-    const raw = await readBoundedStream(stdin, MAX_STDIN_BYTES);
-    if (raw.trim()) {
-      const payload = JSON.parse(raw);
-      if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
-        const conversationId = payload.conversationId ?? payload.conversation_id;
-        if (typeof conversationId === 'string' && conversationId.trim()) {
-          const rawEvent = payload.hookEventName ?? payload.hook_event_name ?? payload.event ?? 'PreInvocation';
-          const event = typeof rawEvent === 'string' && rawEvent.trim() ? rawEvent.trim() : 'PreInvocation';
-          if (ALLOWED_HOOK_EVENTS.has(event)) {
+    if (!hasUnsafeNodeDebug(env)) {
+      const raw = await readBoundedStream(stdin, MAX_STDIN_BYTES);
+      if (raw.trim()) {
+        const payload = JSON.parse(raw);
+        if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+          const fallbackEvent = isPreToolUse ? 'PreToolUse' : 'PreInvocation';
+          const rawEvent = payload.hookEventName ?? payload.hook_event_name ?? payload.event ?? fallbackEvent;
+          const event = typeof rawEvent === 'string' && rawEvent.trim() ? rawEvent.trim() : fallbackEvent;
+          if (event === 'PreToolUse') isPreToolUse = true;
+          const conversationId = payload.conversationId ?? payload.conversation_id;
+          if (typeof conversationId === 'string' && conversationId.trim() && ALLOWED_HOOK_EVENTS.has(event)) {
             const cwd = typeof payload.cwd === 'string' ? payload.cwd : undefined;
             const toolCall = (payload.toolCall && typeof payload.toolCall === 'object' && !Array.isArray(payload.toolCall))
               ? payload.toolCall
@@ -180,10 +181,12 @@ export async function runAntigravityCallerHook({
   } catch {
     // Fail open silently: never interfere with Antigravity sessions or permission policies.
   }
-  try {
-    stdout.write('{}\n');
-  } catch {
-    // Ignore stdout write errors on closed pipes.
+  if (!isPreToolUse) {
+    try {
+      stdout.write('{}\n');
+    } catch {
+      // Ignore stdout write errors on closed pipes.
+    }
   }
 }
 

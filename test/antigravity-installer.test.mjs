@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { main, PLUGIN_NAME, prepareInstallation } from '../scripts/install.mjs';
+import { antigravityOverviewReadme, main, PLUGIN_NAME, prepareInstallation } from '../scripts/install.mjs';
 import { antigravityPluginFiles, antigravitySidecarConfig } from '../scripts/manifests.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -94,9 +94,9 @@ async function probeMcpStartup(command, args, { cwd, env }) {
   });
 }
 
-function runHookProcess(scriptPath, stdinPayload, { cwd, env }) {
+function runHookProcess(scriptPath, stdinPayload, { cwd, env, args = [] }) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [scriptPath], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const child = spawn(process.execPath, [scriptPath, ...args], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => {
@@ -159,7 +159,7 @@ test('antigravityPluginFiles and antigravitySidecarConfig produce exact Antigrav
   assert.equal(hooks.PreInvocation[0].command, 'node ./hooks/antigravity-caller.mjs');
   assert.equal(hooks.PreToolUse[0].matcher, 'call_mcp_tool');
   assert.deepEqual(hooks.PreToolUse[0].hooks, [
-    { type: 'command', command: 'node ./hooks/antigravity-caller.mjs', timeout: 10 },
+    { type: 'command', command: 'node ./hooks/antigravity-caller.mjs --event=PreToolUse', timeout: 10 },
   ]);
 
   // Sidecar config converts Windows backslashes to POSIX forward slashes
@@ -254,6 +254,23 @@ test('install.mjs --antigravity installs plugin & sidecar without touching confi
   assert.equal(toolNames.includes('send_to_claude'), false);
   assert.equal(toolNames.includes('send_to_codex'), false);
 
+  // Staged README.md strips shields.io / GitHub CI badges for a clean Antigravity Overview tab, while repo README.md keeps them.
+  const repoReadme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+  const stagedReadme = fs.readFileSync(path.join(pluginDir, 'README.md'), 'utf8');
+  assert.match(repoReadme, /img\.shields\.io/);
+  assert.match(repoReadme, /actions\/workflows\/test\.yml\/badge\.svg/);
+  assert.doesNotMatch(stagedReadme, /img\.shields\.io/);
+  assert.doesNotMatch(stagedReadme, /actions\/workflows\/test\.yml\/badge\.svg/);
+  assert.match(stagedReadme, /^# Multi-Agent Bridge\r?\n\r?\nTwo-way asynchronous MCP bridge/);
+  assert.equal(
+    antigravityOverviewReadme('# Title\r\n\r\n![Badge](https://img.shields.io/badge/a-b)\r\n\r\nBody\r\n'),
+    '# Title\r\n\r\nBody\r\n',
+  );
+  assert.equal(
+    antigravityOverviewReadme('# Title\n\n[![CI](https://example.com/actions/workflows/test.yml/badge.svg)](x)\n\nBody\n'),
+    '# Title\n\nBody\n',
+  );
+
   // Staged hooks/antigravity-caller.mjs resolves pinned MULTI_AGENT_BRIDGE_STATE_DIR from config/mcp-source.json when env var is unset
   const decoyHome = path.join(homeDir, 'decoy-home');
   fs.mkdirSync(decoyHome, { recursive: true });
@@ -271,13 +288,31 @@ test('install.mjs --antigravity installs plugin & sidecar without touching confi
   assert.equal(hookResult.code, 0, hookResult.stderr);
   assert.equal(hookResult.stdout, '{}\n');
 
+  // PreToolUse with --event=PreToolUse MUST emit empty stdout "" (never `{}\n`) while recording caller state.
+  const ptuHookResult = await runHookProcess(
+    path.join(pluginDir, 'hooks', 'antigravity-caller.mjs'),
+    JSON.stringify({
+      hookEventName: 'PreToolUse',
+      conversationId: 'ag-pinned-state-conv',
+      toolCall: {
+        id: 'call_pinned_ptu',
+        name: 'call_mcp_tool',
+        args: { ServerName: 'multi-agent-bridge', ToolName: 'bridge_doctor', Arguments: {} },
+      },
+    }),
+    { cwd: pluginDir, env: hookEnv, args: ['--event=PreToolUse'] },
+  );
+  assert.equal(ptuHookResult.code, 0, ptuHookResult.stderr);
+  assert.equal(ptuHookResult.stdout, '');
+
   const callersDir = path.join(pinnedStateDir, 'antigravity-callers');
   assert.equal(fs.existsSync(callersDir), true, 'hook must write callers store into pinned stateDir');
   assert.equal(fs.existsSync(path.join(pinnedStateDir, 'state.lock')), false, 'hook must stay lock-free without creating state.lock');
   const entries = fs.readdirSync(callersDir)
     .filter(name => name.endsWith('.json'))
     .map(name => readJson(path.join(callersDir, name)));
-  assert.equal(entries.some(entry => entry.conversationId === 'ag-pinned-state-conv'), true);
+  assert.equal(entries.some(entry => entry.conversationId === 'ag-pinned-state-conv' && entry.event === 'PreInvocation'), true);
+  assert.equal(entries.some(entry => entry.conversationId === 'ag-pinned-state-conv' && entry.event === 'PreToolUse'), true);
 });
 
 test('install.mjs --all skips Antigravity when ~/.gemini/config is absent and includes it when present', async t => {
@@ -358,10 +393,12 @@ test('Antigravity upgrade/re-install is idempotent and failure rolls back both p
     assert.equal(second.antigravityDestination, first.antigravityDestination);
     assert.equal(second.antigravitySidecarBackup, null, 'unchanged sidecar.json needs no rewrite or backup');
 
-    // Run a third time to verify backup pruning bounds identical backups
+    // Run a third time to verify backup pruning bounds identical backups in ~/.gemini/config/ (never inside watched plugins/).
     await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { return '[]'; } });
-    const backups = fs.readdirSync(path.join(agConfigDir, 'plugins')).filter(name => name.startsWith(`.${PLUGIN_NAME}.backup-`));
-    assert.equal(backups.length, 1, 'identical Antigravity backups should be pruned to one');
+    const configBackups = fs.readdirSync(agConfigDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.backup-`));
+    assert.equal(configBackups.length, 1, 'identical Antigravity backups in configDir should be pruned to one');
+    const pluginEntries = fs.readdirSync(path.join(agConfigDir, 'plugins'));
+    assert.deepEqual(pluginEntries, [PLUGIN_NAME], 'watched plugins/ directory must only contain real plugin folders, never .stage-* or .backup-*');
 
     // Customize sidecar.json to simulate an upgrade changing sidecar content, then fail during --all
     const priorSidecar = JSON.stringify({ command: 'node', args: ['/prior/antigravity-host.mjs'], restart_policy: 'always' }, null, 2) + '\n';
@@ -405,9 +442,14 @@ test('Antigravity upgrade/re-install is idempotent and failure rolls back both p
       'Antigravity plugin stage must be rolled back when sidecar write fails',
     );
     assert.deepEqual(
+      fs.readdirSync(agConfigDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)),
+      [],
+      'rollback must leave no .stage-* directories behind in configDir',
+    );
+    assert.deepEqual(
       fs.readdirSync(agPluginsDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)),
       [],
-      'rollback must leave no .stage-* directories behind',
+      'rollback must leave no .stage-* directories behind in pluginsDir',
     );
   }
 });

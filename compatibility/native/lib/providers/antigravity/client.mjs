@@ -96,8 +96,10 @@ function normalizeConversationRecord(raw, fallbackId) {
       ? raw.state.summary
       : (typeof raw.title === 'string' ? raw.title : '');
   const runState = raw.state?.runState ?? raw.runState ?? raw.state?.status ?? raw.status;
-  const projectRaw = raw.projectId ?? raw.project_id ?? raw.annotations?.projectId ?? raw.state?.projectId;
-  const updatedRaw = raw.updatedAt ?? raw.updateTime ?? raw.updated_at ?? raw.annotations?.updatedAt ?? raw.state?.updatedAt;
+  const projectRaw = raw.metadata?.projectId ?? raw.metadata?.project_id ?? raw.projectId ?? raw.project_id ?? raw.annotations?.projectId ?? raw.state?.projectId;
+  const updatedRaw = raw.state?.updateTime ?? raw.state?.update_time ?? raw.state?.updatedAt ?? raw.state?.updated_at
+    ?? raw.updateTime ?? raw.update_time ?? raw.updatedAt ?? raw.updated_at
+    ?? raw.annotations?.updatedAt ?? raw.metadata?.createTime ?? raw.metadata?.create_time;
   const archived = Boolean(raw.annotations?.archived ?? raw.archived);
   return {
     conversation_id: id,
@@ -300,14 +302,20 @@ export async function getAntigravityConversationDirect({ lsAddress, csrfToken, c
     candidate.summary,
   ].some(value => typeof value === 'string' && value.trim().length > 0);
   const hasTimestamp = [
-    candidate.updatedAt,
+    candidate.state?.updateTime,
+    candidate.state?.update_time,
+    candidate.state?.updatedAt,
+    candidate.state?.updated_at,
     candidate.updateTime,
+    candidate.update_time,
+    candidate.updatedAt,
     candidate.updated_at,
+    candidate.metadata?.createTime,
+    candidate.metadata?.create_time,
     candidate.createTime,
     candidate.createdAt,
     candidate.created_at,
     candidate.annotations?.updatedAt,
-    candidate.state?.updatedAt,
   ].some(value => (typeof value === 'string' && value.trim().length > 0) || (typeof value === 'number' && Number.isFinite(value)));
   if (reportedId !== validId && !hasRunState && !hasTitleOrSummary && !hasTimestamp) {
     throw failure('The selected Antigravity conversation was not found.', 'target_unavailable', { notFound: true });

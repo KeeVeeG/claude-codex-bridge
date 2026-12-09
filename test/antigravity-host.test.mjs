@@ -4,10 +4,12 @@ import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import {
+  findLiveAntigravityHostForLs,
   getAntigravityConversation,
   getAntigravityHosts,
   listAntigravityConversations,
@@ -15,6 +17,7 @@ import {
   sendToAntigravity,
   startAntigravityHostServer,
 } from '../lib/providers/antigravity/host.mjs';
+import { runAntigravityHostSidecar } from '../scripts/antigravity-host.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
 const fakeCliPath = fileURLToPath(new URL('./fixtures/fake-antigravity-cli.mjs', import.meta.url));
@@ -693,4 +696,159 @@ test('2A-L7: registered host record without lsKey is included in direct-env merg
   });
   assert.equal(routed.status, 'submitted');
   assert.equal(readJsonl(otherLog).length, 1);
+});
+
+test('runAntigravityHostSidecar deduplicates live same-lsKey hosts and shuts down cleanly after 3 consecutive LS liveness failures', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = 'csrf-dedup-liveness-1';
+  const ls1 = await mockLsServer(t, {
+    csrfToken,
+    conversations: new Map([
+      ['conv-dedup', { id: 'conv-dedup', annotations: { title: 'Dedup' }, state: { runState: 'RUN_STATE_IDLE' } }],
+    ]),
+  });
+
+  // 1. Start first host via runAntigravityHostSidecar (--exit-on-stdin-close so we can control its lifetime).
+  const stdin1 = new PassThrough();
+  const stderr1 = new PassThrough();
+  let err1 = '';
+  stderr1.setEncoding('utf8').on('data', chunk => { err1 += chunk; });
+  const host1Done = runAntigravityHostSidecar({
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+      ANTIGRAVITY_LS_ADDRESS: ls1.lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+    },
+    argv: ['--exit-on-stdin-close'],
+    stdin: stdin1,
+    stderr: stderr1,
+    livenessIntervalMs: 0,
+  });
+  t.after(async () => {
+    if (!stdin1.writableEnded) stdin1.end();
+    await host1Done;
+  });
+
+  const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
+  const waitStart = Date.now() + 5000;
+  while (!fs.existsSync(hostFile) && Date.now() < waitStart) await delay(20);
+  assert.equal(fs.existsSync(hostFile), true, `first host should publish registry: ${err1}`);
+  const initialHosts = await getAntigravityHosts({ stateDir: fixture.stateDir });
+  assert.equal(initialHosts.length, 1);
+
+  // findLiveAntigravityHostForLs finds the live host for the same LS.
+  const foundLive = await findLiveAntigravityHostForLs({
+    stateDir: fixture.stateDir,
+    lsAddress: ls1.lsAddress,
+    csrfToken,
+  });
+  assert.equal(foundLive?.generation, initialHosts[0].generation);
+
+  // 2. Starting a duplicate host for the SAME lsKey exits 0 immediately without adding a second entry!
+  const dupStderr = new PassThrough();
+  let dupOut = '';
+  dupStderr.setEncoding('utf8').on('data', chunk => { dupOut += chunk; });
+  const dupCode = await runAntigravityHostSidecar({
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+      ANTIGRAVITY_LS_ADDRESS: ls1.lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+    },
+    argv: [],
+    stdin: new PassThrough(),
+    stderr: dupStderr,
+    livenessIntervalMs: 0,
+  });
+  assert.equal(dupCode, 0);
+  assert.match(dupOut, /already running/i);
+  const afterDupHosts = await getAntigravityHosts({ stateDir: fixture.stateDir });
+  assert.equal(afterDupHosts.length, 1);
+  assert.equal(afterDupHosts[0].generation, initialHosts[0].generation);
+
+  // Cleanly stop host 1 before testing liveness shutdown.
+  stdin1.end();
+  assert.equal(await host1Done, 0);
+  assert.equal(fs.existsSync(hostFile), false);
+
+  // 3. Periodic liveness check: 2 failures + 1 success stays alive; 3 consecutive access_denied shuts down & unpublishes.
+  let mode = 'ok';
+  let probeCount = 0;
+  const flakyServer = http.createServer((req, res) => {
+    probeCount++;
+    if (mode === '401' || (mode === 'flaky2' && probeCount <= 2)) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 'unauthenticated' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ conversations: [] }));
+  });
+  await new Promise(resolve => flakyServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => flakyServer.close(() => resolve())));
+  const flakyAddr = `127.0.0.1:${flakyServer.address().port}`;
+
+  const stderr2 = new PassThrough();
+  let err2 = '';
+  stderr2.setEncoding('utf8').on('data', chunk => { err2 += chunk; });
+  mode = 'flaky2';
+  probeCount = 0;
+  let host2Finished = false;
+  const host2Done = runAntigravityHostSidecar({
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+      ANTIGRAVITY_LS_ADDRESS: flakyAddr,
+      ANTIGRAVITY_CSRF_TOKEN: 'csrf-flaky-2',
+    },
+    argv: [],
+    stdin: new PassThrough(),
+    stderr: stderr2,
+    livenessIntervalMs: 35,
+    livenessTimeoutMs: 1000,
+    livenessFailureLimit: 3,
+  }).then(code => {
+    host2Finished = true;
+    return code;
+  });
+
+  // Wait for 4 probes (2x 401 + 2x 200) -> host must still be alive because counter reset on 200!
+  const flakyWait = Date.now() + 5000;
+  while (probeCount < 4 && Date.now() < flakyWait) await delay(20);
+  assert.equal(host2Finished, false, '2 transient failures followed by success must NOT shut down host');
+  assert.equal(fs.existsSync(hostFile), true);
+
+  // Now fail with 401 (access_denied) continuously -> 3 consecutive checks trigger clean shutdown & unpublish!
+  mode = '401';
+  const code2 = await host2Done;
+  assert.equal(code2, 0);
+  assert.match(err2, /no longer reachable/i);
+  assert.equal(fs.existsSync(hostFile), false, 'liveness shutdown must unpublish antigravity-host.json');
+
+  // 4. Route unavailable (closed LS socket) for 3 consecutive checks ALSO triggers clean shutdown & unpublish!
+  const ephemeralLs = await mockLsServer(t, { csrfToken: 'csrf-close-3', conversations: new Map() });
+  const stderr3 = new PassThrough();
+  let err3 = '';
+  stderr3.setEncoding('utf8').on('data', chunk => { err3 += chunk; });
+  const host3Done = runAntigravityHostSidecar({
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+      ANTIGRAVITY_LS_ADDRESS: ephemeralLs.lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: 'csrf-close-3',
+    },
+    argv: [],
+    stdin: new PassThrough(),
+    stderr: stderr3,
+    livenessIntervalMs: 35,
+    livenessTimeoutMs: 1000,
+    livenessFailureLimit: 3,
+  });
+
+  const wait3 = Date.now() + 5000;
+  while (!fs.existsSync(hostFile) && Date.now() < wait3) await delay(20);
+  assert.equal(fs.existsSync(hostFile), true);
+  await ephemeralLs.close();
+
+  const code3 = await host3Done;
+  assert.equal(code3, 0);
+  assert.match(err3, /no longer reachable/i);
+  assert.equal(fs.existsSync(hostFile), false, 'LS disconnect shutdown must unpublish antigravity-host.json');
 });

@@ -54,18 +54,33 @@ const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const runtimeFiles = NATIVE_RUNTIME_FILES;
 export { runtimeFiles as RUNTIME_FILES };
 const antigravityCopiedFiles = COMMON_RUNTIME_FILES.filter(relative => ![
-  '.codex-plugin/plugin.json', '.claude-plugin/plugin.json', 'package.json', 'hooks/hooks.json', 'hooks/receive.js',
+  '.codex-plugin/plugin.json', '.claude-plugin/plugin.json', 'package.json', 'hooks/hooks.json', 'hooks/receive.js', 'README.md',
 ].includes(relative));
-const antigravityRuntimeFiles = ['plugin.json', 'mcp_config.json', 'hooks.json', 'config/plugin-source.json', 'config/mcp-source.json', 'package.json', ...antigravityCopiedFiles];
+const antigravityRuntimeFiles = ['plugin.json', 'mcp_config.json', 'hooks.json', 'config/plugin-source.json', 'config/mcp-source.json', 'package.json', 'README.md', ...antigravityCopiedFiles];
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const jsonText = value => `${JSON.stringify(value, null, 2)}\n`;
 const timestamp = () => new Date().toISOString().replace(/[-:.TZ]/g, '');
+
+export function antigravityOverviewReadme(text) {
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const lines = text.split(/\r?\n/);
+  const kept = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.includes('img.shields.io') || line.includes('actions/workflows/test.yml/badge.svg')) {
+      if ((kept.length === 0 || kept[kept.length - 1] === '') && lines[i + 1] === '') i++;
+      continue;
+    }
+    kept.push(line);
+  }
+  return kept.join(eol);
+}
 
 // Windows scanners and sync clients can briefly hold handles to freshly copied
 // plugin files. Keep each move atomic and retry the same source/destination;
 // never restage files or repeat application installation after sharing errors.
 function renameDirectoryWithRetry(source, destination) {
-  const until = performance.now() + 1000;
+  const until = performance.now() + 5000;
   for (;;) {
     try { fs.renameSync(source, destination); return; }
     catch (error) { if (!waitForSharingRetry(error, until)) throw error; }
@@ -165,12 +180,13 @@ function antigravityStageComparator(directory) {
 }
 function pruneAntigravityBackups(prepared, homeDir) {
   const geminiDir = path.resolve(homeDir, '.gemini');
-  const pluginsDir = path.join(antigravityConfigDir(homeDir), 'plugins');
+  const configDir = antigravityConfigDir(homeDir);
+  const pluginsDir = path.join(configDir, 'plugins');
   refuseLink(geminiDir);
-  refuseLink(antigravityConfigDir(homeDir));
+  refuseLink(configDir);
   refuseLink(pluginsDir);
-  const backups = fs.readdirSync(pluginsDir, { withFileTypes: true }).filter(entry => entry.isDirectory() && !entry.isSymbolicLink() &&
-    namedBackup(entry.name)).map(entry => path.join(pluginsDir, entry.name)).sort().reverse();
+  const backups = fs.readdirSync(configDir, { withFileTypes: true }).filter(entry => entry.isDirectory() && !entry.isSymbolicLink() &&
+    namedBackup(entry.name)).map(entry => path.join(configDir, entry.name)).sort().reverse();
   const owned = backups.filter(prepared.antigravityUnchangedStage);
   const keep = owned.includes(prepared.antigravityBackupDirectory) ? prepared.antigravityBackupDirectory : owned[0];
   for (const file of owned.filter(candidate => candidate !== keep)) fs.rmSync(file, { recursive: true });
@@ -906,20 +922,35 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
   const priorSidecar = readRawIfPresent(sidecarPath);
   const priorSidecarMarker = readRawIfPresent(sidecarMarkerPath);
   const sources = antigravityCopiedFiles.map(relative => ({ relative, filename: checkedSource(root, relative) }));
+  const readmeSource = checkedSource(root, 'README.md');
   fs.mkdirSync(agPluginsDir, { recursive: true, mode: 0o700 });
   if (!contained(agPluginsDir, agDestination) || samePath(agDestination, root) || (fs.existsSync(agDestination) && contained(fs.realpathSync(agDestination), root))) {
     throw new Error('The Antigravity staging destination must be separate from the source repository.');
   }
-  const names = fs.readdirSync(agPluginsDir), stagePrefix = `.${PLUGIN_NAME}.stage-`;
-  const pendingStamps = new Set(names.filter(name => name.startsWith(stagePrefix) && backupSuffix.test(name.slice(stagePrefix.length)))
-    .map(name => name.slice(stagePrefix.length, stagePrefix.length + 17)));
-  const predecessor = names.filter(name => namedBackup(name) && pendingStamps.has(name.slice(`.${PLUGIN_NAME}.backup-`.length).slice(0, 17)))
-    .sort().reverse().map(name => path.join(agPluginsDir, name)).find(file => antigravityStageKind(file));
+  const stagePrefix = `.${PLUGIN_NAME}.stage-`;
+  const pendingStamps = new Set();
+  const candidateBackups = [];
+  for (const dir of [configDir, agPluginsDir]) {
+    if (!fs.existsSync(dir)) continue;
+    for (const name of fs.readdirSync(dir)) {
+      if (name.startsWith(stagePrefix) && backupSuffix.test(name.slice(stagePrefix.length))) {
+        pendingStamps.add(name.slice(stagePrefix.length, stagePrefix.length + 17));
+      }
+      if (namedBackup(name)) candidateBackups.push({ name, full: path.join(dir, name) });
+    }
+  }
+  const predecessor = candidateBackups
+    .filter(({ name }) => pendingStamps.has(name.slice(`.${PLUGIN_NAME}.backup-`.length).slice(0, 17)))
+    .sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0))
+    .map(({ full }) => full)
+    .find(file => antigravityStageKind(file));
   if (fs.existsSync(agDestination)) {
     if (!antigravityStageKind(agDestination)) throw new Error('The Antigravity staging destination belongs to another directory or is not a verified installer stage. Preserve it elsewhere before installing.');
     if (predecessor) throw new Error(`An earlier Antigravity update stopped during its rollback: the stage installed before it remains in ${predecessor}. Move ${agDestination} aside and restore ${predecessor} before retrying.`);
   } else if (predecessor) throw new Error(`The installed Antigravity stage is missing, but its backup ${predecessor} remains. Inspect the backups and move the intended predecessor back to ${agDestination} before retrying.`);
-  const agTemporary = path.join(agPluginsDir, `.${PLUGIN_NAME}.stage-${build}-${randomUUID()}`);
+  // Stage and back up as siblings under ~/.gemini/config/ rather than inside watched ~/.gemini/config/plugins/.
+  const agTemporary = path.join(configDir, `.${PLUGIN_NAME}.stage-${build}-${randomUUID()}`);
+  if (!contained(configDir, agTemporary)) throw new Error('Invalid Antigravity staging path.');
   let agBackupDirectory = null, antigravityUnchangedStage, preserveTemporary = false;
   const agManifest = { ...bundle.manifest, version: bundle.manifest.version.split('+')[0] };
   const agPortableMcp = structuredClone(bundle.mcp);
@@ -938,6 +969,7 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.copyFileSync(filename, target, fs.constants.COPYFILE_EXCL);
     }
+    fs.writeFileSync(path.join(agTemporary, 'README.md'), antigravityOverviewReadme(fs.readFileSync(readmeSource, 'utf8')));
     const stagedFiles = {
       ...agGenerated,
       'config/plugin-source.json': agManifest,
@@ -952,8 +984,8 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
     antigravityUnchangedStage = antigravityStageComparator(agTemporary);
     if (fs.existsSync(agDestination)) {
       if (!antigravityStageKind(agDestination)) throw new Error('The Antigravity staging destination changed before replacement.');
-      agBackupDirectory = path.join(agPluginsDir, `.${PLUGIN_NAME}.backup-${build}-${randomUUID()}`);
-      if (!contained(agPluginsDir, agBackupDirectory)) throw new Error('Invalid Antigravity staging backup path.');
+      agBackupDirectory = path.join(configDir, `.${PLUGIN_NAME}.backup-${build}-${randomUUID()}`);
+      if (!contained(configDir, agBackupDirectory)) throw new Error('Invalid Antigravity staging backup path.');
       renameDirectoryWithRetry(agDestination, agBackupDirectory);
     }
     try { renameDirectoryWithRetry(agTemporary, agDestination); } catch (error) {
@@ -971,7 +1003,7 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
   } finally {
     if (!preserveTemporary && fs.existsSync(agTemporary)) {
       const resolved = fs.realpathSync(agTemporary);
-      if (!contained(fs.realpathSync(agPluginsDir), resolved) || path.basename(agTemporary).indexOf(`.${PLUGIN_NAME}.stage-`) !== 0) {
+      if (!contained(fs.realpathSync(configDir), resolved) || path.basename(agTemporary).indexOf(`.${PLUGIN_NAME}.stage-`) !== 0) {
         throw new Error('Refusing cleanup outside the Antigravity staging directory.');
       }
       fs.rmSync(agTemporary, { recursive: true, force: true });
@@ -1759,7 +1791,7 @@ function installSelected(args, { homeDir, env, execute, log, selection }) {
   }
   if (prepared.claude) log('In Claude CLI, run /reload-plugins and check /mcp. If it warns that the conversation would be re-read, the reload is held: run /reload-plugins --force. In Claude Desktop, fully quit and reopen the app when convenient so its MCP process loads this version.');
   if (prepared.codex) log('Fully quit Codex Desktop, not only its window, and reopen it: until then new tasks still start the old version. Restart terminal Codex sessions when convenient to load updated tools.');
-  if (prepared.antigravity) log('Restart Antigravity (App, IDE, or CLI) or reload its plugins/MCP connection to load Multi-Agent Bridge from ~/.gemini/config/plugins/multi-agent-bridge. In Antigravity Desktop, enable the Multi-Agent Bridge Host sidecar in Antigravity Automations — it is required for inbound Claude/Codex -> Antigravity messaging and list_conversations({ app: "antigravity" }) (outbound sends from Antigravity still work via hooks).');
+  if (prepared.antigravity) log('Restart Antigravity (App, IDE, or CLI) or reload its plugins/MCP connection to load Multi-Agent Bridge from ~/.gemini/config/plugins/multi-agent-bridge. For inbound Claude/Codex -> Antigravity messaging and list_conversations({ app: "antigravity" }): in Antigravity App, add "sidecars": { "multi-agent-bridge-host": { "enabled": true } } to ~/.gemini/config/config.json and restart; in Antigravity IDE, App, or CLI, start node ~/.gemini/config/plugins/multi-agent-bridge/scripts/antigravity-host.mjs as a background daemon from an Antigravity chat shell (outbound sends from Antigravity still work via hooks without a host).');
   log(`Apps were not restarted.${prepared.claude ? ' Only the exact Claude send tool received a user-level allow rule.' : ' Claude tool permissions were not changed.'}`);
   finishCleanup(prepared, homeDir, env, log);
   return prepared;

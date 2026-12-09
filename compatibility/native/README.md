@@ -9,7 +9,7 @@ Formerly **Claude–Codex Bridge** (`claude-codex-bridge`); pure Node.js 20+ wit
 | --- | --- | --- |
 | **Claude Code** | Desktop, CLI, VS Code | Windows, macOS (local inbox & bridge receiver) |
 | **Codex** | Desktop, CLI, remote SSH host | Windows (local Desktop/CLI), macOS (configured SSH host) |
-| **Google Antigravity** | App, IDE, CLI (`agy`) | Windows, macOS (local host sidecar & `agy` CLI) |
+| **Google Antigravity** | App, IDE, CLI (`agy`) | Windows, macOS (local host daemon/sidecar & `agy` CLI) |
 
 Out of scope: WSL, Linux, remote Claude sessions, and Claude Chat.
 
@@ -30,7 +30,7 @@ See [docs/REFERENCE.md](docs/REFERENCE.md) for [Git marketplace install](docs/RE
 
 - **Claude Code:** run `/reload-plugins` (or fully quit and reopen Claude Desktop, including background instances).
 - **Codex:** fully quit and reopen Codex Desktop (not just its window), and restart Codex CLI sessions.
-- **Google Antigravity:** restart Antigravity (App, IDE, or `agy`), and enable **Multi-Agent Bridge Host** in Antigravity Automations so Claude Code and Codex can list and message Antigravity conversations.
+- **Google Antigravity:** restart Antigravity (App, IDE, or `agy`). For inbound Claude/Codex messaging and `list_conversations({ app: "antigravity" })`, in **Antigravity App** enable `"sidecars": { "multi-agent-bridge-host": { "enabled": true } }` in `~/.gemini/config/config.json` and restart; in **Antigravity IDE & CLI (`agy`)** (or App without the sidecar), start `node ~/.gemini/config/plugins/multi-agent-bridge/scripts/antigravity-host.mjs` as a background daemon from an Antigravity chat shell.
 
 ## Tools
 
@@ -51,7 +51,7 @@ See [docs/REFERENCE.md](docs/REFERENCE.md) for [Git marketplace install](docs/RE
 
 - **Start with `bridge_doctor`:** run it once in the affected conversation for setup, caller, or transport failures (never sends messages).
 - **Codex Desktop unreachable:** open a Codex Desktop task with the bridge enabled and run `bridge_doctor` there to refresh registration.
-- **Antigravity unreachable or CLI missing:** enable **Multi-Agent Bridge Host** in Antigravity Automations; set `MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN` if `agy`/`agentapi` is not on `PATH`.
+- **Antigravity unreachable or CLI missing:** in Antigravity App enable `multi-agent-bridge-host` under `"sidecars"` in `~/.gemini/config/config.json` and restart, or start `node ~/.gemini/config/plugins/multi-agent-bridge/scripts/antigravity-host.mjs` as a background daemon from an Antigravity chat shell; set `MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN` if `agy`/`agentapi` is not on `PATH`.
 - **Claude blocks `send`:** allow `mcp__plugin_multi-agent-bridge_multi-agent-bridge__send` in `permissions.allow` and verify `/mcp` and `Peer address` in `/status`.
 
 See [docs/REFERENCE.md](docs/REFERENCE.md) for [outcome codes](docs/REFERENCE.md#outcome-reasons), [offline lock recovery](docs/REFERENCE.md#offline-lock-recovery), and [per-client transport details](docs/REFERENCE.md#per-client-setup-and-transport-details).

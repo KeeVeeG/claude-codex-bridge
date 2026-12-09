@@ -89,5 +89,13 @@ export function resolveCodexExecutable({ env = process.env, exists = defaultFile
       if (found) return found;
     }
   }
+  if (platform === 'win32') {
+    const localAppDataKey = Object.keys(env).find(key => key.toUpperCase() === 'LOCALAPPDATA');
+    const localAppData = localAppDataKey ? env[localAppDataKey] : '';
+    if (typeof localAppData === 'string' && isLocalAbsolutePath(localAppData, 'win32')) {
+      const candidate = path.win32.join(localAppData, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe');
+      if (exists(candidate)) return candidate;
+    }
+  }
   return null;
 }

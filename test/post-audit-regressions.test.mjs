@@ -62,9 +62,9 @@ const mcpScriptPath = path.join(projectRoot, 'scripts', 'mcp.mjs');
 const sidecarScriptPath = path.join(projectRoot, 'scripts', 'antigravity-host.mjs');
 const fakeCliPath = path.join(projectRoot, 'test', 'fixtures', 'fake-antigravity-cli.mjs');
 
-function runNodeScript(scriptPath, { stdin = '', env = {}, cwd = projectRoot, timeoutMs = 15_000 } = {}) {
+function runNodeScript(scriptPath, { args = [], stdin = '', env = {}, cwd = projectRoot, timeoutMs = 15_000 } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [scriptPath], {
+    const child = spawn(process.execPath, [scriptPath, ...args], {
       cwd,
       env: {
         ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
@@ -267,7 +267,9 @@ test('Chaos C1 & H1: symmetric 2-app bridge_doctor readiness, peer downgrading, 
   });
   assert.equal(claudeWithUnstartedAg.ready, false);
   assert.equal(claudeWithUnstartedAg.checks.find(c => c.name === 'antigravity_host')?.status, 'warning');
-  assert.match(claudeWithUnstartedAg.diagnosis?.next_action ?? '', /Multi-Agent Bridge Host.*Automations/i);
+  assert.match(claudeWithUnstartedAg.diagnosis?.next_action ?? '', /multi-agent-bridge-host.*config\.json/i);
+  assert.match(claudeWithUnstartedAg.diagnosis?.next_action ?? '', /antigravity-host\.mjs/i);
+  assert.doesNotMatch(claudeWithUnstartedAg.diagnosis?.next_action ?? '', /Automations/i);
 
   // 4. 3-app user with Claude + Codex BOTH ready while Antigravity is installed but closed -> ready: true (AG downgraded to warning!)
   if (process.platform === 'win32') {
@@ -307,13 +309,18 @@ test('Chaos C1 & H1: symmetric 2-app bridge_doctor readiness, peer downgrading, 
     'dead-PID antigravity-host.json after uninstall must not permanently trigger Antigravity checks',
   );
 
-  // 6. Actionable Automations sidecar guidance on no live host + SKILL.md consistency
+  // 6. Actionable multi-surface host guidance on no live host + SKILL.md consistency
   await assert.rejects(
     listAntigravityConversations({ stateDir: afterUninstall.stateDir, env: {} }),
-    err => err.reason === 'route_unavailable' && /Multi-Agent Bridge Host.*Automations/i.test(err.message),
+    err => err.reason === 'route_unavailable'
+      && /multi-agent-bridge-host.*config\.json/i.test(err.message)
+      && /antigravity-host\.mjs/i.test(err.message)
+      && !/Automations/i.test(err.message),
   );
   const skillText = fs.readFileSync(path.join(projectRoot, 'skills', 'bridge', 'SKILL.md'), 'utf8');
   assert.doesNotMatch(skillText, /optional host sidecar/i);
+  assert.doesNotMatch(skillText, /Automations/i);
+  assert.match(skillText, /antigravity-host\.mjs/);
 });
 
 // ---------------------------------------------------------------------------
@@ -438,9 +445,9 @@ test('Chaos C2/H4 & Red-Team HIGH-1/HIGH-2: lock-free callers dir, atomic single
     },
   });
   assert.ok(Buffer.byteLength(largePayload, 'utf8') > 256 * 1024);
-  const largeHook = await runNodeScript(hookScriptPath, { stdin: largePayload, env: hookEnv });
+  const largeHook = await runNodeScript(hookScriptPath, { args: ['--event=PreToolUse'], stdin: largePayload, env: hookEnv });
   assert.equal(largeHook.code, 0, largeHook.stderr);
-  assert.equal(largeHook.stdout, '{}\n');
+  assert.equal(largeHook.stdout, '');
   const resolvedLarge = await resolveAntigravityCaller({
     stateDir: fixture.stateDir,
     env: {},
@@ -698,6 +705,17 @@ test('Red-Team HIGH-4: NODE_DEBUG=net/http/tls/child_process and NODE_DEBUG_NATI
   });
   assert.equal(hookOut.code, 0);
   assert.equal(hookOut.stdout, '{}\n');
+  const ptuHookOut = await runNodeScript(hookScriptPath, {
+    args: ['--event=PreToolUse'],
+    stdin: JSON.stringify({
+      hookEventName: 'PreToolUse',
+      conversationId: 'should-not-write',
+      toolCall: { id: 'tc-debug', name: 'call_mcp_tool', args: { ServerName: 'multi-agent-bridge', ToolName: 'send', Arguments: {} } },
+    }),
+    env: hookEnv,
+  });
+  assert.equal(ptuHookOut.code, 0);
+  assert.equal(ptuHookOut.stdout, '');
   assert.equal(fs.existsSync(path.join(fixture.stateDir, 'antigravity-callers')), false, 'hook must not write when NODE_DEBUG=net');
 
   // Verify helper detects NODE_DEBUG_NATIVE in-process

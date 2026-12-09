@@ -12,6 +12,7 @@ import {
   sendAntigravityMessageDirect,
   validateLoopbackAddress,
 } from '../lib/providers/antigravity/client.mjs';
+import { listAntigravityConversations, startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
 const fakeCliPath = fileURLToPath(new URL('./fixtures/fake-antigravity-cli.mjs', import.meta.url));
@@ -595,5 +596,115 @@ test('2A-M6: HTTP 404 decodes JSON first so unimplemented, non-JSON, empty, and 
   await assert.rejects(
     getAntigravityConversationDirect({ lsAddress: server.lsAddress, csrfToken: 'tok', conversationId: 'conv-1' }),
     err => err.reason === 'target_unavailable',
+  );
+});
+
+test('Live Antigravity 2.0 ListConversations/GetConversation metadata.projectId and state.updateTime normalize and sort across surfaces', async t => {
+  const tokenA = 'csrf-live-v2-surface-a';
+  const tokenB = 'csrf-live-v2-surface-b';
+  const liveConvNewer = {
+    id: '517b0bb2-1e2b-4a4a-a78a-15f65183b21e',
+    metadata: {
+      createTime: '2026-12-06T22:02:50.498910600Z',
+      projectId: '8a2e6489-aaaa-4bbb-8ccc-111111111111',
+      rootConversationId: '517b0bb2-1e2b-4a4a-a78a-15f65183b21e',
+    },
+    annotations: { title: 'Antigravity Support Addition' },
+    state: {
+      summary: 'Adding Antigravity support',
+      runState: 'RUN_STATE_RUNNING',
+      updateTime: '2026-12-09T13:03:26.595962800Z',
+    },
+  };
+  const liveConvCreateFallback = {
+    id: '628c1cc3-2f3c-4b5b-989b-26076294c32f',
+    metadata: {
+      createTime: '2026-12-08T09:15:00.000000000Z',
+      projectId: '9b3f7590-bbbb-4ccc-9ddd-222222222222',
+    },
+    annotations: { title: 'Created Only Conversation' },
+    state: { runState: 'RUN_STATE_IDLE' },
+  };
+  const liveConvOlder = {
+    id: '739d2dd4-304d-4c6c-a9ac-371873a5d430',
+    metadata: {
+      createTime: '2026-12-05T10:00:00Z',
+      project_id: 'ac4086a1-cccc-4ddd-aeee-333333333333',
+    },
+    annotations: { title: 'Older Surface Conversation' },
+    state: {
+      runState: 'RUN_STATE_IDLE',
+      update_time: '2026-12-07T18:30:00.000000000Z',
+    },
+  };
+
+  const serverA = await mockConnectServer(t, (info, _req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (info.url === '/product.v1.ConversationService/ListConversations') {
+      res.end(JSON.stringify({ conversations: [liveConvOlder, liveConvCreateFallback] }));
+      return;
+    }
+    if (info.url === '/product.v1.ConversationService/GetConversation') {
+      const target = info.json.conversationId === liveConvCreateFallback.id ? liveConvCreateFallback : liveConvOlder;
+      res.end(JSON.stringify({ conversation: target }));
+      return;
+    }
+    res.end('{}');
+  });
+  const serverB = await mockConnectServer(t, (info, _req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (info.url === '/product.v1.ConversationService/ListConversations') {
+      res.end(JSON.stringify({ conversations: [liveConvNewer] }));
+      return;
+    }
+    if (info.url === '/product.v1.ConversationService/GetConversation') {
+      res.end(JSON.stringify({ conversation: liveConvNewer }));
+      return;
+    }
+    res.end('{}');
+  });
+
+  const directA = await listAntigravityConversationsDirect({ lsAddress: serverA.lsAddress, csrfToken: tokenA, limit: 10 });
+  assert.deepEqual(directA.conversations, [
+    {
+      conversation_id: liveConvOlder.id,
+      title: 'Older Surface Conversation',
+      status: 'idle',
+      project_id: 'ac4086a1-cccc-4ddd-aeee-333333333333',
+      updated_at: '2026-12-07T18:30:00.000000000Z',
+    },
+    {
+      conversation_id: liveConvCreateFallback.id,
+      title: 'Created Only Conversation',
+      status: 'idle',
+      project_id: '9b3f7590-bbbb-4ccc-9ddd-222222222222',
+      updated_at: '2026-12-08T09:15:00.000000000Z',
+    },
+  ]);
+
+  const gotNewer = await getAntigravityConversationDirect({
+    lsAddress: serverB.lsAddress,
+    csrfToken: tokenB,
+    conversationId: liveConvNewer.id,
+  });
+  assert.equal(gotNewer.project_id, '8a2e6489-aaaa-4bbb-8ccc-111111111111');
+  assert.equal(gotNewer.updated_at, '2026-12-09T13:03:26.595962800Z');
+  assert.equal(gotNewer.status, 'running');
+
+  // Multi-surface merge sorts strictly by state.updateTime (falling back to metadata.createTime).
+  const fixture = await nativeFixture(t);
+  const hostA = await startAntigravityHostServer({ stateDir: fixture.stateDir, lsAddress: serverA.lsAddress, csrfToken: tokenA });
+  t.after(() => hostA.close());
+  const hostB = await startAntigravityHostServer({ stateDir: fixture.stateDir, lsAddress: serverB.lsAddress, csrfToken: tokenB });
+  t.after(() => hostB.close());
+
+  const merged = await listAntigravityConversations({ stateDir: fixture.stateDir, env: {}, limit: 10 });
+  assert.deepEqual(
+    merged.conversations.map(c => [c.conversation_id, c.project_id, c.updated_at]),
+    [
+      [liveConvNewer.id, '8a2e6489-aaaa-4bbb-8ccc-111111111111', '2026-12-09T13:03:26.595962800Z'],
+      [liveConvCreateFallback.id, '9b3f7590-bbbb-4ccc-9ddd-222222222222', '2026-12-08T09:15:00.000000000Z'],
+      [liveConvOlder.id, 'ac4086a1-cccc-4ddd-aeee-333333333333', '2026-12-07T18:30:00.000000000Z'],
+    ],
   );
 });

@@ -397,9 +397,9 @@ async function spawnMcpClient(h, {
   return { pid: child.pid, request, notify, initReply, close, getStderr: () => stderr };
 }
 
-function runHookSubprocess(payload, { env, cwd = repoRoot }) {
+function runHookSubprocess(payload, { env, cwd = repoRoot, args = [] }) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [hookScript], {
+    const child = spawn(process.execPath, [hookScript, ...args], {
       cwd,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -443,9 +443,9 @@ async function fireCallMcpToolHook(h, {
         ...(argumentsObj !== undefined ? { Arguments: argumentsObj } : {}),
       },
     },
-  }, { env: cleanBaseEnv(h.root, { MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir }) });
+  }, { env: cleanBaseEnv(h.root, { MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir }), args: ['--event=PreToolUse'] });
   assert.equal(res.code, 0, res.stderr);
-  assert.equal(res.stdout, '{}\n');
+  assert.equal(res.stdout, '');
   return res;
 }
 
@@ -1231,7 +1231,7 @@ test('Scenario 6: Antigravity before sidecar is enabled handles pre-init server/
     assert.equal(sentCx.result._meta['multi-agent-bridge/outcome'].outcome.reason, 'setup_incomplete');
   }
 
-  // 5. bridge_doctor reports application: 'antigravity', ready: false, and guides enabling Multi-Agent Bridge Host sidecar in Antigravity Automations
+  // 5. bridge_doctor reports application: 'antigravity', ready: false, and guides starting the Antigravity bridge host
   await fireCallMcpToolHook(h, {
     conversationId: agConvId,
     toolName: 'bridge_doctor',
@@ -1243,6 +1243,8 @@ test('Scenario 6: Antigravity before sidecar is enabled handles pre-init server/
   assert.equal(doc.result.structuredContent.checks.find(c => c.name === 'caller')?.status, 'pass');
   assert.equal(doc.result.structuredContent.checks.find(c => c.name === 'antigravity_host')?.status, 'fail');
   assert.equal(doc.result.structuredContent.diagnosis?.reason, 'route_unavailable');
-  assert.match(doc.result.structuredContent.diagnosis?.next_action ?? '', /Multi-Agent Bridge Host.*Automations/i);
+  assert.match(doc.result.structuredContent.diagnosis?.next_action ?? '', /multi-agent-bridge-host.*config\.json/i);
+  assert.match(doc.result.structuredContent.diagnosis?.next_action ?? '', /antigravity-host\.mjs/i);
+  assert.doesNotMatch(doc.result.structuredContent.diagnosis?.next_action ?? '', /Automations/i);
   assert.match(doc.result.structuredContent.diagnosis?.next_action ?? '', /outbound sends.*hooks/i);
 });

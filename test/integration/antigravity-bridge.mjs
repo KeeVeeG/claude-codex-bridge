@@ -229,9 +229,9 @@ async function spawnMcpClient(t, { env, cwd = repoRoot, clientInfo = { name: 'in
   return { pid: child.pid, request, initReply, close, getStderr: () => stderr };
 }
 
-function runHookSubprocess(payload, { env, cwd = repoRoot }) {
+function runHookSubprocess(payload, { env, cwd = repoRoot, args = [] }) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [hookScript], {
+    const child = spawn(process.execPath, [hookScript, ...args], {
       cwd,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -571,9 +571,10 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
         args: { ServerName: 'multi-agent-bridge', ToolName: 'send', Arguments: agSendClaudeArgs },
       },
     },
-    { env: hookEnv },
+    { env: hookEnv, args: ['--event=PreToolUse'] },
   );
   assert.equal(ptuClaude.code, 0, ptuClaude.stderr);
+  assert.equal(ptuClaude.stdout, '');
 
   const agSendClaudeViaHook = await agMcp.request('tools/call', {
     name: 'send',
@@ -624,9 +625,10 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
           args: { ServerName: 'multi-agent-bridge', ToolName: 'send', Arguments: agSendCodexArgs },
         },
       },
-      { env: hookEnv },
+      { env: hookEnv, args: ['--event=PreToolUse'] },
     );
     assert.equal(ptuCodex.code, 0, ptuCodex.stderr);
+    assert.equal(ptuCodex.stdout, '');
 
     const agSendCodex = await agMcp.request('tools/call', {
       name: 'send',
@@ -656,9 +658,10 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
         args: { ServerName: 'multi-agent-bridge', ToolName: 'list_deliveries', Arguments: {} },
       },
     },
-    { env: hookEnv },
+    { env: hookEnv, args: ['--event=PreToolUse'] },
   );
   assert.equal(ptuDeliveries.code, 0, ptuDeliveries.stderr);
+  assert.equal(ptuDeliveries.stdout, '');
 
   const agDeliveries = await agMcp.request('tools/call', {
     name: 'list_deliveries',

@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-// Standalone Antigravity bridge host sidecar.
+// Standalone Antigravity bridge host daemon/sidecar.
 // Reads ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN from the environment (never
-// persisting them to disk), publishes an ephemeral TLS 1.2 PSK endpoint into stateDir,
-// and cleans up its registration on SIGINT, SIGTERM, or stdin EOF (--exit-on-stdin-close).
+// persisting them to disk), deduplicates against an already-live host for the same LS,
+// publishes an ephemeral TLS 1.2 PSK endpoint into stateDir, monitors LS liveness,
+// and cleans up its registration on SIGINT, SIGTERM, LS exit, or stdin EOF (--exit-on-stdin-close).
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,11 +12,15 @@ import { isMainModule } from '../lib/entry-point.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../lib/node-debug.mjs';
 import { readBoundedJson } from '../lib/state-files.mjs';
 import { defaultStateDir } from '../lib/store.mjs';
-import { startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
+import { listAntigravityConversationsDirect } from '../lib/providers/antigravity/client.mjs';
+import { findLiveAntigravityHostForLs, startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
 
 const MAX_CONFIG_BYTES = 65_536;
 const STAGED_MCP_CONFIG_URL = new URL('../config/mcp-source.json', import.meta.url);
 const PINNED_SIDECAR_KEYS = ['MULTI_AGENT_BRIDGE_STATE_DIR', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN'];
+const DEFAULT_LIVENESS_INTERVAL_MS = 30_000;
+const DEFAULT_LIVENESS_TIMEOUT_MS = 4_000;
+const DEFAULT_LIVENESS_FAILURE_LIMIT = 3;
 
 function readPinnedSidecarEnv(configUrl = STAGED_MCP_CONFIG_URL) {
   const pinned = {};
@@ -47,6 +52,9 @@ export async function runAntigravityHostSidecar({
   stdin = process.stdin,
   stderr = process.stderr,
   configUrl = STAGED_MCP_CONFIG_URL,
+  livenessIntervalMs = DEFAULT_LIVENESS_INTERVAL_MS,
+  livenessTimeoutMs = DEFAULT_LIVENESS_TIMEOUT_MS,
+  livenessFailureLimit = DEFAULT_LIVENESS_FAILURE_LIMIT,
 } = {}) {
   if (hasUnsafeNodeDebug(env)) {
     stderr.write(`Antigravity bridge host did not start: ${UNSAFE_NODE_DEBUG_ADVICE}\n`);
@@ -68,6 +76,11 @@ export async function runAntigravityHostSidecar({
   let host;
   try {
     const stateDir = defaultStateDir({ env: effectiveEnv });
+    const existing = await findLiveAntigravityHostForLs({ stateDir, lsAddress, csrfToken });
+    if (existing) {
+      stderr.write(`Antigravity bridge host is already running for this Language Server (pid ${existing.pid}, port ${existing.port}).\n`);
+      return 0;
+    }
     host = await startAntigravityHostServer({
       stateDir,
       lsAddress,
@@ -83,9 +96,22 @@ export async function runAntigravityHostSidecar({
   const exitOnStdinClose = argv.includes('--exit-on-stdin-close');
   await new Promise(resolve => {
     let stopping = false;
+    let probing = false;
+    let consecutiveFailures = 0;
+    let probeController = null;
+    let livenessTimer = null;
+
     const shutdown = () => {
       if (stopping) return;
       stopping = true;
+      if (livenessTimer) {
+        clearInterval(livenessTimer);
+        livenessTimer = null;
+      }
+      if (probeController) {
+        try { probeController.abort(); } catch { /* ignore */ }
+        probeController = null;
+      }
       process.off('SIGINT', shutdown);
       process.off('SIGTERM', shutdown);
       if (exitOnStdinClose) {
@@ -95,6 +121,39 @@ export async function runAntigravityHostSidecar({
       }
       Promise.resolve(host.close()).catch(() => {}).then(resolve);
     };
+
+    if (Number.isFinite(livenessIntervalMs) && livenessIntervalMs > 0) {
+      livenessTimer = setInterval(async () => {
+        if (stopping || probing) return;
+        probing = true;
+        probeController = new AbortController();
+        try {
+          await listAntigravityConversationsDirect({
+            lsAddress,
+            csrfToken,
+            limit: 1,
+            signal: probeController.signal,
+            timeoutMs: livenessTimeoutMs,
+          });
+          consecutiveFailures = 0;
+        } catch (error) {
+          if (stopping) return;
+          if (error?.reason === 'route_unavailable' || error?.reason === 'access_denied') {
+            consecutiveFailures++;
+            if (consecutiveFailures >= livenessFailureLimit) {
+              try {
+                stderr.write('Antigravity Language Server is no longer reachable; shutting down bridge host.\n');
+              } catch { /* ignore closed stderr pipe */ }
+              shutdown();
+            }
+          }
+        } finally {
+          probing = false;
+          probeController = null;
+        }
+      }, livenessIntervalMs);
+      livenessTimer.unref?.();
+    }
 
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
