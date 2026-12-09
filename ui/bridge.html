@@ -647,12 +647,13 @@
     if (!nodes.length) {
       const onlyProvider = state.providers.size === 1 ? [...state.providers.values()][0] : null;
       const filteredProvider = state.providerFilter !== 'all' ? providerFor(state.providerFilter) : null;
+      const scopedProvider = filteredProvider ?? onlyProvider;
       const empty = element('div', 'list-empty');
       empty.append(element('strong', '', state.ready ? (query ? 'No results' : state.tab === 'contacted' ? 'No messaged conversations yet' : 'No conversations found') : 'Loading conversations…'),
-        element('span', '', query ? (state.catalogCursor ? 'Try another search, or search more archived conversations.' : 'Try another title, project or ID.')
-          : state.tab === 'contacted' ? `Open All to message a ${filteredProvider?.display_name ?? onlyProvider?.display_name ?? 'peer'} conversation.`
-          : filteredProvider ? `Open a ${filteredProvider.display_name} conversation, then refresh the list.`
-          : onlyProvider ? `Open a ${onlyProvider.display_name} session, then refresh the list.`
+        element('span', '', !state.ready ? 'Checking connected apps and bridge history.'
+          : query ? (state.catalogCursor ? 'Try another search, or search more archived conversations.' : 'Try another title, project or ID.')
+          : state.tab === 'contacted' ? (scopedProvider ? `Open All to message a conversation in ${scopedProvider.display_name}.` : 'Open All to message a peer conversation.')
+          : scopedProvider ? `Open a conversation in ${scopedProvider.display_name}, then refresh the list.`
           : 'Open a peer conversation, then refresh the list.'));
       nodes.push(empty);
     }

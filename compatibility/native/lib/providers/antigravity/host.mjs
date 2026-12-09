@@ -443,9 +443,11 @@ export async function startAntigravityHostServer({
 
   const activeListControllers = new Set();
   let inFlightList = null;
+  let closed = false;
 
   function coalescedList(limit, callerSignal) {
     throwIfStopped(callerSignal);
+    if (closed) throw failure('Antigravity host is closing.', 'route_unavailable');
     // Reuse an in-flight LS ListConversations RPC when it already covers `limit` so
     // overlapping panel polls and list_conversations calls do not queue up on the LS.
     let entry = inFlightList && inFlightList.limit >= limit ? inFlightList : null;
@@ -663,6 +665,7 @@ export async function startAntigravityHostServer({
     const close = () => {
       if (closing) return closing;
       closing = (async () => {
+        closed = true;
         inFlightList = null;
         for (const controller of activeListControllers) controller.abort(new Error('Antigravity host closing.'));
         activeListControllers.clear();

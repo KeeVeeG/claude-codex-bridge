@@ -1051,13 +1051,16 @@ test('Antigravity host coalesces concurrent /list requests into one LS RPC and k
   t.after(() => host.close());
 
   const abortCaller1 = new AbortController();
+  // Start caller 1 (limit 100) first and wait until it reaches the mock LS so inFlightList.limit === 100 is guaranteed.
   const p1 = listAntigravityConversations({ stateDir: fixture.stateDir, env: {}, limit: 100, signal: abortCaller1.signal });
-  const p2 = listAntigravityConversations({ stateDir: fixture.stateDir, env: {}, limit: 2 });
-  const p3 = listAntigravityConversations({ stateDir: fixture.stateDir, env: {}, limit: 100 });
-
-  // Wait until the single coalesced upstream RPC hits the mock LS.
   const waitStart = Date.now();
   while (listCalls < 1 && Date.now() - waitStart < 3000) await delay(15);
+  assert.equal(listCalls, 1, 'caller 1 must start one upstream ListConversations RPC');
+
+  // Now launch callers 2 (limit 2) and 3 (limit 100) and give their local TLS requests time to join coalescedList.
+  const p2 = listAntigravityConversations({ stateDir: fixture.stateDir, env: {}, limit: 2 });
+  const p3 = listAntigravityConversations({ stateDir: fixture.stateDir, env: {}, limit: 100 });
+  await delay(250);
   assert.equal(listCalls, 1, 'all 3 concurrent callers must coalesce onto one upstream ListConversations RPC');
 
   // Aborting caller 1 must NOT abort the shared upstream RPC while callers 2 and 3 are still waiting.

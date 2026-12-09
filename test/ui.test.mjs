@@ -844,6 +844,10 @@ test('unified multi-provider panel supports Claude, Antigravity, and a synthetic
     { app: 'windsurf', session_id: 'ws-1', title: 'Windsurf Chat', cwd: 'C:/work/ws', live: true, last_contact_at: 1000, last_activity_at: 1000 },
   ];
   const h = harness();
+  // Before the first tool result arrives, loading copy must stay provider-neutral and never say "Open All".
+  assert.match(h.node('chat-list').textContent, /Loading conversations…/);
+  assert.match(h.node('chat-list').textContent, /Checking connected apps and bridge history\./);
+  assert.doesNotMatch(h.node('chat-list').textContent, /Claude Code|Open All/);
   h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
   await flush();
   h.emit({
