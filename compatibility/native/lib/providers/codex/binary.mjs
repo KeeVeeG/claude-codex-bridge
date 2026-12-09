@@ -77,7 +77,8 @@ export function resolveCodexExecutable({ env = process.env, exists = defaultFile
     if (!isLocalAbsolutePath(override, platform)) return null;
     return exists(override) ? override : null;
   }
-  const directories = String(env.PATH ?? env.Path ?? env[Object.keys(env).find(key => key.toUpperCase() === 'PATH')] ?? '')
+  const pathKey = Object.keys(env).findLast(key => key.toUpperCase() === 'PATH');
+  const directories = String(pathKey ? (env[pathKey] ?? '') : '')
     .split(path.delimiter)
     .filter(directory => isLocalAbsolutePath(directory, platform));
   for (const directory of directories) {
@@ -90,7 +91,7 @@ export function resolveCodexExecutable({ env = process.env, exists = defaultFile
     }
   }
   if (platform === 'win32') {
-    const localAppDataKey = Object.keys(env).find(key => key.toUpperCase() === 'LOCALAPPDATA');
+    const localAppDataKey = Object.keys(env).findLast(key => key.toUpperCase() === 'LOCALAPPDATA');
     const localAppData = localAppDataKey ? env[localAppDataKey] : '';
     if (typeof localAppData === 'string' && isLocalAbsolutePath(localAppData, 'win32')) {
       const candidate = path.win32.join(localAppData, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe');

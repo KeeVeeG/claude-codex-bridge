@@ -824,7 +824,7 @@ claudeTest('a systemError terminal session is refused and never queued', async t
 
 claudeTest('listing with no Desktop and no Codex executable reports both reasons', async t => {
   const setup = await claudeCallerSetup(t, { threads: [] });
-  const env = { ...setup.context.env, MULTI_AGENT_BRIDGE_DAEMON: '', MULTI_AGENT_BRIDGE_CODEX_BIN: '', PATH: '' };
+  const env = { ...setup.context.env, MULTI_AGENT_BRIDGE_DAEMON: '', MULTI_AGENT_BRIDGE_CODEX_BIN: '', PATH: '', LOCALAPPDATA: '' };
   const { daemon, ...rest } = setup.context;
   await assert.rejects(() => executeBridgeTool('list_conversations', { app: 'codex' }, { ...rest, env }),
     /Codex Desktop unavailable.*Codex terminal sessions unavailable: The Codex executable was not found/s);

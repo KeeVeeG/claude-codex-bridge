@@ -178,4 +178,14 @@ test('Windows falls back to LOCALAPPDATA Programs\\OpenAI\\Codex\\bin\\codex.exe
     }),
     null,
   );
+
+  // Explicit later-casing overrides (e.g. `{ ...process.env, LOCALAPPDATA: '' }`) take precedence over mixed-case keys.
+  assert.equal(
+    resolveCodexExecutable({
+      env: { Path: path.win32.dirname(expected), PATH: '', LocalAppData: localAppData, LOCALAPPDATA: '' },
+      exists: filesOnly([expected]),
+      platform: 'win32',
+    }),
+    null,
+  );
 });

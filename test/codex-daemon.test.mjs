@@ -32,7 +32,7 @@ test('a daemon that is not running is reported plainly, without the OS error, an
 });
 
 test('a missing Codex executable and the kill switch are reported as unavailable', async () => {
-  await assert.rejects(() => openDaemon({ env: { MULTI_AGENT_BRIDGE_DAEMON: '', MULTI_AGENT_BRIDGE_CODEX_BIN: '', PATH: '' } }),
+  await assert.rejects(() => openDaemon({ env: { MULTI_AGENT_BRIDGE_DAEMON: '', MULTI_AGENT_BRIDGE_CODEX_BIN: '', PATH: '', LOCALAPPDATA: '' } }),
     error => error instanceof DaemonUnavailableError && /not found/.test(error.message));
   // A partial env must not lift the kill switch forced on the test process.
   await assert.rejects(() => openDaemon({ env: { PATH: process.env.PATH } }),
@@ -48,7 +48,7 @@ test('the kill switch accepts the usual spellings of off, and nothing else disab
     assert.equal(await readDaemonVersions({ env: { MULTI_AGENT_BRIDGE_DAEMON: value } }), null);
   }
   for (const value of ['', 'on', 'offline']) {
-    await assert.rejects(() => openDaemon({ env: { MULTI_AGENT_BRIDGE_DAEMON: value, MULTI_AGENT_BRIDGE_CODEX_BIN: '', PATH: '' } }),
+    await assert.rejects(() => openDaemon({ env: { MULTI_AGENT_BRIDGE_DAEMON: value, MULTI_AGENT_BRIDGE_CODEX_BIN: '', PATH: '', LOCALAPPDATA: '' } }),
       error => /not found/.test(error.message), JSON.stringify(value));
   }
 });
