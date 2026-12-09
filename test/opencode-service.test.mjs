@@ -341,8 +341,8 @@ test('resolveOpenCodeConfigDir and findOpenCodeBinary isolate Windows/POSIX envs
     null,
   );
   // Last-key case-insensitive Windows override: later empty PATH beats earlier mixed-case Path!
-  const fakeWinBinDir = path.join(root, 'win-bin');
-  const fakeWinExe = path.join(fakeWinBinDir, 'opencode.exe');
+  const fakeWinBinDir = 'C:\\Users\\alice\\win-bin';
+  const fakeWinExe = 'C:\\Users\\alice\\win-bin\\opencode.exe';
   const existing = new Set([fakeWinExe, 'C:\\Users\\alice\\.opencode\\bin\\opencode.exe', 'C:\\Users\\alice\\AppData\\Roaming\\npm\\opencode.cmd']);
   const probe = candidate => existing.has(candidate);
 

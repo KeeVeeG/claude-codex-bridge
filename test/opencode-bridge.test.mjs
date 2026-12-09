@@ -291,11 +291,21 @@ test('4-app cross-messaging: OpenCode <-> Claude, Codex, Antigravity with standa
   );
 
   // 4. OpenCode -> Codex Desktop (does NOT crash on who.endpoint.entrypoint, formats header & propagates standalone replyHint)
-  const ocToCx = await executeBridgeTool('send', { app: 'codex', target_id: codex.threadId, message: 'Hello Codex from OC', message_id: 'oc-cx-1' }, ocContext);
+  const ocToCodexContext = {
+    ...ocContext,
+    platform: 'win32',
+    env: {
+      MULTI_AGENT_BRIDGE_OPENCODE_URL: ocServer.url,
+      MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD: ocServer.password,
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    },
+  };
+  const standaloneOcToCodexContext = { ...standaloneOcContext, platform: 'win32' };
+  const ocToCx = await executeBridgeTool('send', { app: 'codex', target_id: codex.threadId, message: 'Hello Codex from OC', message_id: 'oc-cx-1' }, ocToCodexContext);
   assert.equal(ocToCx.delivery.status, 'submitted');
   assert.match(codex.sentPrompts[0].prompt, /^\[From OpenCode session "ses_oc_main"; bridge message "oc-cx-1"\]/);
 
-  await executeBridgeTool('send', { app: 'codex', target_id: codex.threadId, message: 'Standalone to Codex', message_id: 'oc-cx-2' }, standaloneOcContext);
+  await executeBridgeTool('send', { app: 'codex', target_id: codex.threadId, message: 'Standalone to Codex', message_id: 'oc-cx-2' }, standaloneOcToCodexContext);
   assert.match(codex.sentPrompts[1].prompt, /Return transport to the sender’s standalone OpenCode session is not verified/);
 
   // 5. Codex -> OpenCode (normal + pre-delivery rejection of child/archived targets)
