@@ -71,15 +71,20 @@ function hasRegisteredClaudeParent(context, config) {
     context.callerSessionId != null ||
     callerSessionId({ registryDir: config.registryDir, parentPid: context.parentPid ?? process.ppid }) !== null;
 }
+function isExplicitClient(context, env, client) {
+  if (client === 'antigravity') return context.antigravityClient === true || env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity';
+  if (client === 'opencode') return context.opencodeClient === true || env.MULTI_AGENT_BRIDGE_CLIENT === 'opencode';
+  return false;
+}
 function shouldUseAntigravityCaller(context, config, meta) {
   if (config.env.CLAUDE_CODE_MESSAGING_SOCKET || context.claudeClient === true) return false;
-  if (context.opencodeClient === true || config.env.MULTI_AGENT_BRIDGE_CLIENT === 'opencode') return false;
+  if (isExplicitClient(context, config.env, 'opencode')) return false;
   if (hasExplicitAntigravityCaller(meta, config.env, context)) return true;
   return ambientAntigravityHint(config.env) && !codexHint(config.env) && !hasRegisteredClaudeParent(context, config);
 }
 function shouldUseOpenCodeCaller(context, config, meta) {
   if (config.env.CLAUDE_CODE_MESSAGING_SOCKET || context.claudeClient === true) return false;
-  if (context.antigravityClient === true || config.env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity') return false;
+  if (isExplicitClient(context, config.env, 'antigravity')) return false;
   return hasExplicitOpenCodeCaller(meta, config.env, context);
 }
 
@@ -94,7 +99,8 @@ function assertNotClaudeSubagent(meta) {
 async function identifyCaller(context, config, toolCallInfo) {
   const meta = context.metadata || {};
   const hasCodexMetadata = hasCodexCallerMetadata(meta);
-  const notClaude = !config.env.CLAUDE_CODE_MESSAGING_SOCKET && context.claudeClient !== true;
+  const explicitNonCodex = isExplicitClient(context, config.env, 'opencode') || isExplicitClient(context, config.env, 'antigravity');
+  const notClaude = !config.env.CLAUDE_CODE_MESSAGING_SOCKET && context.claudeClient !== true && !explicitNonCodex;
   if (notClaude && config.env.CODEX_APP_TOOLS_PIPE_PATH && hasCodexMetadata) {
     return { kind: 'codex', transport: 'desktop', ...codexIdentity(meta, config.env) };
   }
@@ -247,10 +253,16 @@ async function bridgeDoctor(context, config) {
   const migrationWarning = stateDirectoryWarning(config.stateDir);
   if (migrationWarning) add('state_migration', 'warning', migrationWarning, 'setup_incomplete');
   for (const warning of legacyEnvironmentWarnings(config.env)) add('legacy_environment', 'warning', warning, 'setup_incomplete');
+  const doctorMeta = context.metadata || {};
+  const explicitOcClient = isExplicitClient(context, config.env, 'opencode');
+  const explicitAgClient = isExplicitClient(context, config.env, 'antigravity');
   let application = (config.env.CLAUDE_CODE_MESSAGING_SOCKET || context.claudeClient === true) ? 'claude'
-    : config.env.CODEX_APP_TOOLS_PIPE_PATH ? 'codex'
-    : shouldUseAntigravityCaller(context, config, context.metadata || {}) ? 'antigravity'
-    : shouldUseOpenCodeCaller(context, config, context.metadata || {}) ? 'opencode' : 'unknown';
+    : explicitOcClient ? 'opencode'
+    : explicitAgClient ? 'antigravity'
+    : (config.env.CODEX_APP_TOOLS_PIPE_PATH && hasCodexCallerMetadata(doctorMeta)) ? 'codex'
+    : shouldUseOpenCodeCaller(context, config, doctorMeta) ? 'opencode'
+    : shouldUseAntigravityCaller(context, config, doctorMeta) ? 'antigravity'
+    : config.env.CODEX_APP_TOOLS_PIPE_PATH ? 'codex' : 'unknown';
   let who;
   let callerProbeError;
   let callerDiagnosis;
@@ -263,7 +275,7 @@ async function bridgeDoctor(context, config) {
     throwIfStopped(signal);
     if (error.reason === 'caller_unverified' || error.code === 'BRIDGE_DEADLINE') {
       if (error.application) application = error.application;
-      const ambiguous = codexHint(config.env) && !hasCodexCallerMetadata(context.metadata);
+      const ambiguous = codexHint(config.env) && !hasCodexCallerMetadata(context.metadata) && application !== 'opencode' && application !== 'antigravity';
       if (!ambiguous && !error.application && application !== 'antigravity' && application !== 'opencode') application = 'claude';
       callerProbeError = error.reason === 'caller_unverified' ? error
         : failure(ambiguous ? missingCodexContext
@@ -276,7 +288,7 @@ async function bridgeDoctor(context, config) {
       callerDiagnosis = { reason: 'caller_unverified', next_action: 'Run bridge_doctor again from the same conversation when it responds.' };
     } else {
       if (error.application) application = error.application;
-      const specific = error.missingTaskContext || ['access_denied', 'caller_invalid', 'caller_changed', 'identity_check_unavailable'].includes(error.reason);
+      const specific = error.missingTaskContext || ['access_denied', 'caller_invalid', 'caller_changed', 'identity_check_unavailable', 'protocol_incompatible'].includes(error.reason);
       add('caller', 'fail', specific ? error.message : application === 'unknown'
         ? 'No caller identity is available. Run this tool from the intended Claude Code, Codex, Antigravity, or OpenCode conversation.'
         : application === 'codex'
@@ -291,6 +303,9 @@ async function bridgeDoctor(context, config) {
         caller_invalid: 'Run bridge_doctor from the intended open conversation with the bridge enabled.',
         caller_changed: 'Run bridge_doctor from the conversation you intended to use.',
         identity_check_unavailable: 'Check that the bridge can read the Claude Code process identity on this system.',
+        protocol_incompatible: application === 'opencode'
+          ? 'Upgrade to OpenCode v2 (@opencode/cli >= 2.0) and restart OpenCode so the local service exposes /api/info and /api/session.'
+          : undefined,
         state_unavailable: application === 'antigravity'
           ? 'Check read access to the shared state directory and Antigravity caller correlation store.'
           : application === 'opencode'
@@ -465,10 +480,12 @@ async function listConversations(args, context, config) {
   }
   const meta = context.metadata || {};
   assertNotClaudeSubagent(meta);
+  const explicitNonCodex = isExplicitClient(context, config.env, 'opencode') || isExplicitClient(context, config.env, 'antigravity');
   const notClaude = !config.env.CLAUDE_CODE_MESSAGING_SOCKET && context.claudeClient !== true;
   const hasCodexMeta = hasCodexCallerMetadata(meta);
-  const isAgCaller = notClaude && !hasCodexMeta && shouldUseAntigravityCaller(context, config, meta);
-  const isOcCaller = notClaude && !hasCodexMeta && !isAgCaller && shouldUseOpenCodeCaller(context, config, meta);
+  const allowCodexMeta = notClaude && !explicitNonCodex && hasCodexMeta;
+  const isAgCaller = notClaude && !allowCodexMeta && shouldUseAntigravityCaller(context, config, meta);
+  const isOcCaller = notClaude && !allowCodexMeta && !isAgCaller && shouldUseOpenCodeCaller(context, config, meta);
   // Best-effort consume a matching Antigravity PreToolUse entry so it doesn't linger,
   // without failing read-only listings of another app when caller identity isn't needed.
   if (isAgCaller) {
@@ -505,7 +522,7 @@ async function listConversations(args, context, config) {
       if (error?.reason === 'access_denied') throw error;
     }
   }
-  const needsCodexCaller = provider.listRequiresCaller && notClaude && !isAgCaller && !isOcCaller && (hasCodexMeta || codexHint(config.env));
+  const needsCodexCaller = provider.listRequiresCaller && notClaude && !isAgCaller && !isOcCaller && (allowCodexMeta || codexHint(config.env));
   const who = needsCodexCaller
     ? await caller(context, config, { publish: false, toolCallInfo: { name: 'list_conversations', args, verify: false } })
     : undefined;
@@ -634,20 +651,35 @@ export async function executeBridgeTool(name, args = {}, context = {}) {
   }
 }
 
-const MAX_PANEL_CURSOR_LENGTH = 512;
+export const MAX_PANEL_CURSOR_LENGTH = 2048;
+const PANEL_CURSOR_TRUNCATED_WARNING = 'Some additional conversation pages could not be encoded in the catalog cursor and were omitted.';
 
-function encodePanelCursor(pending) {
+export function encodePanelCursor(pending) {
   const queue = pending.filter(item => item && typeof item.app === 'string' && typeof item.cursor === 'string' && item.cursor.trim());
-  if (queue.length === 0) return null;
-  if (queue.length === 1 && queue[0].app === DEFAULT_PANEL_APP) return queue[0].cursor;
-  for (let count = queue.length; count >= 1; count--) {
-    const encoded = Buffer.from(JSON.stringify({ v: 2, q: queue.slice(0, count).map(item => [item.app, item.cursor]) })).toString('base64url');
-    if (encoded.length <= MAX_PANEL_CURSOR_LENGTH) return encoded;
+  if (queue.length === 0) return { cursor: null, truncated: false };
+  if (queue.length === 1 && queue[0].app === DEFAULT_PANEL_APP) {
+    if (queue[0].cursor.length <= MAX_PANEL_CURSOR_LENGTH) {
+      return { cursor: queue[0].cursor, truncated: false };
+    }
+    return { cursor: null, truncated: true };
   }
-  return null;
+  for (let count = queue.length; count >= 1; count--) {
+    const slice = queue.slice(0, count);
+    if (slice.length === 1 && slice[0].app === DEFAULT_PANEL_APP) {
+      if (slice[0].cursor.length <= MAX_PANEL_CURSOR_LENGTH) {
+        return { cursor: slice[0].cursor, truncated: count < queue.length };
+      }
+      continue;
+    }
+    const encoded = Buffer.from(JSON.stringify({ v: 2, q: slice.map(item => [item.app, item.cursor]) })).toString('base64url');
+    if (encoded.length <= MAX_PANEL_CURSOR_LENGTH) {
+      return { cursor: encoded, truncated: count < queue.length };
+    }
+  }
+  return { cursor: null, truncated: true };
 }
 
-function decodePanelCursor(rawCursor) {
+export function decodePanelCursor(rawCursor) {
   if (typeof rawCursor !== 'string' || !rawCursor.trim() || rawCursor.length > MAX_PANEL_CURSOR_LENGTH) {
     throw failure('Invalid catalog cursor.', 'invalid_argument');
   }
@@ -659,14 +691,16 @@ function decodePanelCursor(rawCursor) {
         throw failure('Invalid catalog cursor.', 'invalid_argument');
       }
       const queue = [];
+      const seenApps = new Set();
       for (const entry of parsed.q) {
         if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string' || typeof entry[1] !== 'string' || !entry[1].trim()) {
           throw failure('Invalid catalog cursor.', 'invalid_argument');
         }
         const provider = getPeerProvider(entry[0]);
-        if (!provider || !provider.supportsCatalogCursor) {
+        if (!provider || !provider.supportsCatalogCursor || seenApps.has(provider.id)) {
           throw failure('Invalid catalog cursor.', 'invalid_argument');
         }
+        seenApps.add(provider.id);
         queue.push({ app: provider.id, cursor: entry[1] });
       }
       return { current: queue[0], rest: queue.slice(1) };
@@ -723,10 +757,12 @@ async function runBridgeTool(name, args, context) {
       const decoded = decodePanelCursor(args.cursor);
       const cursorProvider = PROVIDERS[decoded.current.app];
       let exchange;
+      let contactWarnings = [];
       if (cursorProvider.id !== DEFAULT_PANEL_APP) {
         const contactsResult = await listAllBridgeContacts({
           stateDir: config.stateDir, ownerThreadId: who.threadId, signal: context.signal,
         });
+        contactWarnings = contactsResult.warnings;
         const bucket = contactsResult.byApp.get(cursorProvider.id) ?? { contacts: new Map(), orders: new Map() };
         exchange = { contacts: bucket.contacts, orders: bucket.orders, warnings: [] };
       }
@@ -734,15 +770,19 @@ async function runBridgeTool(name, args, context) {
         config, context, ownerThreadId: who.threadId, exchange, cursor: decoded.current.cursor, signal: context.signal,
       });
       allSessions = page.sessions;
-      fullWarnings = [...new Set(page.warnings)];
-      publicWarnings = [...new Set([
-        ...page.publicWarnings,
-        ...page.warnings.filter(w => historyWarnings.includes(w)),
-      ])];
-      nextCursor = encodePanelCursor([
+      const encodedNext = encodePanelCursor([
         ...(typeof page.next_cursor === 'string' && page.next_cursor ? [{ app: cursorProvider.id, cursor: page.next_cursor }] : []),
         ...decoded.rest,
       ]);
+      nextCursor = encodedNext.cursor;
+      const truncationWarnings = encodedNext.truncated ? [PANEL_CURSOR_TRUNCATED_WARNING] : [];
+      fullWarnings = [...new Set([...contactWarnings, ...page.warnings, ...truncationWarnings])];
+      publicWarnings = [...new Set([
+        ...contactWarnings.filter(w => historyWarnings.includes(w)),
+        ...page.publicWarnings,
+        ...page.warnings.filter(w => historyWarnings.includes(w)),
+        ...truncationWarnings,
+      ])];
     } else {
       const contactsResult = await listAllBridgeContacts({
         stateDir: config.stateDir, ownerThreadId: who.threadId, signal: context.signal,
@@ -779,18 +819,21 @@ async function runBridgeTool(name, args, context) {
         (right.last_activity_at ?? 0) - (left.last_activity_at ?? 0) ||
         left.app.localeCompare(right.app) ||
         left.session_id.localeCompare(right.session_id));
-      fullWarnings = [...new Set([...contactsResult.warnings, ...results.flatMap(result => result.warnings)])];
+      const pendingCursors = providers
+        .map((provider, index) => ({ app: provider.id, cursor: results[index]?.next_cursor }))
+        .filter(item => typeof item.cursor === 'string' && item.cursor);
+      const encodedNext = encodePanelCursor(pendingCursors);
+      nextCursor = encodedNext.cursor;
+      const truncationWarnings = encodedNext.truncated ? [PANEL_CURSOR_TRUNCATED_WARNING] : [];
+      fullWarnings = [...new Set([...contactsResult.warnings, ...results.flatMap(result => result.warnings), ...truncationWarnings])];
       publicWarnings = [...new Set([
         ...contactsResult.warnings.filter(w => historyWarnings.includes(w)),
         ...results.flatMap(result => [
           ...result.publicWarnings,
           ...result.warnings.filter(w => historyWarnings.includes(w)),
         ]),
+        ...truncationWarnings,
       ])];
-      const pendingCursors = providers
-        .map((provider, index) => ({ app: provider.id, cursor: results[index]?.next_cursor }))
-        .filter(item => typeof item.cursor === 'string' && item.cursor);
-      nextCursor = encodePanelCursor(pendingCursors);
     }
     // The model sees only what opens the panel: live sessions, which list_conversations already
     // shows it. Archived titles and project paths travel as UI-only result metadata (PR02).

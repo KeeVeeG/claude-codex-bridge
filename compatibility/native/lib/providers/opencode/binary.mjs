@@ -50,11 +50,11 @@ export function resolveHomeDir(env = process.env, { homeDir, platform = process.
 export function resolveOpenCodeConfigDir(env = process.env, { homeDir, platform = process.platform, fallbackToOsHome = true } = {}) {
   const pathMod = platform === 'win32' ? path.win32 : path.posix;
   const explicit = readEnv(env, 'OPENCODE_CONFIG_DIR', platform).trim();
-  if (explicit) return explicit;
+  if (explicit && isLocalAbsolutePath(explicit, platform)) return explicit;
   const xdgConfig = readEnv(env, 'XDG_CONFIG_HOME', platform).trim();
-  if (xdgConfig) return pathMod.join(xdgConfig, 'opencode');
+  if (xdgConfig && isLocalAbsolutePath(xdgConfig, platform)) return pathMod.join(xdgConfig, 'opencode');
   const home = resolveHomeDir(env, { homeDir, platform, fallbackToOsHome });
-  if (!home) return null;
+  if (!home || !isLocalAbsolutePath(home, platform)) return null;
   return pathMod.join(home, '.config', 'opencode');
 }
 
@@ -120,6 +120,13 @@ export function findOpenCodeBinary(env = process.env, { platform = process.platf
   const rawPath = readEnv(env, 'PATH', platform);
   const pathDirs = rawPath
     .split(platform === 'win32' ? ';' : ':')
+    .map(entry => {
+      let cleaned = entry.trim();
+      if (platform === 'win32' && cleaned.length >= 2 && cleaned.startsWith('"') && cleaned.endsWith('"')) {
+        cleaned = cleaned.slice(1, -1).trim();
+      }
+      return cleaned;
+    })
     .filter(directory => isLocalAbsolutePath(directory, platform));
   for (const directory of pathDirs) {
     if (platform === 'win32') {

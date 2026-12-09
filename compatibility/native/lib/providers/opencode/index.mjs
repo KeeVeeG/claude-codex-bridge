@@ -5,7 +5,6 @@ import path from 'node:path';
 import { beforeWrite, remainingMs, startCall, throwIfStopped } from '../../call-time.mjs';
 import { failure } from '../../outcome.mjs';
 import { codexPeerContent, formatSenderLabel, quoted, sanitizeSingleLine } from '../../peer-framing.mjs';
-import { processAlive } from '../../store.mjs';
 import { findOpenCodeBinary, readEnv, resolveOpenCodeConfigDir } from './binary.mjs';
 import { validateOpenCodeSessionId } from './caller.mjs';
 import {
@@ -15,7 +14,7 @@ import {
   probeOpenCodeService,
   sendOpenCodePrompt,
 } from './client.mjs';
-import { discoverOpenCodeRegistrations } from './service.mjs';
+import { discoverOpenCodeRegistrations, hasLiveOrDamagedRegistration } from './service.mjs';
 
 // Provider metadata
 export const id = 'opencode';
@@ -28,6 +27,7 @@ export const supportsCatalogCursor = true;
 export const panel = Object.freeze({
   shortName: 'OpenCode',
   accent: '#10B981',
+  paginatesLive: true,
   handoffTooltip: 'The bridge queued this message in the OpenCode session inbox. OpenCode will process it on its schedule; this is not a read receipt.',
   reasonOverrides: Object.freeze({
     route_unavailable: Object.freeze([
@@ -54,11 +54,6 @@ export const manualNoticeTarget = sessionId => `OpenCode session ${quoted(sessio
 
 export function validateHistoryId(sessionId) {
   return validateOpenCodeSessionId(sessionId, { reason: 'invalid_argument' });
-}
-
-function hasLiveOrDamagedRegistration(discovered) {
-  if (discovered.issues.length > 0) return true;
-  return discovered.registrations.some(reg => !reg.fromDisk || reg.pid === 0 || processAlive(reg.pid));
 }
 
 export async function isRelevant(config, { who, application, signal } = {}) {
@@ -256,6 +251,8 @@ export async function deliver({ route, messageId, message, who, context, config,
     return sendOpenCodePrompt({
       sessionId: route.to.id,
       messageId,
+      fromKind: route.from.kind,
+      fromId: route.from.id,
       text: opencodeText,
       metadata,
       env: config.env,
@@ -282,7 +279,7 @@ export async function doctor(context, config, state = {}) {
   const ocCaller = who?.kind === 'opencode';
   const serviceReason = probe.reason ?? 'route_unavailable';
   const serviceStatus = probe.reachable ? 'pass'
-    : serviceReason === 'state_unavailable' || serviceReason === 'protocol_incompatible' ? 'fail'
+    : ['state_unavailable', 'protocol_incompatible', 'access_denied', 'invalid_argument'].includes(serviceReason) ? 'fail'
     : serviceReason === 'route_unverified' ? 'warning'
     : ocCaller ? 'fail' : 'warning';
   add(
@@ -308,10 +305,20 @@ export async function doctor(context, config, state = {}) {
 
   let diagnosis;
   if (!probe.reachable) {
-    if (serviceReason === 'protocol_incompatible') {
+    if (serviceReason === 'access_denied') {
+      diagnosis = {
+        reason: 'access_denied',
+        next_action: 'Disable NODE_DEBUG / NODE_DEBUG_NATIVE tracing before connecting to the OpenCode local service.',
+      };
+    } else if (serviceReason === 'protocol_incompatible') {
       diagnosis = {
         reason: 'protocol_incompatible',
         next_action: 'Upgrade to OpenCode v2 (@opencode/cli >= 2.0) and restart OpenCode so the local service exposes /api/info and /api/session.',
+      };
+    } else if (serviceReason === 'invalid_argument') {
+      diagnosis = {
+        reason: 'invalid_argument',
+        next_action: 'Set MULTI_AGENT_BRIDGE_OPENCODE_URL to a loopback http:// URL with an explicit port (for example http://127.0.0.1:4096).',
       };
     } else if (serviceReason === 'state_unavailable') {
       diagnosis = {

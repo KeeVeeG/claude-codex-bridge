@@ -192,6 +192,7 @@
     short_name: 'Claude',
     direction: 'to_claude',
     accent: '#D97757',
+    paginates_live: false,
     entrypoint_labels: Object.assign(Object.create(null), {
       'claude-desktop': 'Claude Desktop',
       'claude-desktop-3p': 'Claude Desktop',
@@ -263,7 +264,8 @@
     }
     const handoff_tooltip = string(raw.handoff_tooltip).trim() ||
       (id === 'claude' ? LEGACY_CLAUDE_PROVIDER.handoff_tooltip : `The bridge handed this message to the ${display_name} conversation. This is not a read receipt.`);
-    return { id, display_name, short_name, direction, accent, entrypoint_labels, handoff_tooltip, reason_overrides };
+    const paginates_live = raw.paginates_live === true;
+    return { id, display_name, short_name, direction, accent, paginates_live, entrypoint_labels, handoff_tooltip, reason_overrides };
   }
   function providerFor(app) {
     const known = state.providers.get(app);
@@ -271,7 +273,7 @@
     if (app === 'claude') return LEGACY_CLAUDE_PROVIDER;
     const id = typeof app === 'string' && APP_ID.test(app) ? app : state.defaultApp;
     return {
-      id, display_name: id, short_name: id, direction: `to_${id}`, accent: '',
+      id, display_name: id, short_name: id, direction: `to_${id}`, accent: '', paginates_live: false,
       entrypoint_labels: Object.create(null),
       handoff_tooltip: `The bridge handed this message to the ${id} conversation. This is not a read receipt.`,
       reason_overrides: Object.create(null),
@@ -516,8 +518,10 @@
     for (const [key, chat] of state.chats) {
       if (next.has(key)) continue;
       if (mode === 'append') { next.set(key, chat); continue; }
-      // A row seen only on later pages is not live, or page one would hold it.
-      if (!complete || keepChat(key)) next.set(key, chat.live ? { ...chat, live: false } : chat);
+      // Providers with paginates_live can hold live sessions on page 2+; do not demote unseen
+      // live rows during a partial refresh while more catalog pages remain.
+      const preserveLive = !complete && chat.live && providerFor(chat.app).paginates_live === true;
+      if (!complete || keepChat(key)) next.set(key, chat.live && !preserveLive ? { ...chat, live: false } : chat);
     }
     const liveChanged = next.get(state.selected)?.live !== state.chats.get(state.selected)?.live;
     state.chats = next;
@@ -525,7 +529,7 @@
     if (mode !== 'append') state.catalogWarnings = [...warnings];
     state.ready = !state.ownerChanged && !state.stopped; showConnectionError('');
     $('connection-label').textContent = demo ? 'Demo' : 'Desktop connected';
-    const providerSig = [...state.providers.values()].map(p => [p.id, p.display_name, p.short_name, p.direction, p.accent].join('\u0001')).join('|');
+    const providerSig = [...state.providers.values()].map(p => [p.id, p.display_name, p.short_name, p.direction, p.accent, p.paginates_live].join('\u0001')).join('|');
     const signature = providerSig + '\n' + [...state.chats.values()].map(chat => [chat.app, chat.session_id, chat.live, chat.status, chat.title, chat.cwd, chat.project_id, chat.entrypoint, chat.last_activity_at, chat.last_contact_at].join('\u0001')).join('\n')
       + `\n${state.catalogCursor}\n${state.catalogWarnings.join('\n')}`;
     if (signature === state.catalogSignature) return;

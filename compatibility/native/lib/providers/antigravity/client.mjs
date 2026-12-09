@@ -3,6 +3,7 @@
 import http from 'node:http';
 import { execFile } from 'node:child_process';
 import { beforeWrite, isCancelledError, remainingMs, stopError, throwIfStopped } from '../../call-time.mjs';
+import { scrubChildEnv } from '../../child-env.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../../node-debug.mjs';
 import { failure } from '../../outcome.mjs';
 import { sanitizeSingleLine } from '../../peer-framing.mjs';
@@ -366,11 +367,9 @@ export async function sendAntigravityMessageDirect({
   const argv = [...resolved.prefixArgs, 'send-message', `--title=${safeTitle}`, validId, text];
   validateAntigravityMessageArgs(text, { platform: process.platform, command: resolved.command, args: argv });
 
-  const childEnv = { ...env };
+  const childEnv = scrubChildEnv(env);
   childEnv.ANTIGRAVITY_LS_ADDRESS = parsedAddr.address;
   childEnv.ANTIGRAVITY_CSRF_TOKEN = token;
-  delete childEnv.ANTIGRAVITY_CONVERSATION_ID;
-  delete childEnv.ANTIGRAVITY_PROJECT_ID;
 
   beforeWrite(signal);
 

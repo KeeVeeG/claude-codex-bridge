@@ -55,6 +55,7 @@ export function panelProviderDescriptors({ publicOnly = false } = {}) {
       short_name: provider.panel.shortName,
       direction: provider.direction,
       accent: provider.panel.accent,
+      ...(provider.panel.paginatesLive ? { paginates_live: true } : {}),
     };
     if (publicOnly) return base;
     return {
