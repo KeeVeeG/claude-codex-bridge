@@ -1010,3 +1010,64 @@ test('releaseOwnCwd releases Windows plugin directory lock so an atomic rename s
   assert.equal(fs.existsSync(pluginDir), false);
   child.stdin.end();
 });
+
+test('Antigravity host coalesces concurrent /list requests into one LS RPC and keeps surviving waiters alive on caller abort', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = `csrf-coalesce-${crypto.randomUUID()}`;
+  let listCalls = 0;
+  let releaseList;
+  const listGate = new Promise(resolve => { releaseList = resolve; });
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', async () => {
+      if (req.url === '/product.v1.ConversationService/ListConversations') {
+        listCalls++;
+        await listGate;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          conversations: [
+            { conversationId: 'ag-c1', annotations: { title: 'C1' }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-09T12:00:00Z' } },
+            { conversationId: 'ag-c2', annotations: { title: 'C2' }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-09T11:00:00Z' } },
+            { conversationId: 'ag-c3', annotations: { title: 'C3' }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-09T10:00:00Z' } },
+          ],
+        }));
+        return;
+      }
+      res.writeHead(404).end('{}');
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const lsAddress = `127.0.0.1:${server.address().port}`;
+
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress,
+    csrfToken,
+    binary: { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] },
+  });
+  t.after(() => host.close());
+
+  const abortCaller1 = new AbortController();
+  const p1 = listAntigravityConversations({ stateDir: fixture.stateDir, env: {}, limit: 100, signal: abortCaller1.signal });
+  const p2 = listAntigravityConversations({ stateDir: fixture.stateDir, env: {}, limit: 2 });
+  const p3 = listAntigravityConversations({ stateDir: fixture.stateDir, env: {}, limit: 100 });
+
+  // Wait until the single coalesced upstream RPC hits the mock LS.
+  const waitStart = Date.now();
+  while (listCalls < 1 && Date.now() - waitStart < 3000) await delay(15);
+  assert.equal(listCalls, 1, 'all 3 concurrent callers must coalesce onto one upstream ListConversations RPC');
+
+  // Aborting caller 1 must NOT abort the shared upstream RPC while callers 2 and 3 are still waiting.
+  abortCaller1.abort(new Error('caller 1 cancelled'));
+  await assert.rejects(p1);
+  await delay(30);
+  releaseList();
+
+  const [r2, r3] = await Promise.all([p2, p3]);
+  assert.equal(listCalls, 1, 'still only one upstream LS RPC should have executed');
+  assert.equal(r2.conversations.length, 2, 'coalesced caller with smaller limit must receive sliced result');
+  assert.equal(r3.conversations.length, 3, 'coalesced caller with larger limit must receive full result');
+});

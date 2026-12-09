@@ -32,7 +32,7 @@ export const panel = Object.freeze({
   }),
 });
 
-const PANEL_LIST_BUDGET_MS = 4000;
+const PANEL_LIST_BUDGET_MS = 12_000;
 const SAFE_ANTIGRAVITY_CATALOG_WARNINGS = new Set([
   'Some registered Antigravity hosts did not answer; the conversation list may be incomplete.',
 ]);
