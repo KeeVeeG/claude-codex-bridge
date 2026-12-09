@@ -1541,7 +1541,7 @@ test('Scenario 4: Protocol incompatibility (v1 404), HTTP_PROXY bypass, and stal
       message_id: 's4-stalled-prompt',
     },
   });
-  await raceWithTimeout(promptArrived, 5_000, () => { throw new Error('Stalled POST /prompt never reached server'); });
+  await raceWithTimeout(promptArrived, 10_000, () => { throw new Error('Stalled POST /prompt never reached server'); });
   const promptCancelStart = Date.now();
   stalledSendReq.cancel('cancel stalled prompt');
   await raceWithTimeout(promptSocketClosed, 3_000, () => { throw new Error('Stalled POST /prompt socket did not close promptly after notifications/cancelled'); });

@@ -1122,9 +1122,11 @@ function tryParseJsoncObject(raw) {
       continue;
     }
     if (ch === ',') {
+      let prev = stripped.length - 1;
+      while (prev >= 0 && (stripped[prev] === ' ' || stripped[prev] === '\t' || stripped[prev] === '\r' || stripped[prev] === '\n')) prev--;
       let j = i + 1;
       while (j < noComments.length && (noComments[j] === ' ' || noComments[j] === '\t' || noComments[j] === '\r' || noComments[j] === '\n')) j++;
-      if (noComments[j] === '}' || noComments[j] === ']') {
+      if ((noComments[j] === '}' || noComments[j] === ']') && prev >= 0 && stripped[prev] !== '{' && stripped[prev] !== '[' && stripped[prev] !== ',') {
         i++;
         continue;
       }

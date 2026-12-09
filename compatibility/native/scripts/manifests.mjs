@@ -309,7 +309,7 @@ export function antigravitySidecarConfig({ installRoot } = {}) {
 /** OpenCode v2.5+ mcp.servers["multi-agent-bridge"] entry. Never accepts secrets or template expansions. */
 export function opencodeMcpServerEntry({ mcpScriptPath, env } = {}) {
   const isLocalAbsolute = typeof mcpScriptPath === 'string' &&
-    (/^[A-Za-z]:[\\/]/.test(mcpScriptPath) || /^\/(?!\/)/.test(mcpScriptPath));
+    (/^[A-Za-z]:[\\/]/.test(mcpScriptPath) || /^\/(?![\\/])/.test(mcpScriptPath));
   if (
     typeof mcpScriptPath !== 'string' || !mcpScriptPath.trim() || mcpScriptPath.includes('${') ||
     /[\r\n\0]/.test(mcpScriptPath) || !isLocalAbsolute
