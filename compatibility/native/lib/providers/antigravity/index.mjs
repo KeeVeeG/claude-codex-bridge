@@ -217,11 +217,13 @@ export function validateSend(args) {
   return { to: { kind: 'antigravity', id: targetConversationId }, draftExtra: {} };
 }
 
-export async function deliver({ route, messageId, message, who, context, config, signal, commit = fn => fn() }) {
+export async function deliver({ route, messageId, message, who, context, config, signal, senderProvider, commit = fn => fn() }) {
   const isManual = context?.manual === true;
   const remote = !isManual && config.platform === 'darwin' && who.kind === 'codex';
-  const replyHint = !isManual && !remote && who.kind === 'codex' && who.transport === 'terminal' && config.platform === 'win32'
-    ? 'Return transport to the sender’s Codex terminal not verified.'
+  const replyHint = !isManual
+    ? (who.replyHint || (!remote && who.kind === 'codex' && who.transport === 'terminal' && config.platform === 'win32'
+        ? 'Return transport to the sender’s Codex terminal not verified.'
+        : ''))
     : '';
   const antigravityText = codexPeerContent({
     fromKind: who.kind,
@@ -254,7 +256,7 @@ export async function deliver({ route, messageId, message, who, context, config,
       stateDir: config.stateDir,
       env: config.env,
       conversationId: route.to.id,
-      title: isManual ? 'Manual bridge message from Codex' : `Bridge message from ${who.kind}`,
+      title: isManual ? 'Manual bridge message from Codex' : `Bridge message from ${senderProvider?.displayName ?? who.kind}`,
       text: antigravityText,
       signal,
       antigravity: config.antigravity,

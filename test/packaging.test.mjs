@@ -72,7 +72,9 @@ function unzipStored(buffer) {
 test('canonical Agent Plugins metadata generates the checked-in native adapters and exact runtime subtree', () => {
   const bundle = checkManifests(root);
   assert.equal(bundle.manifest.name, 'multi-agent-bridge');
+  assert.equal(bundle.manifest.version, '2.1.0');
   assert.equal(bundle.packageJson.name, 'multi-agent-bridge');
+  assert.equal(bundle.packageJson.version, '2.1.0');
   assert.equal(bundle.manifest.$schema, PLUGIN_SCHEMA);
   assert.equal(bundle.mcp.$schema, MCP_SCHEMA);
   assert.equal(bundle.files['.codex-plugin/plugin.json'].name, bundle.manifest.name);
@@ -103,7 +105,7 @@ test('manifest and catalog texts name every supported client or none', () => {
   for (const text of [face.longDescription, codex.interface.longDescription]) {
     for (const client of [/desktop apps/, /IDEs/, /terminals/]) assert.match(text, client, text);
   }
-  assert.ok(['claude-code', 'codex', 'antigravity'].every(keyword => manifest.keywords.includes(keyword)));
+  assert.ok(['claude-code', 'codex', 'antigravity', 'opencode'].every(keyword => manifest.keywords.includes(keyword)));
 });
 
 test('portable configuration rejects native-only fields, unknown schemas, and reserved environment overrides', () => {
@@ -170,14 +172,16 @@ test('release ZIPs contain exactly the native or portable allowlist and reproduc
     assert.deepEqual(fs.readFileSync(first.archives[index]), fs.readFileSync(second.archives[index]));
   }
   const native = unzipStored(fs.readFileSync(first.archives[0]));
-  assert.equal(first.entries, 63);
-  assert.equal(NATIVE_RUNTIME_FILES.length, 63);
+  assert.equal(first.entries, 69);
+  assert.equal(NATIVE_RUNTIME_FILES.length, 69);
   assert.deepEqual([...native.keys()].sort(), [...NATIVE_RUNTIME_FILES].sort());
   for (const agFile of ['docs/REFERENCE.md', 'hooks/antigravity-caller.mjs', 'lib/child-env.mjs', 'lib/node-debug.mjs',
-    'lib/peer-framing.mjs', 'lib/providers/index.mjs',
+    'lib/peer-framing.mjs', 'lib/provider-ids.mjs', 'lib/providers/index.mjs',
     'lib/providers/antigravity/binary.mjs', 'lib/providers/antigravity/caller.mjs',
     'lib/providers/antigravity/client.mjs', 'lib/providers/antigravity/host.mjs',
     'lib/providers/antigravity/index.mjs', 'lib/providers/claude/index.mjs', 'lib/providers/codex/index.mjs',
+    'lib/providers/opencode/binary.mjs', 'lib/providers/opencode/caller.mjs',
+    'lib/providers/opencode/client.mjs', 'lib/providers/opencode/index.mjs', 'lib/providers/opencode/service.mjs',
     'scripts/antigravity-host.mjs']) {
     assert.ok(native.has(agFile), `native archive must include ${agFile}`);
   }
@@ -222,10 +226,18 @@ test('Claude MCP is plugin-only and forwards nonsecret context with supported en
   for (const name of ['CLAUDE_CONFIG_DIR', 'MULTI_AGENT_BRIDGE_REGISTRY_DIR', 'CODEX_HOME',
     'MULTI_AGENT_BRIDGE_CODEX_BIN', 'MULTI_AGENT_BRIDGE_DAEMON', 'MULTI_AGENT_BRIDGE_SSH_HOST',
     'MULTI_AGENT_BRIDGE_STATE_DIR', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST',
+    'MULTI_AGENT_BRIDGE_OPENCODE_URL', 'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE',
+    'MULTI_AGENT_BRIDGE_OPENCODE_USERNAME', 'MULTI_AGENT_BRIDGE_OPENCODE_BIN',
     'CLAUDE_CODE_MESSAGING_SOCKET']) {
     assert.equal(claude.env[name], '${' + name + ':-}');
   }
   assert.doesNotMatch(JSON.stringify(claude), /TOKEN|PASSWORD|API_KEY/);
+  const codexVars = files['.codex-plugin/plugin.json'].mcpServers[PLUGIN_NAME].env_vars;
+  for (const name of ['MULTI_AGENT_BRIDGE_OPENCODE_URL', 'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE',
+    'MULTI_AGENT_BRIDGE_OPENCODE_USERNAME', 'MULTI_AGENT_BRIDGE_OPENCODE_BIN']) {
+    assert.ok(codexVars.includes(name), `Codex env_vars must include ${name}`);
+  }
+  assert.doesNotMatch(JSON.stringify(codexVars), /TOKEN|PASSWORD|API_KEY/);
 });
 
 test('publication metadata permits only bundled asset references and reviewed public links', () => {
@@ -533,6 +545,45 @@ test('the native archive installer stages an Antigravity plugin and sidecar whos
   const resolvedArgs = agServer.args.map(arg => arg.replaceAll('${PLUGIN_ROOT}', agPluginDir));
   assert.equal(
     probeInitialize(agServer.command, resolvedArgs, { cwd: directory, env: { ...env, ...agServer.env } }),
+    built.version,
+  );
+});
+
+test('the native archive installer stages an OpenCode runtime, skill, and opencode.json whose MCP starts from an unrelated cwd', t => {
+  const { directory, source } = copySource(t);
+  const built = buildPackages({ sourceRoot: source, outputDir: path.join(directory, 'output') });
+  const unpacked = path.join(directory, 'unpacked opencode café');
+  const profile = path.join(directory, 'opencode profile');
+  fs.mkdirSync(profile);
+  for (const [relative, data] of unzipStored(fs.readFileSync(built.archives[0]))) {
+    const target = path.join(unpacked, relative);
+    fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, data);
+  }
+  const env = isolatedEnv(profile);
+  const installedRun = spawnSync(process.execPath, [path.join(unpacked, 'scripts/install.mjs'), '--opencode'],
+    { cwd: directory, env, encoding: 'utf8', timeout: 15_000, windowsHide: true });
+  assert.ifError(installedRun.error);
+  assert.equal(installedRun.status, 0, installedRun.stderr);
+
+  // Deleting the unpacked source must not affect the staged OpenCode runtime.
+  fs.rmSync(unpacked, { recursive: true, force: true });
+
+  const ocConfigDir = path.join(profile, '.config', 'opencode');
+  const ocRuntimeDir = path.join(ocConfigDir, PLUGIN_NAME);
+  const ocConfig = JSON.parse(fs.readFileSync(path.join(ocConfigDir, 'opencode.json'), 'utf8'));
+  assert.equal(ocConfig.$schema, 'https://opencode.ai/config.json');
+  const ocServer = ocConfig.mcp.servers[PLUGIN_NAME];
+  assert.equal(ocServer.type, 'local');
+  assert.equal(ocServer.command[0], 'node');
+  assert.equal(ocServer.command[1], `${ocRuntimeDir.replace(/\\/g, '/')}/scripts/mcp.mjs`);
+  assert.equal(ocServer.environment.MULTI_AGENT_BRIDGE_CLIENT, 'opencode');
+  assert.equal(ocServer.environment.MULTI_AGENT_BRIDGE_INSTALL_ROOT, ocRuntimeDir);
+  assert.equal(ocServer.codemode, false);
+  assert.equal(ocServer.protocol, 'legacy');
+  assert.equal(fs.existsSync(path.join(ocConfigDir, 'skills', 'bridge', 'SKILL.md')), true);
+
+  assert.equal(
+    probeInitialize(process.execPath, ocServer.command.slice(1), { cwd: directory, env: { ...env, ...ocServer.environment } }),
     built.version,
   );
 });

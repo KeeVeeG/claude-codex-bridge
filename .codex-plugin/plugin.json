@@ -1,7 +1,7 @@
 {
   "name": "multi-agent-bridge",
-  "version": "2.0.0",
-  "description": "Asynchronous two-way MCP bridge between Claude Code, Codex, and Google Antigravity conversations.",
+  "version": "2.1.0",
+  "description": "Asynchronous two-way MCP bridge between Claude Code, Codex, Google Antigravity, and OpenCode conversations.",
   "author": {
     "name": "KeeVeeG",
     "url": "https://github.com/KeeVeeG"
@@ -13,6 +13,7 @@
     "claude-code",
     "codex",
     "antigravity",
+    "opencode",
     "mcp",
     "claude-desktop",
     "codex-desktop",
@@ -50,6 +51,10 @@
         "MULTI_AGENT_BRIDGE_SSH_HOST",
         "MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN",
         "MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST",
+        "MULTI_AGENT_BRIDGE_OPENCODE_URL",
+        "MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE",
+        "MULTI_AGENT_BRIDGE_OPENCODE_USERNAME",
+        "MULTI_AGENT_BRIDGE_OPENCODE_BIN",
         "CLAUDE_CODEX_BRIDGE_STATE_DIR",
         "CODEX_CLAUDE_BRIDGE_STATE_DIR",
         "CLAUDE_CODEX_BRIDGE_REGISTRY_DIR",
@@ -68,8 +73,8 @@
   },
   "interface": {
     "displayName": "Multi-Agent Bridge",
-    "shortDescription": "Send messages between Claude Code, Codex, and Google Antigravity.",
-    "longDescription": "Find conversations and send text between Claude Code, Codex, and Google Antigravity (App, IDE, and CLI). Works across desktop apps, IDEs, and terminals in any combination. Any peer can start a conversation or reply. Windows uses native local transports; macOS reaches local Claude and Antigravity directly and Codex through a configured SSH host.",
+    "shortDescription": "Send messages between Claude Code, Codex, Google Antigravity, and OpenCode.",
+    "longDescription": "Find conversations and send text between Claude Code, Codex, Google Antigravity (App, IDE, and CLI), and OpenCode (v2+). Works across desktop apps, IDEs, and terminals in any combination. Any peer can start a conversation or reply. Windows uses native local transports; macOS reaches local Claude, Antigravity, and OpenCode directly and Codex through a configured SSH host.",
     "developerName": "KeeVeeG",
     "category": "Productivity",
     "capabilities": [
@@ -85,7 +90,7 @@
     "logo": "./assets/bridge.svg",
     "logoDark": "./assets/bridge-dark.svg",
     "defaultPrompt": [
-      "Find the Claude Code or Antigravity conversation I name and send it my message.",
+      "Find the Claude Code, Antigravity, or OpenCode conversation I name and send it my message.",
       "Reply to the peer conversation that sent me this bridge message.",
       "Open the conversation panel to search peer conversations, read exchanged messages, and send manually.",
       "Check the bridge status and recent outgoing deliveries."

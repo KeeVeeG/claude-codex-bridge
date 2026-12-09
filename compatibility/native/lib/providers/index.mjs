@@ -1,13 +1,15 @@
-// Central provider registry for Claude Code, Codex, and Antigravity.
+// Central provider registry for Claude Code, Codex, Antigravity, and OpenCode.
 
 import { claudeProvider } from './claude/index.mjs';
 import { codexProvider } from './codex/index.mjs';
 import { antigravityProvider } from './antigravity/index.mjs';
+import { opencodeProvider } from './opencode/index.mjs';
 
 export const PROVIDERS = Object.freeze(Object.assign(Object.create(null), {
   claude: claudeProvider,
   codex: codexProvider,
   antigravity: antigravityProvider,
+  opencode: opencodeProvider,
 }));
 
 export const PROVIDER_IDS = Object.freeze(Object.keys(PROVIDERS));
@@ -66,4 +68,4 @@ export function panelProviderDescriptors({ publicOnly = false } = {}) {
   });
 }
 
-export { claudeProvider, codexProvider, antigravityProvider };
+export { claudeProvider, codexProvider, antigravityProvider, opencodeProvider };

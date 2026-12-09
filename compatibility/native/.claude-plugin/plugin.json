@@ -1,7 +1,7 @@
 {
   "name": "multi-agent-bridge",
-  "version": "2.0.0",
-  "description": "Asynchronous two-way MCP bridge between Claude Code, Codex, and Google Antigravity conversations.",
+  "version": "2.1.0",
+  "description": "Asynchronous two-way MCP bridge between Claude Code, Codex, Google Antigravity, and OpenCode conversations.",
   "author": {
     "name": "KeeVeeG",
     "url": "https://github.com/KeeVeeG"
@@ -13,6 +13,7 @@
     "claude-code",
     "codex",
     "antigravity",
+    "opencode",
     "mcp",
     "claude-desktop",
     "codex-desktop",
@@ -33,7 +34,7 @@
       "command": "node",
       "args": [
         "${CLAUDE_PLUGIN_ROOT}/scripts/mcp.mjs",
-        "--plugin-version=2.0.0"
+        "--plugin-version=2.1.0"
       ],
       "env": {
         "CLAUDE_CODE_MESSAGING_SOCKET": "${CLAUDE_CODE_MESSAGING_SOCKET:-}",
@@ -45,7 +46,11 @@
         "CODEX_HOME": "${CODEX_HOME:-}",
         "MULTI_AGENT_BRIDGE_SSH_HOST": "${MULTI_AGENT_BRIDGE_SSH_HOST:-}",
         "MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN": "${MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN:-}",
-        "MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST": "${MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST:-}"
+        "MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST": "${MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST:-}",
+        "MULTI_AGENT_BRIDGE_OPENCODE_URL": "${MULTI_AGENT_BRIDGE_OPENCODE_URL:-}",
+        "MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE": "${MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE:-}",
+        "MULTI_AGENT_BRIDGE_OPENCODE_USERNAME": "${MULTI_AGENT_BRIDGE_OPENCODE_USERNAME:-}",
+        "MULTI_AGENT_BRIDGE_OPENCODE_BIN": "${MULTI_AGENT_BRIDGE_OPENCODE_BIN:-}"
       }
     }
   },

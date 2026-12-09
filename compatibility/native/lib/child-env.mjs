@@ -2,18 +2,20 @@ import path from 'node:path';
 
 export const WIN32_DRIVE_ABS = /^[A-Za-z]:\\/;
 
-const ANTIGRAVITY_SECRET_ENV_KEYS = new Set([
+const SECRET_CHILD_ENV_KEYS = new Set([
   'ANTIGRAVITY_CSRF_TOKEN',
   'ANTIGRAVITY_LS_ADDRESS',
   'ANTIGRAVITY_CONVERSATION_ID',
   'ANTIGRAVITY_PROJECT_ID',
+  'OPENCODE_SERVER_PASSWORD',
+  'MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD',
 ]);
 
-/** Remove Antigravity runtime credentials/identifiers before spawning unrelated child processes. */
+/** Remove runtime credentials/identifiers before spawning unrelated child processes. */
 export function scrubChildEnv(env = process.env) {
   const copy = {};
   for (const key of Object.keys(env || {})) {
-    if (!ANTIGRAVITY_SECRET_ENV_KEYS.has(key.toUpperCase())) {
+    if (!SECRET_CHILD_ENV_KEYS.has(key.toUpperCase())) {
       copy[key] = env[key];
     }
   }

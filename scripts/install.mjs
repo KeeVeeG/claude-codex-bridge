@@ -14,8 +14,10 @@ import { waitForSharingRetry } from '../lib/state-files.mjs';
 import { pinnedPowerShellPath, scrubChildEnv } from '../lib/child-env.mjs';
 import { resolveCodexExecutable } from '../lib/providers/codex/binary.mjs';
 import { codexHome } from '../lib/providers/codex/settings.mjs';
+import { resolveOpenCodeConfigDir } from '../lib/providers/opencode/binary.mjs';
+import { resolveOpenCodeStateDir, validateLoopbackUrl } from '../lib/providers/opencode/service.mjs';
 import { PLUGIN_NAME, COMMON_RUNTIME_FILES, NATIVE_RUNTIME_FILES, checkManifests, compatibilityFiles,
-  antigravityPluginFiles, antigravitySidecarConfig, runtimePackageJson } from './manifests.mjs';
+  antigravityPluginFiles, antigravitySidecarConfig, opencodeMcpServerEntry, runtimePackageJson } from './manifests.mjs';
 
 export { PLUGIN_NAME };
 const CLAUDE_MARKETPLACE = 'multi-agent-local';
@@ -57,6 +59,11 @@ const antigravityCopiedFiles = COMMON_RUNTIME_FILES.filter(relative => ![
   '.codex-plugin/plugin.json', '.claude-plugin/plugin.json', 'package.json', 'hooks/hooks.json', 'hooks/receive.js', 'README.md',
 ].includes(relative));
 const antigravityRuntimeFiles = ['plugin.json', 'mcp_config.json', 'hooks.json', 'config/plugin-source.json', 'config/mcp-source.json', 'package.json', 'README.md', ...antigravityCopiedFiles];
+const OPENCODE_SCHEMA = 'https://opencode.ai/config.json';
+const opencodeCopiedFiles = COMMON_RUNTIME_FILES.filter(relative => ![
+  '.codex-plugin/plugin.json', '.claude-plugin/plugin.json', 'package.json', 'hooks/hooks.json', 'hooks/receive.js',
+].includes(relative));
+const opencodeRuntimeFiles = ['config/plugin-source.json', 'config/mcp-source.json', 'package.json', ...opencodeCopiedFiles];
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const jsonText = value => `${JSON.stringify(value, null, 2)}\n`;
 const timestamp = () => new Date().toISOString().replace(/[-:.TZ]/g, '');
@@ -189,6 +196,62 @@ function pruneAntigravityBackups(prepared, homeDir) {
     namedBackup(entry.name)).map(entry => path.join(configDir, entry.name)).sort().reverse();
   const owned = backups.filter(prepared.antigravityUnchangedStage);
   const keep = owned.includes(prepared.antigravityBackupDirectory) ? prepared.antigravityBackupDirectory : owned[0];
+  for (const file of owned.filter(candidate => candidate !== keep)) fs.rmSync(file, { recursive: true });
+}
+function opencodeConfigDir(homeDir, env = process.env) {
+  return path.resolve(resolveOpenCodeConfigDir(env, { homeDir }) || path.join(homeDir, '.config', 'opencode'));
+}
+function opencodeStateDir(homeDir, env = process.env) {
+  return path.resolve(resolveOpenCodeStateDir(env, { homeDir }) || path.join(homeDir, '.local', 'state', 'opencode'));
+}
+function refuseOpenCodeConfigLinks(homeDir, configDir, env = process.env) {
+  const defaultDotConfig = path.resolve(homeDir, '.config');
+  if (contained(defaultDotConfig, configDir)) refuseLink(defaultDotConfig);
+  const xdgConfig = env?.XDG_CONFIG_HOME;
+  if (typeof xdgConfig === 'string' && xdgConfig.trim()) {
+    const resolvedXdg = path.resolve(xdgConfig.trim());
+    if (contained(resolvedXdg, configDir)) refuseLink(resolvedXdg);
+  }
+  refuseLink(configDir);
+}
+function hasOpenCodeInstallation(homeDir, env = process.env) {
+  const configDir = opencodeConfigDir(homeDir, env);
+  try { if (fs.lstatSync(configDir).isDirectory()) return true; }
+  catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error; }
+  const servicePath = path.join(opencodeStateDir(homeDir, env), 'service.json');
+  try { return fs.lstatSync(servicePath).isFile(); }
+  catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return false; throw error; }
+}
+function opencodeStageKind(directory) {
+  const allowed = new Set([...opencodeRuntimeFiles, stageMarker]);
+  try {
+    if (!closedRegularTree(directory, allowed)) return null;
+    const read = name => readJson(path.join(directory, name));
+    const sourceManifest = read('config/plugin-source.json'), sourceMcp = read('config/mcp-source.json'), pkg = read('package.json');
+    if (sourceManifest.name !== PLUGIN_NAME || pkg.name !== PLUGIN_NAME || pkg.version !== sourceManifest.version ||
+        sourceMcp?.mcpServers?.[PLUGIN_NAME]?.command !== 'node') return null;
+    return readRawIfPresent(path.join(directory, stageMarker)) === markerText ? 'owned' : null;
+  } catch { return null; }
+}
+function opencodeStageComparator(directory) {
+  const expected = [...opencodeRuntimeFiles, stageMarker].map(name => [name, fs.readFileSync(path.join(directory, name))]);
+  return candidate => {
+    if (opencodeStageKind(candidate) !== 'owned') return false;
+    try {
+      return expected.every(([name, bytes]) => {
+        const file = path.join(candidate, name);
+        return fs.statSync(file).size === bytes.length && fs.readFileSync(file).equals(bytes);
+      });
+    } catch { return false; }
+  };
+}
+function pruneOpenCodeBackups(prepared, homeDir, env) {
+  const configDir = prepared.opencodeConfigDir ?? opencodeConfigDir(homeDir, env);
+  refuseOpenCodeConfigLinks(homeDir, configDir, env);
+  const backups = fs.readdirSync(configDir, { withFileTypes: true }).filter(entry => entry.isDirectory() && !entry.isSymbolicLink() &&
+    namedBackup(entry.name)).map(entry => path.join(configDir, entry.name)).sort().reverse();
+  const owned = backups.filter(prepared.opencodeUnchangedStage);
+  const keep = owned.includes(prepared.opencodeBackupDirectory) ? prepared.opencodeBackupDirectory : owned[0];
   for (const file of owned.filter(candidate => candidate !== keep)) fs.rmSync(file, { recursive: true });
 }
 // Only identical output may be destroyed. Previous software, differently configured stages, and edits
@@ -904,6 +967,330 @@ function combineRollbackErrors(failures) {
   if (failures.length > 1) throw new Error(failures.map(error => error.message).join(' '));
 }
 
+function removeInstallerBackupDirIfEmpty(backupDir) {
+  if (!fs.existsSync(backupDir)) return;
+  refuseLink(backupDir);
+  if (!fs.lstatSync(backupDir).isDirectory()) return;
+  const entries = fs.readdirSync(backupDir, { withFileTypes: true });
+  if (entries.length === 0) {
+    fs.rmdirSync(backupDir);
+  } else if (entries.length === 1 && entries[0].name === stageMarker &&
+      entries[0].isFile() && !entries[0].isSymbolicLink()) {
+    const backupMarkerPath = path.join(backupDir, stageMarker);
+    refuseLink(backupMarkerPath);
+    if (readRawIfPresent(backupMarkerPath) === markerText) {
+      fs.unlinkSync(backupMarkerPath);
+      fs.rmdirSync(backupDir);
+    }
+  }
+}
+
+function wrapOpenCodeLockError(error, targetPath) {
+  if (process.platform === 'win32' && ['EBUSY', 'EPERM', 'EACCES'].includes(error?.code)) {
+    return new Error(`Could not replace ${targetPath} because it is in use (${error.code}). Fully quit OpenCode (TUI, Desktop, Web, and ACP), run \`opencode service stop\` (or stop any running bridge MCP server), then retry.`);
+  }
+  return error;
+}
+
+function opencodeManualSnippet(serverEntry) {
+  return jsonText({ mcp: { servers: { [PLUGIN_NAME]: serverEntry } } }).trimEnd();
+}
+
+function planOpenCodeConfig({ configDir, serverEntry }) {
+  const jsonPath = path.join(configDir, 'opencode.json');
+  const jsoncPath = path.join(configDir, 'opencode.jsonc');
+  refuseLink(jsonPath);
+  refuseLink(jsoncPath);
+  const jsonRaw = readRawIfPresent(jsonPath);
+  const jsoncRaw = jsonRaw === null ? readRawIfPresent(jsoncPath) : null;
+
+  if (jsonRaw === null && jsoncRaw === null) {
+    const nextDoc = {
+      $schema: OPENCODE_SCHEMA,
+      mcp: { servers: { [PLUGIN_NAME]: serverEntry } },
+    };
+    return {
+      mode: 'write',
+      configPath: jsonPath,
+      priorRaw: null,
+      nextDoc,
+      nextText: jsonText(nextDoc),
+      manualSnippet: null,
+    };
+  }
+
+  const isJsonc = jsonRaw === null;
+  const targetPath = isJsonc ? jsoncPath : jsonPath;
+  const raw = isJsonc ? jsoncRaw : jsonRaw;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+  } catch (error) {
+    if (isJsonc) {
+      return {
+        mode: 'skip-jsonc',
+        configPath: jsoncPath,
+        priorRaw: raw,
+        nextDoc: null,
+        nextText: null,
+        manualSnippet: opencodeManualSnippet(serverEntry),
+      };
+    }
+    throw new Error(`Cannot read valid JSON from ${jsonPath}: ${error.message}. No OpenCode configuration changes were made.`);
+  }
+
+  if (!object(parsed)) {
+    throw new Error(`OpenCode configuration ${targetPath} must contain a JSON object. No changes were made.`);
+  }
+  if (parsed.mcp !== undefined && !object(parsed.mcp)) {
+    throw new Error(`OpenCode configuration ${targetPath} field "mcp" must be a JSON object. No changes were made.`);
+  }
+  if (parsed.mcp?.servers !== undefined && !object(parsed.mcp.servers)) {
+    throw new Error(`OpenCode configuration ${targetPath} field "mcp.servers" must be a JSON object. No changes were made.`);
+  }
+
+  const nextDoc = structuredClone(parsed);
+  const mcp = { ...(nextDoc.mcp ?? {}) };
+  const servers = { ...(mcp.servers ?? {}) };
+  // Migrate any legacy flat v1 mcp["multi-agent-bridge"] entry to v2 mcp.servers["multi-agent-bridge"]
+  // while preserving all other v1 flat mcp.<other> and v2 mcp.servers.<other> entries.
+  if (Object.hasOwn(mcp, PLUGIN_NAME)) delete mcp[PLUGIN_NAME];
+  servers[PLUGIN_NAME] = serverEntry;
+  mcp.servers = servers;
+  nextDoc.mcp = mcp;
+
+  return {
+    mode: 'write',
+    configPath: targetPath,
+    priorRaw: raw,
+    nextDoc,
+    nextText: jsonText(nextDoc),
+    manualSnippet: null,
+  };
+}
+
+function validateBridgeSkillFrontmatter(text) {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
+  if (!match || !/^name:\s*bridge\s*$/m.test(match[1]) || !/^description:\s*\S/m.test(match[1])) {
+    throw new Error('skills/bridge/SKILL.md must have valid frontmatter with name: bridge and description.');
+  }
+}
+
+function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build }) {
+  const configDir = opencodeConfigDir(homeDir, env);
+  const ocDestination = path.join(configDir, PLUGIN_NAME);
+  const skillsDir = path.join(configDir, 'skills');
+  const bridgeSkillDir = path.join(skillsDir, 'bridge');
+  const skillPath = path.join(bridgeSkillDir, 'SKILL.md');
+  const skillBackupDir = path.join(bridgeSkillDir, backupFolder);
+  const configBackupDir = path.join(configDir, backupFolder);
+
+  refuseOpenCodeConfigLinks(homeDir, configDir, env);
+  for (const target of [ocDestination, skillsDir, bridgeSkillDir, skillPath, skillBackupDir, configBackupDir]) refuseLink(target);
+
+  try {
+    const stat = fs.lstatSync(configDir);
+    if (!stat.isDirectory()) throw new Error(`OpenCode configuration path is not a directory: ${configDir}`);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+
+  const ocManifest = { ...bundle.manifest, version: bundle.manifest.version.split('+')[0] };
+  const ocPortableMcp = structuredClone(bundle.mcp);
+  ocPortableMcp.mcpServers[PLUGIN_NAME].env = {
+    ...baseEnv,
+    MULTI_AGENT_BRIDGE_INSTALL_ROOT: ocDestination,
+    MULTI_AGENT_BRIDGE_CLIENT: 'opencode',
+  };
+  const serverEntry = opencodeMcpServerEntry({
+    mcpScriptPath: path.join(ocDestination, 'scripts', 'mcp.mjs'),
+    env: ocPortableMcp.mcpServers[PLUGIN_NAME].env,
+  });
+
+  // Validate existing opencode.json / opencode.jsonc before modifying any files.
+  planOpenCodeConfig({ configDir, serverEntry });
+
+  const sources = opencodeCopiedFiles.map(relative => ({ relative, filename: checkedSource(root, relative) }));
+  const skillSource = checkedSource(root, 'skills/bridge/SKILL.md');
+  const skillContent = fs.readFileSync(skillSource, 'utf8');
+  validateBridgeSkillFrontmatter(skillContent);
+
+  const configDirExisted = fs.existsSync(configDir);
+  const skillsDirExisted = fs.existsSync(skillsDir);
+  const bridgeSkillDirExisted = fs.existsSync(bridgeSkillDir);
+  const skillBackupDirExisted = fs.existsSync(skillBackupDir);
+  const configBackupDirExisted = fs.existsSync(configBackupDir);
+  const priorSkill = readRawIfPresent(skillPath);
+
+  fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  if (!contained(configDir, ocDestination) || samePath(ocDestination, root) || (fs.existsSync(ocDestination) && contained(fs.realpathSync(ocDestination), root))) {
+    throw new Error('The OpenCode staging destination must be separate from the source repository.');
+  }
+
+  const names = fs.readdirSync(configDir), stagePrefix = `.${PLUGIN_NAME}.stage-`;
+  const pendingStamps = new Set(names.filter(name => name.startsWith(stagePrefix) && backupSuffix.test(name.slice(stagePrefix.length)))
+    .map(name => name.slice(stagePrefix.length, stagePrefix.length + 17)));
+  const predecessor = names.filter(name => namedBackup(name) && pendingStamps.has(name.slice(`.${PLUGIN_NAME}.backup-`.length).slice(0, 17)))
+    .sort().reverse().map(name => path.join(configDir, name)).find(file => opencodeStageKind(file));
+  if (fs.existsSync(ocDestination)) {
+    if (!opencodeStageKind(ocDestination)) throw new Error('The OpenCode staging destination belongs to another directory or is not a verified installer stage. Preserve it elsewhere before installing.');
+    if (predecessor) throw new Error(`An earlier OpenCode update stopped during its rollback: the stage installed before it remains in ${predecessor}. Move ${ocDestination} aside and restore ${predecessor} before retrying.`);
+  } else if (predecessor) throw new Error(`The installed OpenCode stage is missing, but its backup ${predecessor} remains. Inspect the backups and move the intended predecessor back to ${ocDestination} before retrying.`);
+
+  const ocTemporary = path.join(configDir, `.${PLUGIN_NAME}.stage-${build}-${randomUUID()}`);
+  if (!contained(configDir, ocTemporary)) throw new Error('Invalid OpenCode staging path.');
+  let ocBackupDirectory = null, opencodeUnchangedStage, preserveTemporary = false;
+  try {
+    fs.mkdirSync(ocTemporary, { mode: 0o700 });
+    restrictDirectory(ocTemporary);
+    fs.writeFileSync(path.join(ocTemporary, stageMarker), markerText, { flag: 'wx', mode: 0o600 });
+    for (const { relative, filename } of sources) {
+      const target = path.join(ocTemporary, relative);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.copyFileSync(filename, target, fs.constants.COPYFILE_EXCL);
+    }
+    const stagedFiles = {
+      'config/plugin-source.json': ocManifest,
+      'config/mcp-source.json': ocPortableMcp,
+      'package.json': { ...runtimePackageJson(bundle.packageJson), version: ocManifest.version },
+    };
+    for (const [relative, content] of Object.entries(stagedFiles)) {
+      const target = path.join(ocTemporary, relative);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, jsonText(content));
+    }
+    opencodeUnchangedStage = opencodeStageComparator(ocTemporary);
+    if (fs.existsSync(ocDestination)) {
+      if (!opencodeStageKind(ocDestination)) throw new Error('The OpenCode staging destination changed before replacement.');
+      ocBackupDirectory = path.join(configDir, `.${PLUGIN_NAME}.backup-${build}-${randomUUID()}`);
+      if (!contained(configDir, ocBackupDirectory)) throw new Error('Invalid OpenCode staging backup path.');
+      try {
+        renameDirectoryWithRetry(ocDestination, ocBackupDirectory);
+      } catch (error) {
+        throw wrapOpenCodeLockError(error, ocDestination);
+      }
+    }
+    try { renameDirectoryWithRetry(ocTemporary, ocDestination); } catch (error) {
+      const wrapped = wrapOpenCodeLockError(error, ocDestination);
+      if (ocBackupDirectory) {
+        try {
+          if (fs.existsSync(ocDestination)) throw new Error('the OpenCode installed path is occupied');
+          renameDirectoryWithRetry(ocBackupDirectory, ocDestination);
+        } catch (restoreError) {
+          preserveTemporary = true;
+          throw new Error(`${wrapped.message} Rollback could not finish (${restoreError.message}). Inspect ${ocDestination} and its preserved predecessor ${ocBackupDirectory} before retrying.`);
+        }
+      }
+      throw wrapped;
+    }
+  } finally {
+    if (!preserveTemporary && fs.existsSync(ocTemporary)) {
+      const resolved = fs.realpathSync(ocTemporary);
+      if (!contained(fs.realpathSync(configDir), resolved) || path.basename(ocTemporary).indexOf(`.${PLUGIN_NAME}.stage-`) !== 0) {
+        throw new Error('Refusing cleanup outside the OpenCode staging directory.');
+      }
+      fs.rmSync(ocTemporary, { recursive: true, force: true });
+    }
+  }
+
+  let skillBackup = null, skillPublished = false;
+  let configPath = null, configBackup = null, configPublished = false;
+  let priorConfigRaw = null, writtenConfigText = null;
+  let configSkippedPath = null, manualConfigSnippet = null;
+
+  const undoOcStage = () => {
+    if (!opencodeUnchangedStage(ocDestination)) throw new Error('The installed OpenCode stage changed; it was not overwritten during rollback.');
+    try { renameDirectoryWithRetry(ocDestination, ocTemporary); } catch (error) { throw wrapOpenCodeLockError(error, ocDestination); }
+    try { if (ocBackupDirectory) renameDirectoryWithRetry(ocBackupDirectory, ocDestination); } catch (e) { renameDirectoryWithRetry(ocTemporary, ocDestination); throw e; }
+    fs.rmSync(ocTemporary, { recursive: true });
+    if (!configDirExisted) {
+      try { fs.rmdirSync(configDir); } catch { /* Leave non-empty or lock-holding directory alone. */ }
+    }
+  };
+  const undoSkill = () => {
+    if (skillPublished) {
+      refuseLink(skillPath);
+      const current = readRawIfPresent(skillPath);
+      if (current !== priorSkill) {
+        if (current === skillContent) {
+          if (priorSkill === null) fs.unlinkSync(skillPath);
+          else writeTextAtomic(skillPath, priorSkill, { expectedPrevious: current, label: 'OpenCode bridge skill', saveBackup: false });
+        } else if (current === null) {
+          if (priorSkill !== null) throw new Error('The prior OpenCode bridge skill was removed externally and could not be restored.');
+        } else {
+          throw new Error('The OpenCode bridge skill changed externally and was preserved.');
+        }
+      }
+    }
+    if (!skillBackupDirExisted && skillBackup === null) removeInstallerBackupDirIfEmpty(skillBackupDir);
+    if (!bridgeSkillDirExisted) { try { fs.rmdirSync(bridgeSkillDir); } catch {} }
+    if (!skillsDirExisted) { try { fs.rmdirSync(skillsDir); } catch {} }
+  };
+  const undoConfig = () => {
+    if (configPublished && configPath) {
+      refuseLink(configPath);
+      const current = readRawIfPresent(configPath);
+      if (current !== priorConfigRaw) {
+        if (current === writtenConfigText) {
+          if (priorConfigRaw === null) fs.unlinkSync(configPath);
+          else writeTextAtomic(configPath, priorConfigRaw, { expectedPrevious: current, label: 'OpenCode configuration', saveBackup: false });
+        } else if (current === null) {
+          if (priorConfigRaw !== null) throw new Error('The prior OpenCode configuration was removed externally and could not be restored.');
+        } else {
+          throw new Error('The OpenCode configuration changed externally and was preserved.');
+        }
+      }
+    }
+    if (!configBackupDirExisted && configBackup === null) removeInstallerBackupDirIfEmpty(configBackupDir);
+  };
+  const undo = () => {
+    const failures = [];
+    for (const step of [undoConfig, undoSkill, undoOcStage]) { try { step(); } catch (error) { failures.push(error); } }
+    combineRollbackErrors(failures);
+  };
+
+  try {
+    skillBackup = writeTextAtomic(skillPath, skillContent, {
+      expectedPrevious: priorSkill,
+      label: 'OpenCode bridge skill',
+      onPublished: () => { skillPublished = true; },
+    });
+    const liveConfig = planOpenCodeConfig({ configDir, serverEntry });
+    if (liveConfig.mode === 'write') {
+      configPath = liveConfig.configPath;
+      priorConfigRaw = liveConfig.priorRaw;
+      writtenConfigText = liveConfig.nextText;
+      configBackup = writeTextAtomic(configPath, writtenConfigText, {
+        expectedPrevious: priorConfigRaw,
+        label: 'OpenCode configuration',
+        onPublished: () => { configPublished = true; },
+      });
+    } else {
+      configSkippedPath = liveConfig.configPath;
+      manualConfigSnippet = liveConfig.manualSnippet;
+    }
+  } catch (error) {
+    try { undo(); } catch (rollbackError) {
+      throw new Error(`${error.message} Rollback could not finish. Inspect ${ocDestination}${ocBackupDirectory ? ` and its preserved predecessor ${ocBackupDirectory}` : ''}, ${skillPath}, and ${configPath ?? path.join(configDir, 'opencode.json')} before retrying. ${rollbackError.message}`);
+    }
+    throw error;
+  }
+
+  return {
+    configDir,
+    destination: ocDestination,
+    backupDirectory: ocBackupDirectory,
+    skillPath,
+    skillBackup,
+    configPath,
+    configBackup,
+    configSkippedPath,
+    manualConfigSnippet,
+    unchangedStage: opencodeUnchangedStage,
+    undo,
+  };
+}
+
 function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, build }) {
   const geminiDir = path.resolve(homeDir, '.gemini');
   const configDir = antigravityConfigDir(homeDir);
@@ -1118,11 +1505,25 @@ function resolveInstallEnv({ bundle, homeDir, env, log = () => {} }) {
   const stateDir = path.resolve(defaultStateDir({ homeDir, env: { ...sourceConfig, ...env }, log }));
   const baseEnv = { ...sourceConfig, MULTI_AGENT_BRIDGE_STATE_DIR: stateDir };
   if (sshAlias !== undefined) baseEnv.MULTI_AGENT_BRIDGE_SSH_HOST = sshAlias;
-  for (const key of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'MULTI_AGENT_BRIDGE_REGISTRY_DIR', 'MULTI_AGENT_BRIDGE_CODEX_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN']) {
+  for (const key of [
+    'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'MULTI_AGENT_BRIDGE_REGISTRY_DIR',
+    'MULTI_AGENT_BRIDGE_CODEX_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN',
+    'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE', 'MULTI_AGENT_BRIDGE_OPENCODE_BIN',
+  ]) {
     if (env[key]) baseEnv[key] = path.resolve(env[key]);
   }
   if (env.MULTI_AGENT_BRIDGE_DAEMON === 'off') baseEnv.MULTI_AGENT_BRIDGE_DAEMON = 'off';
   if (env.MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST === 'off') baseEnv.MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST = 'off';
+  if (env.MULTI_AGENT_BRIDGE_OPENCODE_URL !== undefined && env.MULTI_AGENT_BRIDGE_OPENCODE_URL !== '') {
+    baseEnv.MULTI_AGENT_BRIDGE_OPENCODE_URL = validateLoopbackUrl(env.MULTI_AGENT_BRIDGE_OPENCODE_URL);
+  }
+  if (env.MULTI_AGENT_BRIDGE_OPENCODE_USERNAME !== undefined && env.MULTI_AGENT_BRIDGE_OPENCODE_USERNAME !== '') {
+    const user = env.MULTI_AGENT_BRIDGE_OPENCODE_USERNAME;
+    if (typeof user !== 'string' || !user.trim() || /[:\r\n\0]/.test(user) || user.includes('${')) {
+      throw new Error('Invalid MULTI_AGENT_BRIDGE_OPENCODE_USERNAME value.');
+    }
+    baseEnv.MULTI_AGENT_BRIDGE_OPENCODE_USERNAME = user;
+  }
   if (stateDir.includes('${') || Object.values(baseEnv).some(value => typeof value !== 'string' || value.includes('${'))) {
     throw new Error('Invalid local MCP environment: only supported nonsecret bridge configuration may be supplied as literals.');
   }
@@ -1130,9 +1531,9 @@ function resolveInstallEnv({ bundle, homeDir, env, log = () => {} }) {
 }
 
 /** Prepare local files only. This function never runs an application command. */
-export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.homedir(), env = process.env, codex = true, claude = true, antigravity = false, log = console.log } = {}) {
+export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.homedir(), env = process.env, codex = true, claude = true, antigravity = false, opencode = false, log = console.log } = {}) {
   checkEnvironment(env);
-  if (!codex && !claude && !antigravity) throw new Error('Select Claude, Codex, Antigravity, or --all.');
+  if (!codex && !claude && !antigravity && !opencode) throw new Error('Select Claude, Codex, Antigravity, OpenCode, or --all.');
   const root = fs.realpathSync(sourceRoot);
   const bundle = checkManifests(root, { checkNative: false, allowConfiguredSource: true });
   const { stateDir, baseEnv } = resolveInstallEnv({ bundle, homeDir, env, log });
@@ -1318,8 +1719,27 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
     }
   }
 
+  let ocPrepared = null;
+  if (opencode) {
+    try {
+      ocPrepared = prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build });
+    } catch (error) {
+      const rollbackFailures = [];
+      if (agPrepared) { try { agPrepared.undo(); } catch (rollbackError) { rollbackFailures.push(rollbackError); } }
+      if (hasPrimary) { try { undoPrimary(); } catch (rollbackError) { rollbackFailures.push(rollbackError); } }
+      if (rollbackFailures.length) {
+        const parts = [];
+        if (destination) parts.push(`${destination}${backupDirectory ? ` and its preserved predecessor ${backupDirectory}` : ''}`);
+        if (agPrepared) parts.push(`${agPrepared.destination}${agPrepared.backupDirectory ? ` and its preserved predecessor ${agPrepared.backupDirectory}` : ''}`);
+        throw new Error(`${error.message} Rollback could not finish. Inspect ${parts.join(', ')} before retrying. ${rollbackFailures.map(e => e.message).join(' ')}`);
+      }
+      throw error;
+    }
+  }
+
   const undo = whileVacant => {
     const failures = [];
+    if (ocPrepared) { try { ocPrepared.undo(); } catch (error) { failures.push(error); } }
     if (agPrepared) { try { agPrepared.undo(); } catch (error) { failures.push(error); } }
     if (hasPrimary) { try { undoPrimary(whileVacant); } catch (error) { failures.push(error); } }
     combineRollbackErrors(failures);
@@ -1337,12 +1757,23 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
     codex,
     claude,
     antigravity,
+    opencode,
     unchangedStage,
     antigravityDestination: agPrepared?.destination ?? null,
     antigravityBackupDirectory: agPrepared?.backupDirectory ?? null,
     antigravitySidecarPath: agPrepared?.sidecarPath ?? null,
     antigravitySidecarBackup: agPrepared?.sidecarBackup ?? null,
     antigravityUnchangedStage: agPrepared?.unchangedStage ?? null,
+    opencodeConfigDir: ocPrepared?.configDir ?? null,
+    opencodeDestination: ocPrepared?.destination ?? null,
+    opencodeBackupDirectory: ocPrepared?.backupDirectory ?? null,
+    opencodeSkillPath: ocPrepared?.skillPath ?? null,
+    opencodeSkillBackup: ocPrepared?.skillBackup ?? null,
+    opencodeConfigPath: ocPrepared?.configPath ?? null,
+    opencodeConfigBackup: ocPrepared?.configBackup ?? null,
+    opencodeConfigSkippedPath: ocPrepared?.configSkippedPath ?? null,
+    opencodeManualConfigSnippet: ocPrepared?.manualConfigSnippet ?? null,
+    opencodeUnchangedStage: ocPrepared?.unchangedStage ?? null,
   };
 }
 
@@ -1433,7 +1864,7 @@ function checkCodexCache({ homeDir, env, marketplaceName, stagedCopy, preflight 
 }
 
 function disabledUpdate(id) {
-  return new Error(`Codex has ${id} turned off. Its update command would turn it on, so the installer did not update it. To keep it off, leave this Codex installation alone; use --claude, --antigravity, or --claude --antigravity to update other clients alone. When you want to use it again, turn it on in Codex and rerun the installer.`);
+  return new Error(`Codex has ${id} turned off. Its update command would turn it on, so the installer did not update it. To keep it off, leave this Codex installation alone; use --claude, --antigravity, --opencode, or a combination such as --claude --antigravity to update other clients alone. When you want to use it again, turn it on in Codex and rerun the installer.`);
 }
 const CLAUDE_SELECTOR = `${PLUGIN_NAME}@${CLAUDE_MARKETPLACE}`;
 const ownClaudeEntry = entry => (entry.id === CLAUDE_SELECTOR || entry.name === CLAUDE_SELECTOR ||
@@ -1586,18 +2017,18 @@ export function installApplications(prepared, { execute = run, homeDir = os.home
 export async function main(args = process.argv.slice(2), { homeDir = os.homedir(), env = process.env,
   execute = (app, argv, options) => run(app, argv, { ...options, env }), log = console.log } = {}) {
   if (args.includes('--help') || args.includes('-h')) {
-    log('Usage: node scripts/install.mjs [--all | [--claude] [--codex] [--antigravity]] [--prepare-only]\nDefault (--all): install for Claude and Codex, and automatically include Antigravity when ~/.gemini/config exists. Combine individual client flags for 2-app setups (for example: --claude --antigravity, --codex --antigravity, or --claude --codex). A normal Claude installation grants only its send MCP tool in user permissions.allow. --prepare-only stages files and local catalogs without invoking Claude or Codex CLIs or changing tool permissions.');
+    log('Usage: node scripts/install.mjs [--all | [--claude] [--codex] [--antigravity] [--opencode]] [--prepare-only]\nDefault (--all): install for Claude and Codex, automatically include Antigravity when ~/.gemini/config exists, and automatically include OpenCode when its config directory or service.json exists. Combine individual client flags for custom setups (for example: --claude --antigravity, --claude --opencode, --antigravity --opencode, or --opencode). A normal Claude installation grants only its send MCP tool in user permissions.allow. --prepare-only stages files and local catalogs without invoking Claude or Codex CLIs or changing tool permissions.');
     return;
   }
   const seenArgs = new Set();
   for (const arg of args) {
-    if (!['--all', '--codex', '--claude', '--antigravity', '--prepare-only'].includes(arg)) throw new Error(`Unknown option: ${arg}`);
+    if (!['--all', '--codex', '--claude', '--antigravity', '--opencode', '--prepare-only'].includes(arg)) throw new Error(`Unknown option: ${arg}`);
     if (seenArgs.has(arg)) throw new Error(`Duplicate option: ${arg}`);
     seenArgs.add(arg);
   }
-  const selected = args.filter(arg => ['--all', '--codex', '--claude', '--antigravity'].includes(arg));
+  const selected = args.filter(arg => ['--all', '--codex', '--claude', '--antigravity', '--opencode'].includes(arg));
   if (selected.includes('--all') && selected.length > 1) {
-    throw new Error('Cannot combine --all with --claude, --codex, or --antigravity.');
+    throw new Error('Cannot combine --all with --claude, --codex, --antigravity, or --opencode.');
   }
   checkEnvironment(env);
   const useAll = selected.length === 0 || selected.includes('--all');
@@ -1605,8 +2036,9 @@ export async function main(args = process.argv.slice(2), { homeDir = os.homedir(
     codex: useAll || selected.includes('--codex'),
     claude: useAll || selected.includes('--claude'),
     antigravity: selected.includes('--antigravity') || (useAll && hasAntigravityConfigDir(homeDir)),
+    opencode: selected.includes('--opencode') || (useAll && hasOpenCodeInstallation(homeDir, env)),
   };
-  // Read-only preflight before creating any lock directory (so a failed --antigravity preflight never creates ~/.gemini/config).
+  // Read-only preflight before creating any lock directory (so a failed --antigravity/--opencode preflight never creates config dirs).
   const preflightBundle = checkManifests(projectRoot, { checkNative: false, allowConfiguredSource: true });
   const { stateDir: preflightStateDir, baseEnv: preflightBaseEnv } = resolveInstallEnv({
     bundle: preflightBundle,
@@ -1626,16 +2058,51 @@ export async function main(args = process.argv.slice(2), { homeDir = os.homedir(
     antigravityPluginFiles(agManifest, agPortableMcp, { stateDir: preflightStateDir, installRoot: agDestination });
     antigravitySidecarConfig({ installRoot: agDestination });
   }
+  if (selection.opencode) {
+    const ocConfigDir = opencodeConfigDir(homeDir, env);
+    refuseOpenCodeConfigLinks(homeDir, ocConfigDir, env);
+    try {
+      const stat = fs.lstatSync(ocConfigDir);
+      if (!stat.isDirectory()) throw new Error(`OpenCode configuration path is not a directory: ${ocConfigDir}`);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    const ocDestination = path.join(ocConfigDir, PLUGIN_NAME);
+    const ocSkillsDir = path.join(ocConfigDir, 'skills');
+    const ocBridgeSkillDir = path.join(ocSkillsDir, 'bridge');
+    for (const target of [ocDestination, ocSkillsDir, ocBridgeSkillDir, path.join(ocBridgeSkillDir, 'SKILL.md')]) refuseLink(target);
+    const ocServerEntry = opencodeMcpServerEntry({
+      mcpScriptPath: path.join(ocDestination, 'scripts', 'mcp.mjs'),
+      env: {
+        ...preflightBaseEnv,
+        MULTI_AGENT_BRIDGE_INSTALL_ROOT: ocDestination,
+        MULTI_AGENT_BRIDGE_CLIENT: 'opencode',
+      },
+    });
+    planOpenCodeConfig({ configDir: ocConfigDir, serverEntry: ocServerEntry });
+  }
   const runLocked = () => installSelected(args, { homeDir, env, execute, log, selection });
+  const runWithOpenCodeLock = () => {
+    if (!selection.opencode) return runLocked();
+    const configDir = opencodeConfigDir(homeDir, env);
+    refuseOpenCodeConfigLinks(homeDir, configDir, env);
+    const pluginsDir = path.resolve(homeDir, 'plugins');
+    const agConfigDir = antigravityConfigDir(homeDir);
+    if ((selection.codex || selection.claude) && samePath(configDir, pluginsDir)) return runLocked();
+    if (selection.antigravity && samePath(configDir, agConfigDir)) return runLocked();
+    return withInstallerLock(path.join(configDir, `.${PLUGIN_NAME}-install-lock`),
+      `the OpenCode bridge files in ${configDir}`,
+      runLocked);
+  };
   const runWithAntigravityLock = () => {
-    if (!selection.antigravity) return runLocked();
+    if (!selection.antigravity) return runWithOpenCodeLock();
     const geminiDir = path.resolve(homeDir, '.gemini');
     const configDir = antigravityConfigDir(homeDir);
     refuseLink(geminiDir);
     refuseLink(configDir);
     return withInstallerLock(path.join(configDir, `.${PLUGIN_NAME}-install-lock`),
       `the Antigravity plugin files in ${path.join(configDir, 'plugins')} and sidecar configuration in ${path.join(configDir, 'sidecars', ANTIGRAVITY_SIDECAR_ID)}`,
-      runLocked);
+      runWithOpenCodeLock);
   };
   let prepared;
   if (selection.codex || selection.claude) {
@@ -1667,6 +2134,11 @@ function finishCleanup(prepared, homeDir, env, log) {
     try {
       pruneAntigravityBackups(prepared, homeDir);
     } catch { prepared.cleanupPending = true; log('Bridge installed; an older Antigravity installer backup could not be pruned. Leave it until the file is no longer in use.'); }
+  }
+  if (prepared.opencode) {
+    try {
+      pruneOpenCodeBackups(prepared, homeDir, env);
+    } catch { prepared.cleanupPending = true; log('Bridge installed; an older OpenCode installer backup could not be pruned. Leave it until the file is no longer in use.'); }
   }
 }
 
@@ -1706,7 +2178,7 @@ function installSelected(args, { homeDir, env, execute, log, selection }) {
   // Refuse an invalid source or route before removing a working legacy install.
   checkManifests(projectRoot, { checkNative: false, allowConfiguredSource: true });
   if (env.MULTI_AGENT_BRIDGE_SSH_HOST !== undefined) validateSshHostAlias(env.MULTI_AGENT_BRIDGE_SSH_HOST);
-  const implicitAll = !args.some(arg => ['--claude', '--codex', '--antigravity'].includes(arg));
+  const implicitAll = !args.some(arg => ['--claude', '--codex', '--antigravity', '--opencode'].includes(arg));
   if (!args.includes('--prepare-only')) {
     for (const app of ['claude', 'codex']) {
       if (!selection[app]) continue;
@@ -1716,7 +2188,7 @@ function installSelected(args, { homeDir, env, execute, log, selection }) {
         if (implicitAll) {
           const otherFlag = app === 'claude' ? '--codex' : '--claude';
           const appLabel = app === 'claude' ? 'Claude Code' : 'Codex';
-          throw new Error(`${error.message}\nIf you do not use ${appLabel}, select only the clients you have installed (for example: node scripts/install.mjs ${otherFlag} --antigravity).`);
+          throw new Error(`${error.message}\nIf you do not use ${appLabel}, select only the clients you have installed (for example: node scripts/install.mjs ${otherFlag} --antigravity or --opencode).`);
         }
         throw error;
       }
@@ -1732,6 +2204,15 @@ function installSelected(args, { homeDir, env, execute, log, selection }) {
   if (prepared.antigravityBackupDirectory) log(`Previous Antigravity plugin files: ${prepared.antigravityBackupDirectory}`);
   if (prepared.antigravitySidecarPath) log(`Prepared Antigravity host sidecar in ${prepared.antigravitySidecarPath}`);
   if (prepared.antigravitySidecarBackup) log(`Previous Antigravity sidecar backup: ${prepared.antigravitySidecarBackup}`);
+  if (prepared.opencodeDestination) log(`Prepared ${PLUGIN_NAME} OpenCode runtime in ${prepared.opencodeDestination}`);
+  if (prepared.opencodeBackupDirectory) log(`Previous OpenCode runtime files: ${prepared.opencodeBackupDirectory}`);
+  if (prepared.opencodeSkillPath) log(`Prepared OpenCode bridge skill in ${prepared.opencodeSkillPath}`);
+  if (prepared.opencodeSkillBackup) log(`Previous OpenCode bridge skill backup: ${prepared.opencodeSkillBackup}`);
+  if (prepared.opencodeConfigPath) log(`Updated OpenCode MCP configuration in ${prepared.opencodeConfigPath}`);
+  if (prepared.opencodeConfigBackup) log(`Previous OpenCode configuration backup: ${prepared.opencodeConfigBackup}`);
+  if (prepared.opencodeConfigSkippedPath && prepared.opencodeManualConfigSnippet) {
+    log(`Left ${prepared.opencodeConfigSkippedPath} untouched because it contains comments or trailing commas (JSONC). Add the following entry to ${prepared.opencodeConfigSkippedPath} (and remove any legacy flat mcp["${PLUGIN_NAME}"] key if present):\n${prepared.opencodeManualConfigSnippet}`);
+  }
   if (args.includes('--prepare-only')) {
     finishCleanup(prepared, homeDir, env, log);
     log('Preparation complete. No application plugin commands were run.');
@@ -1766,6 +2247,9 @@ function installSelected(args, { homeDir, env, execute, log, selection }) {
       if (prepared.destination) inspectParts.push(`${prepared.destination}${prepared.backupDirectory ? ` and its preserved predecessor ${prepared.backupDirectory}` : ''}`);
       if (prepared.antigravityDestination) inspectParts.push(`${prepared.antigravityDestination}${prepared.antigravityBackupDirectory ? ` and its preserved predecessor ${prepared.antigravityBackupDirectory}` : ''}`);
       if (prepared.antigravitySidecarPath) inspectParts.push(prepared.antigravitySidecarPath);
+      if (prepared.opencodeDestination) inspectParts.push(`${prepared.opencodeDestination}${prepared.opencodeBackupDirectory ? ` and its preserved predecessor ${prepared.opencodeBackupDirectory}` : ''}`);
+      if (prepared.opencodeSkillPath) inspectParts.push(prepared.opencodeSkillPath);
+      if (prepared.opencodeConfigPath) inspectParts.push(prepared.opencodeConfigPath);
       if (failures.length) throw new Error(`${error.message} Rollback could not finish. Inspect ${inspectParts.join(', ')} and the selected registrations before retrying. ${failures.map(e => e.message).join(' ')}${versions}`);
       if (versions) throw new Error(`${error.message}${versions}`);
       throw error;
@@ -1798,8 +2282,9 @@ function installSelected(args, { homeDir, env, execute, log, selection }) {
   }
   if (prepared.claude) log('In Claude CLI, run /reload-plugins and check /mcp. If it warns that the conversation would be re-read, the reload is held: run /reload-plugins --force. In Claude Desktop, fully quit and reopen the app when convenient so its MCP process loads this version.');
   if (prepared.codex) log('Fully quit Codex Desktop, not only its window, and reopen it: until then new tasks still start the old version. Restart terminal Codex sessions when convenient to load updated tools.');
-  if (prepared.antigravity) log('Restart Antigravity (App, IDE, or CLI) or reload its plugins/MCP connection to load Multi-Agent Bridge from ~/.gemini/config/plugins/multi-agent-bridge. For inbound Claude/Codex -> Antigravity messaging and list_conversations({ app: "antigravity" }): in Antigravity App, add "sidecars": { "multi-agent-bridge-host": { "enabled": true } } to ~/.gemini/config/config.json and restart; in Antigravity IDE, App, or CLI, start node ~/.gemini/config/plugins/multi-agent-bridge/scripts/antigravity-host.mjs as a background daemon from an Antigravity chat shell (outbound sends from Antigravity still work via hooks without a host).');
-  log(`Apps were not restarted.${prepared.claude ? ' Only the exact Claude send tool received a user-level allow rule.' : ' Claude tool permissions were not changed.'}`);
+  if (prepared.antigravity) log('Restart Antigravity (App, IDE, or CLI) or reload its plugins/MCP connection to load Multi-Agent Bridge from ~/.gemini/config/plugins/multi-agent-bridge. For inbound Claude/Codex/OpenCode -> Antigravity messaging and list_conversations({ app: "antigravity" }): in Antigravity App, add "sidecars": { "multi-agent-bridge-host": { "enabled": true } } to ~/.gemini/config/config.json and restart; in Antigravity IDE, App, or CLI, start node ~/.gemini/config/plugins/multi-agent-bridge/scripts/antigravity-host.mjs as a background daemon from an Antigravity chat shell (outbound sends from Antigravity still work via hooks without a host).');
+  if (prepared.opencode) log('Quit and reopen OpenCode (TUI, Desktop, Web, or ACP), and run `opencode service restart` if the OpenCode v2 background service is running so it loads Multi-Agent Bridge.');
+  log(`Apps were not restarted.${prepared.claude ? ' Only the exact Claude send tool received a user-level allow rule; other client permissions and policies were not changed.' : ' Client tool permissions and policies were not changed.'}`);
   finishCleanup(prepared, homeDir, env, log);
   return prepared;
 }

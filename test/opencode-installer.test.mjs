@@ -1,0 +1,720 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { main, PLUGIN_NAME, prepareInstallation } from '../scripts/install.mjs';
+import { opencodeMcpServerEntry, PORTABLE_RUNTIME_FILES } from '../scripts/manifests.mjs';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const workDir = path.join(repoRoot, 'work');
+
+function installerFixture(t) {
+  fs.mkdirSync(workDir, { recursive: true });
+  const homeDir = fs.mkdtempSync(path.join(workDir, 'oc-installer-'));
+  t.after(() => {
+    const resolved = fs.realpathSync(homeDir);
+    const relative = path.relative(fs.realpathSync(workDir), resolved);
+    assert.ok(relative && !relative.startsWith('..') && !path.isAbsolute(relative));
+    assert.ok(path.basename(resolved).startsWith('oc-installer-'));
+    fs.rmSync(resolved, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  return { homeDir };
+}
+
+function readJson(file) {
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+async function probeMcpStartup(command, args, { cwd, env }) {
+  const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  return await new Promise((resolve, reject) => {
+    let buffer = '';
+    let stderr = '';
+    let initialize = null;
+    let tools = null;
+    let settled = false;
+    const timer = setTimeout(() => finish(new Error(`Staged OpenCode MCP startup timed out: ${stderr}`)), 15_000);
+
+    function finish(error) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) {
+        child.kill();
+        reject(error);
+      } else {
+        resolve({ initialize, tools });
+      }
+    }
+
+    function send(message) {
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+    }
+
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-16_000); });
+    child.on('error', finish);
+    child.stdin.on('error', finish);
+    child.once('spawn', () => send({
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'opencode', version: '2.5.0' } },
+    }));
+    child.stdout.on('data', chunk => {
+      buffer += chunk;
+      for (;;) {
+        const nl = buffer.indexOf('\n');
+        if (nl < 0) break;
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { finish(new Error('Staged MCP stdout was not valid JSON.')); return; }
+        if (msg.error) { finish(new Error(`Staged MCP protocol error: ${JSON.stringify(msg.error)}`)); return; }
+        if (msg.id === 1) {
+          initialize = msg.result;
+          send({ method: 'notifications/initialized', params: {} });
+          send({ id: 2, method: 'tools/list', params: {} });
+        } else if (msg.id === 2) {
+          tools = msg.result?.tools;
+          child.stdin.end();
+        }
+      }
+    });
+    child.once('close', code => {
+      if (code !== 0) finish(new Error(`Staged MCP exited with ${code}: ${stderr}`));
+      else if (!initialize || !Array.isArray(tools)) finish(new Error(`Staged MCP exited without tools/list: ${stderr}`));
+      else finish();
+    });
+  });
+}
+
+test('opencodeMcpServerEntry produces verified OpenCode v2.5 schema and rejects secrets or invalid paths', () => {
+  const winEntry = opencodeMcpServerEntry({
+    mcpScriptPath: 'C:\\Users\\Alice\\.config\\opencode\\multi-agent-bridge\\scripts\\mcp.mjs',
+    env: {
+      MULTI_AGENT_BRIDGE_CLIENT: 'claude', // forced to 'opencode'
+      MULTI_AGENT_BRIDGE_STATE_DIR: 'C:\\Users\\Alice\\.local\\share\\multi-agent-bridge',
+      MULTI_AGENT_BRIDGE_OPENCODE_URL: 'http://127.0.0.1:4096',
+      MULTI_AGENT_BRIDGE_OPENCODE_USERNAME: 'opencode',
+    },
+  });
+  assert.deepEqual(winEntry, {
+    type: 'local',
+    command: ['node', 'C:/Users/Alice/.config/opencode/multi-agent-bridge/scripts/mcp.mjs'],
+    environment: {
+      MULTI_AGENT_BRIDGE_CLIENT: 'opencode',
+      MULTI_AGENT_BRIDGE_STATE_DIR: 'C:\\Users\\Alice\\.local\\share\\multi-agent-bridge',
+      MULTI_AGENT_BRIDGE_OPENCODE_URL: 'http://127.0.0.1:4096',
+      MULTI_AGENT_BRIDGE_OPENCODE_USERNAME: 'opencode',
+    },
+    codemode: false,
+    protocol: 'legacy',
+  });
+  assert.equal(winEntry.command[1].includes('\\'), false);
+
+  const macEntry = opencodeMcpServerEntry({
+    mcpScriptPath: '/Users/alice/.config/opencode/multi-agent-bridge/scripts/mcp.mjs',
+    env: { MULTI_AGENT_BRIDGE_STATE_DIR: '/Users/alice/.local/share/multi-agent-bridge' },
+  });
+  assert.deepEqual(macEntry.command, ['node', '/Users/alice/.config/opencode/multi-agent-bridge/scripts/mcp.mjs']);
+  assert.equal(macEntry.environment.MULTI_AGENT_BRIDGE_CLIENT, 'opencode');
+
+  // Rejects relative paths, template expansions, and secrets
+  assert.throws(() => opencodeMcpServerEntry({ mcpScriptPath: 'scripts/mcp.mjs' }), /absolute/);
+  assert.throws(() => opencodeMcpServerEntry({ mcpScriptPath: '/tmp/${SECRET}/mcp.mjs' }), /absolute/);
+  for (const forbidden of [
+    { MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD: 'secret-value' },
+    { OPENCODE_SERVER_PASSWORD: 'secret-value' },
+    { MULTI_AGENT_BRIDGE_STATE_DIR: '${HOME}/state' },
+  ]) {
+    assert.throws(
+      () => opencodeMcpServerEntry({ mcpScriptPath: '/tmp/mcp.mjs', env: forbidden }),
+      /nonsecret bridge configuration/,
+    );
+  }
+});
+
+test('install.mjs --opencode fresh install creates opencode.json, stages standalone runtime & skill, and boots MCP after source removal', async t => {
+  const { homeDir } = installerFixture(t);
+  const pinnedStateDir = path.join(homeDir, 'shared-state');
+  const logs = [];
+
+  // Copy source to a disposable folder, stage from it, then delete the source copy to prove standalone execution.
+  const tempSource = path.join(homeDir, 'disposable-source');
+  for (const relative of PORTABLE_RUNTIME_FILES) {
+    const target = path.join(tempSource, relative);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.copyFileSync(path.join(repoRoot, relative), target);
+  }
+
+  const prepared = prepareInstallation({
+    sourceRoot: tempSource,
+    homeDir,
+    env: { MULTI_AGENT_BRIDGE_STATE_DIR: pinnedStateDir },
+    codex: false,
+    claude: false,
+    antigravity: false,
+    opencode: true,
+    log: line => logs.push(line),
+  });
+
+  // Delete the disposable source checkout completely before verifying staged MCP startup.
+  fs.rmSync(tempSource, { recursive: true, force: true });
+
+  const configDir = path.join(homeDir, '.config', 'opencode');
+  const runtimeDir = path.join(configDir, PLUGIN_NAME);
+  const skillPath = path.join(configDir, 'skills', 'bridge', 'SKILL.md');
+  const configPath = path.join(configDir, 'opencode.json');
+
+  assert.equal(prepared.opencode, true);
+  assert.equal(prepared.codex, false);
+  assert.equal(prepared.claude, false);
+  assert.equal(prepared.antigravity, false);
+  assert.equal(prepared.opencodeConfigDir, configDir);
+  assert.equal(prepared.opencodeDestination, runtimeDir);
+  assert.equal(prepared.opencodeSkillPath, skillPath);
+  assert.equal(prepared.opencodeConfigPath, configPath);
+  assert.equal(prepared.opencodeConfigSkippedPath, null);
+  assert.equal(prepared.opencodeManualConfigSnippet, null);
+
+  // Required runtime files staged, Claude-only hooks excluded
+  for (const rel of [
+    'config/plugin-source.json',
+    'config/mcp-source.json',
+    'package.json',
+    'scripts/mcp.mjs',
+    'lib/provider-ids.mjs',
+    'lib/providers/opencode/index.mjs',
+    'lib/providers/opencode/service.mjs',
+    'lib/providers/opencode/client.mjs',
+    'lib/providers/opencode/caller.mjs',
+    'lib/providers/opencode/binary.mjs',
+    'ui/bridge.html',
+    'assets/bridge.svg',
+  ]) {
+    assert.equal(fs.existsSync(path.join(runtimeDir, rel)), true, `missing staged OpenCode file ${rel}`);
+  }
+  assert.equal(fs.existsSync(path.join(runtimeDir, 'hooks', 'hooks.json')), false);
+  assert.equal(fs.existsSync(path.join(runtimeDir, 'hooks', 'receive.js')), false);
+
+  // Bridge skill staged with valid frontmatter
+  const skillText = fs.readFileSync(skillPath, 'utf8');
+  assert.match(skillText, /^---\r?\nname:\s*bridge\r?\ndescription:\s*.+\r?\n---/m);
+  assert.match(skillText, /"opencode"/);
+
+  // Fresh opencode.json includes default $schema and exact v2.5 mcp.servers["multi-agent-bridge"] entry
+  const ocConfig = readJson(configPath);
+  assert.equal(ocConfig.$schema, 'https://opencode.ai/config.json');
+  const server = ocConfig.mcp.servers[PLUGIN_NAME];
+  assert.equal(server.type, 'local');
+  assert.deepEqual(server.command, ['node', `${runtimeDir.replace(/\\/g, '/')}/scripts/mcp.mjs`]);
+  assert.equal(server.environment.MULTI_AGENT_BRIDGE_CLIENT, 'opencode');
+  assert.equal(server.environment.MULTI_AGENT_BRIDGE_STATE_DIR, pinnedStateDir);
+  assert.equal(server.environment.MULTI_AGENT_BRIDGE_INSTALL_ROOT, runtimeDir);
+  assert.equal(server.codemode, false);
+  assert.equal(server.protocol, 'legacy');
+
+  // Staged scripts/mcp.mjs boots standalone from an unrelated cwd and answers initialize + tools/list
+  const unrelatedCwd = path.join(homeDir, 'unrelated-workspace');
+  fs.mkdirSync(unrelatedCwd, { recursive: true });
+  const startup = await probeMcpStartup(process.execPath, server.command.slice(1), {
+    cwd: unrelatedCwd,
+    env: {
+      ...server.environment,
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+      ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+      ...(process.env.PATH ? { PATH: process.env.PATH } : {}),
+    },
+  });
+  const expectedVersion = readJson(path.join(repoRoot, 'package.json')).version;
+  assert.equal(startup.initialize.serverInfo.name, PLUGIN_NAME);
+  assert.equal(startup.initialize.serverInfo.version, expectedVersion);
+  const toolNames = startup.tools.map(tool => tool.name);
+  assert.ok(toolNames.includes('list_conversations'));
+  assert.ok(toolNames.includes('send'));
+  assert.ok(toolNames.includes('list_deliveries'));
+  assert.ok(toolNames.includes('bridge_doctor'));
+});
+
+test('install.mjs --opencode preserves v1/v2 MCP entries and user keys, migrates legacy flat key, and preserves $schema behavior', async t => {
+  // Case 1: Custom $schema, provider/plugin keys, v1 flat mcp.<other>, v2 mcp.servers.<other>, and legacy flat mcp["multi-agent-bridge"]
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.config', 'opencode');
+    const configPath = path.join(configDir, 'opencode.json');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(configPath, JSON.stringify({
+      $schema: 'https://custom.example/opencode.schema.json',
+      model: 'anthropic/claude-sonnet-4-5',
+      provider: { anthropic: { options: { timeout: 60000 } } },
+      plugin: ['my-custom-plugin'],
+      mcp: {
+        'legacy-v1-server': { type: 'local', command: ['npx', 'some-v1-server'] },
+        [PLUGIN_NAME]: { type: 'local', command: ['node', '/old/legacy/mcp.mjs'] },
+        servers: {
+          'existing-v2-server': { type: 'remote', url: 'https://mcp.example.com' },
+        },
+      },
+    }, null, 2) + '\n');
+
+    const logs = [];
+    await main(['--opencode'], {
+      homeDir,
+      env: {},
+      log: line => logs.push(line),
+      execute() { assert.fail('--opencode must not invoke claude or codex CLIs'); },
+    });
+
+    const updated = readJson(configPath);
+    assert.equal(updated.$schema, 'https://custom.example/opencode.schema.json', 'existing $schema must be preserved');
+    assert.equal(updated.model, 'anthropic/claude-sonnet-4-5');
+    assert.deepEqual(updated.provider, { anthropic: { options: { timeout: 60000 } } });
+    assert.deepEqual(updated.plugin, ['my-custom-plugin']);
+    assert.deepEqual(updated.mcp['legacy-v1-server'], { type: 'local', command: ['npx', 'some-v1-server'] }, 'unrelated v1 flat entry preserved');
+    assert.equal(Object.hasOwn(updated.mcp, PLUGIN_NAME), false, 'duplicate legacy flat multi-agent-bridge key must be removed');
+    assert.deepEqual(updated.mcp.servers['existing-v2-server'], { type: 'remote', url: 'https://mcp.example.com' }, 'existing v2 server preserved');
+    assert.equal(updated.mcp.servers[PLUGIN_NAME].type, 'local');
+    assert.equal(updated.mcp.servers[PLUGIN_NAME].codemode, false);
+    assert.equal(updated.mcp.servers[PLUGIN_NAME].protocol, 'legacy');
+    assert.match(logs.join('\n'), /opencode service restart/);
+  }
+
+  // Case 2: Existing opencode.json without $schema must not have $schema injected
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.config', 'opencode');
+    const configPath = path.join(configDir, 'opencode.json');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(configPath, JSON.stringify({ model: 'openai/gpt-5' }, null, 2) + '\n');
+
+    await main(['--opencode'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('--opencode must not invoke CLIs'); },
+    });
+
+    const updated = readJson(configPath);
+    assert.equal(Object.hasOwn(updated, '$schema'), false, 'must not inject $schema into pre-existing opencode.json');
+    assert.equal(updated.model, 'openai/gpt-5');
+    assert.equal(updated.mcp.servers[PLUGIN_NAME].type, 'local');
+  }
+});
+
+test('install.mjs --opencode handles commented opencode.jsonc non-destructively and updates strict-JSON opencode.jsonc cleanly', async t => {
+  // Case 1: Commented / trailing-comma opencode.jsonc left byte-identical; runtime & skill staged; exact snippet printed
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.config', 'opencode');
+    const jsoncPath = path.join(configDir, 'opencode.jsonc');
+    const jsonPath = path.join(configDir, 'opencode.json');
+    fs.mkdirSync(configDir, { recursive: true });
+    const rawJsonc = [
+      '// User OpenCode configuration with comments and trailing commas',
+      '{',
+      '  "model": "anthropic/claude-sonnet-4-5",',
+      '  /* keep my existing server */',
+      '  "mcp": {',
+      '    "servers": {',
+      '      "other": { "type": "remote", "url": "https://example.invalid", },',
+      '    },',
+      '  },',
+      '}',
+      '',
+    ].join('\n');
+    fs.writeFileSync(jsoncPath, rawJsonc);
+
+    const logs = [];
+    const prepared = await main(['--opencode'], {
+      homeDir,
+      env: {},
+      log: line => logs.push(line),
+      execute() { assert.fail('--opencode must not invoke CLIs'); },
+    });
+
+    assert.equal(fs.readFileSync(jsoncPath, 'utf8'), rawJsonc, 'commented opencode.jsonc must remain byte-for-byte untouched');
+    assert.equal(fs.existsSync(jsonPath), false, 'must not create competing opencode.json when commented opencode.jsonc exists');
+    assert.equal(fs.existsSync(path.join(prepared.opencodeDestination, 'scripts', 'mcp.mjs')), true, 'runtime must still be staged');
+    assert.equal(fs.existsSync(prepared.opencodeSkillPath), true, 'bridge skill must still be staged');
+    assert.equal(prepared.opencodeConfigPath, null);
+    assert.equal(prepared.opencodeConfigSkippedPath, jsoncPath);
+    assert.ok(prepared.opencodeManualConfigSnippet);
+
+    const snippet = JSON.parse(prepared.opencodeManualConfigSnippet);
+    assert.equal(snippet.mcp.servers[PLUGIN_NAME].type, 'local');
+    assert.equal(snippet.mcp.servers[PLUGIN_NAME].codemode, false);
+    assert.equal(snippet.mcp.servers[PLUGIN_NAME].protocol, 'legacy');
+    assert.equal(snippet.mcp.servers[PLUGIN_NAME].environment.MULTI_AGENT_BRIDGE_CLIENT, 'opencode');
+    const output = logs.join('\n');
+    assert.match(output, /opencode\.jsonc/);
+    assert.ok(output.includes(prepared.opencodeManualConfigSnippet), 'installer must print exact JSON snippet to paste');
+  }
+
+  // Case 2: Strict valid JSON inside opencode.jsonc (no opencode.json) is updated safely in place
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.config', 'opencode');
+    const jsoncPath = path.join(configDir, 'opencode.jsonc');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(jsoncPath, JSON.stringify({ model: 'openai/gpt-5' }, null, 2) + '\n');
+
+    const prepared = await main(['--opencode'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('--opencode must not invoke CLIs'); },
+    });
+
+    assert.equal(prepared.opencodeConfigPath, jsoncPath);
+    assert.equal(prepared.opencodeConfigSkippedPath, null);
+    assert.equal(fs.existsSync(path.join(configDir, 'opencode.json')), false);
+    const updated = readJson(jsoncPath);
+    assert.equal(updated.model, 'openai/gpt-5');
+    assert.equal(updated.mcp.servers[PLUGIN_NAME].type, 'local');
+  }
+});
+
+test('install.mjs supports --opencode combinable flags, --help, custom XDG/OPENCODE_CONFIG_DIR, --prepare-only, and --all auto-detection', async t => {
+  // --help documents --opencode
+  {
+    const helpLogs = [];
+    await main(['--help'], { homeDir: workDir, env: {}, log: line => helpLogs.push(line) });
+    assert.match(helpLogs.join('\n'), /--opencode/);
+  }
+
+  // Combined flags & rejection of --all mix / duplicates
+  {
+    const { homeDir } = installerFixture(t);
+    const claudeOc = await main(['--claude', '--opencode', '--prepare-only'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('--prepare-only must not invoke CLIs'); },
+    });
+    assert.deepEqual(
+      { claude: claudeOc.claude, codex: claudeOc.codex, antigravity: claudeOc.antigravity, opencode: claudeOc.opencode },
+      { claude: true, codex: false, antigravity: false, opencode: true },
+    );
+    assert.equal(fs.existsSync(claudeOc.opencodeConfigPath), true);
+    assert.equal(fs.existsSync(path.join(homeDir, '.claude', 'settings.json')), false, '--prepare-only must not touch Claude permissions');
+
+    const { homeDir: homeDir2 } = installerFixture(t);
+    const agOc = await main(['--antigravity', '--opencode'], {
+      homeDir: homeDir2,
+      env: {},
+      log() {},
+      execute() { assert.fail('--antigravity --opencode must not invoke claude/codex CLIs'); },
+    });
+    assert.deepEqual(
+      { claude: agOc.claude, codex: agOc.codex, antigravity: agOc.antigravity, opencode: agOc.opencode },
+      { claude: false, codex: false, antigravity: true, opencode: true },
+    );
+    assert.equal(fs.existsSync(path.join(agOc.antigravityDestination, 'plugin.json')), true);
+    assert.equal(fs.existsSync(agOc.opencodeConfigPath), true);
+
+    await assert.rejects(
+      main(['--all', '--opencode', '--prepare-only'], { homeDir: homeDir2, env: {}, log() {} }),
+      /Cannot combine --all/,
+    );
+    await assert.rejects(
+      main(['--opencode', '--opencode', '--prepare-only'], { homeDir: homeDir2, env: {}, log() {} }),
+      /Duplicate option/,
+    );
+  }
+
+  // Custom OPENCODE_CONFIG_DIR
+  {
+    const { homeDir } = installerFixture(t);
+    const customConfig = path.join(homeDir, 'custom-oc-config');
+    const prepared = await main(['--opencode', '--prepare-only'], {
+      homeDir,
+      env: { OPENCODE_CONFIG_DIR: customConfig },
+      log() {},
+      execute() { assert.fail('--prepare-only must not invoke CLIs'); },
+    });
+    assert.equal(prepared.opencodeConfigDir, customConfig);
+    assert.equal(fs.existsSync(path.join(customConfig, 'opencode.json')), true);
+    assert.equal(fs.existsSync(path.join(homeDir, '.config', 'opencode')), false);
+  }
+
+  // --all auto-detection: absent -> skipped
+  {
+    const { homeDir } = installerFixture(t);
+    const prepared = await main(['--all', '--prepare-only'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('--prepare-only must not invoke CLIs'); },
+    });
+    assert.equal(prepared.opencode, false);
+    assert.equal(prepared.opencodeDestination, null);
+    assert.equal(fs.existsSync(path.join(homeDir, '.config', 'opencode')), false);
+  }
+
+  // --all auto-detection: ~/.config as regular file must not crash --all
+  {
+    const { homeDir } = installerFixture(t);
+    fs.writeFileSync(path.join(homeDir, '.config'), 'not a directory');
+    const prepared = await main(['--all', '--prepare-only'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('--prepare-only must not invoke CLIs'); },
+    });
+    assert.equal(prepared.opencode, false);
+    assert.equal(fs.existsSync(path.join(prepared.destination, 'package.json')), true);
+  }
+
+  // --all auto-detection: ~/.config/opencode present -> included automatically
+  {
+    const { homeDir } = installerFixture(t);
+    fs.mkdirSync(path.join(homeDir, '.config', 'opencode'), { recursive: true });
+    const prepared = await main(['--all', '--prepare-only'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('--prepare-only must not invoke CLIs'); },
+    });
+    assert.equal(prepared.opencode, true);
+    assert.equal(fs.existsSync(prepared.opencodeConfigPath), true);
+  }
+
+  // --all auto-detection: only ~/.local/state/opencode/service.json present -> included automatically
+  {
+    const { homeDir } = installerFixture(t);
+    const stateDir = path.join(homeDir, '.local', 'state', 'opencode');
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(path.join(stateDir, 'service.json'), JSON.stringify({ url: 'http://127.0.0.1:4096', pid: 1234, version: '2.5.0' }));
+    const prepared = await main(['--all', '--prepare-only'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('--prepare-only must not invoke CLIs'); },
+    });
+    assert.equal(prepared.opencode, true);
+    assert.equal(fs.existsSync(path.join(homeDir, '.config', 'opencode', 'opencode.json')), true);
+  }
+});
+
+test('OpenCode upgrade/re-install is idempotent and failures roll back runtime, skill, and opencode.json cleanly', async t => {
+  // 1. Fresh --claude --opencode failure during Claude CLI rolls back OpenCode completely
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.config', 'opencode');
+    const runtimeDir = path.join(configDir, PLUGIN_NAME);
+    const skillPath = path.join(configDir, 'skills', 'bridge', 'SKILL.md');
+    const configPath = path.join(configDir, 'opencode.json');
+
+    await assert.rejects(
+      main(['--claude', '--opencode'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute(app, args) {
+          if (app === 'claude' && args[1] === 'install') throw new Error('simulated claude failure');
+          return '[]';
+        },
+      }),
+      /simulated claude failure/,
+    );
+    assert.equal(fs.existsSync(runtimeDir), false, 'fresh OpenCode runtime must be rolled back');
+    assert.equal(fs.existsSync(skillPath), false, 'fresh OpenCode skill must be rolled back');
+    assert.equal(fs.existsSync(configPath), false, 'fresh opencode.json must be rolled back');
+
+    // Subsequent --opencode retry succeeds cleanly
+    const retry = await main(['--opencode'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('--opencode must not invoke CLIs'); },
+    });
+    assert.equal(fs.existsSync(retry.opencodeConfigPath), true);
+    assert.equal(fs.existsSync(retry.opencodeSkillPath), true);
+  }
+
+  // 2. Re-install idempotency, backup pruning, and upgrade rollback restoring prior opencode.json & skill
+  {
+    const { homeDir } = installerFixture(t);
+    const first = await main(['--opencode'], { homeDir, env: {}, log() {}, execute() { return '[]'; } });
+    const second = await main(['--opencode'], { homeDir, env: {}, log() {}, execute() { return '[]'; } });
+    assert.equal(second.opencodeDestination, first.opencodeDestination);
+    assert.equal(second.opencodeConfigBackup, null, 'unchanged opencode.json needs no rewrite or backup');
+    assert.equal(second.opencodeSkillBackup, null, 'unchanged SKILL.md needs no rewrite or backup');
+
+    await main(['--opencode'], { homeDir, env: {}, log() {}, execute() { return '[]'; } });
+    const backups = fs.readdirSync(first.opencodeConfigDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.backup-`));
+    assert.equal(backups.length, 1, 'identical OpenCode runtime backups should be pruned to one');
+
+    // Simulate prior custom opencode.json and prior skill, then fail during --claude --opencode
+    const priorConfig = JSON.stringify({ model: 'prior-model', mcp: { servers: {} } }, null, 2) + '\n';
+    const priorSkill = '---\nname: bridge\ndescription: Prior custom skill.\n---\n';
+    fs.writeFileSync(first.opencodeConfigPath, priorConfig);
+    fs.writeFileSync(first.opencodeSkillPath, priorSkill);
+
+    await assert.rejects(
+      main(['--claude', '--opencode'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute(app, args) {
+          if (app === 'claude' && args[1] === 'install') throw new Error('simulated upgrade failure');
+          return '[]';
+        },
+      }),
+      /simulated upgrade failure/,
+    );
+    assert.equal(fs.readFileSync(first.opencodeConfigPath, 'utf8'), priorConfig, 'prior opencode.json must be restored');
+    assert.equal(fs.readFileSync(first.opencodeSkillPath, 'utf8'), priorSkill, 'prior SKILL.md must be restored');
+    assert.equal(fs.existsSync(path.join(first.opencodeDestination, 'scripts', 'mcp.mjs')), true, 'prior runtime remains intact');
+  }
+
+  // 3. prepareInstallation rollback when opencode.json write fails after runtime & skill staging
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.config', 'opencode');
+    // Unmarked .multi-agent-bridge-backups causes writeTextAtomic for opencode.json to fail post-staging.
+    fs.mkdirSync(path.join(configDir, '.multi-agent-bridge-backups'), { recursive: true });
+
+    assert.throws(
+      () => prepareInstallation({ homeDir, env: {}, codex: false, claude: false, antigravity: false, opencode: true, log() {} }),
+      /not installer-owned/,
+    );
+    assert.equal(fs.existsSync(path.join(configDir, PLUGIN_NAME)), false, 'runtime stage must be rolled back');
+    assert.equal(fs.existsSync(path.join(configDir, 'skills', 'bridge', 'SKILL.md')), false, 'skill must be rolled back');
+    assert.deepEqual(
+      fs.readdirSync(configDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)),
+      [],
+      'rollback must leave no .stage-* directories behind',
+    );
+  }
+});
+
+test('OpenCode installer refuses symlinks, unmanaged directories, malformed opencode.json, and never pins secrets', async t => {
+  // 1. Symlinked staging destination refused (directory junction on Windows, dir symlink on macOS)
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.config', 'opencode');
+    const outside = path.join(homeDir, 'outside-target');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.symlinkSync(outside, path.join(configDir, PLUGIN_NAME), process.platform === 'win32' ? 'junction' : 'dir');
+
+    await assert.rejects(
+      main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } }),
+      /symbolic link/,
+    );
+    assert.equal(fs.existsSync(path.join(configDir, 'opencode.json')), false);
+  }
+
+  // 2. Symlinked opencode.json refused (when OS permits file symlinks)
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.config', 'opencode');
+    const outsideFile = path.join(homeDir, 'outside-opencode.json');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(outsideFile, '{"keep":true}\n');
+    let linked = false;
+    try {
+      fs.symlinkSync(outsideFile, path.join(configDir, 'opencode.json'), 'file');
+      linked = true;
+    } catch (error) {
+      if (process.platform !== 'win32' || error.code !== 'EPERM') throw error;
+    }
+    if (linked) {
+      await assert.rejects(
+        main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } }),
+        /symbolic link/,
+      );
+      assert.equal(fs.readFileSync(outsideFile, 'utf8'), '{"keep":true}\n');
+    }
+  }
+
+  // 3. Unmanaged <opencodeConfigDir>/multi-agent-bridge refused without touching opencode.json
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.config', 'opencode');
+    const unmanaged = path.join(configDir, PLUGIN_NAME);
+    fs.mkdirSync(unmanaged, { recursive: true });
+    fs.writeFileSync(path.join(unmanaged, 'notes.txt'), 'keep me');
+
+    await assert.rejects(
+      main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } }),
+      /not a verified installer stage/,
+    );
+    assert.equal(fs.readFileSync(path.join(unmanaged, 'notes.txt'), 'utf8'), 'keep me');
+    assert.equal(fs.existsSync(path.join(configDir, 'opencode.json')), false);
+  }
+
+  // 4. Malformed opencode.json fails closed before staging anything
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.config', 'opencode');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(path.join(configDir, 'opencode.json'), '{ malformed json');
+
+    await assert.rejects(
+      main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } }),
+      /Cannot read valid JSON/,
+    );
+    assert.equal(fs.existsSync(path.join(configDir, PLUGIN_NAME)), false);
+    assert.equal(fs.existsSync(path.join(configDir, 'skills')), false);
+  }
+
+  // 5. Failed preflight (bad OpenCode URL, legacy env, ${...}) never creates ~/.config/opencode
+  for (const [label, makeEnv] of [
+    ['non-loopback OpenCode URL', () => ({ MULTI_AGENT_BRIDGE_OPENCODE_URL: 'http://example.com:4096' })],
+    ['credential-bearing OpenCode URL', () => ({ MULTI_AGENT_BRIDGE_OPENCODE_URL: 'http://user:pass@127.0.0.1:4096' })],
+    ['legacy env var', () => ({ CLAUDE_CODEX_BRIDGE_STATE_DIR: '/tmp/legacy' })],
+    ['${...} stateDir', homeDir => ({ MULTI_AGENT_BRIDGE_STATE_DIR: path.join(homeDir, '${SECRET}', 'state') })],
+  ]) {
+    const { homeDir } = installerFixture(t);
+    const dotConfig = path.join(homeDir, '.config');
+    await assert.rejects(
+      main(['--opencode'], { homeDir, env: makeEnv(homeDir), log() {}, execute() { assert.fail('must not run CLIs'); } }),
+      undefined,
+      `expected --opencode preflight failure for ${label}`,
+    );
+    assert.equal(fs.existsSync(path.join(dotConfig, 'opencode')), false, `failed preflight (${label}) must not create ~/.config/opencode`);
+  }
+
+  // 6. Never pins MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD or OPENCODE_SERVER_PASSWORD while pinning nonsecret OpenCode vars
+  {
+    const { homeDir } = installerFixture(t);
+    const secretA = 'SUPER_SECRET_BRIDGE_OC_PASS_12345';
+    const secretB = 'SUPER_SECRET_OPENCODE_SERVER_PASS_67890';
+    const customServiceFile = path.join(homeDir, 'custom-service.json');
+    const customBin = path.join(homeDir, 'bin', 'opencode');
+    const prepared = await main(['--opencode'], {
+      homeDir,
+      env: {
+        MULTI_AGENT_BRIDGE_OPENCODE_URL: 'http://127.0.0.1:4096',
+        MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: customServiceFile,
+        MULTI_AGENT_BRIDGE_OPENCODE_USERNAME: 'custom-user',
+        MULTI_AGENT_BRIDGE_OPENCODE_BIN: customBin,
+        MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD: secretA,
+        OPENCODE_SERVER_PASSWORD: secretB,
+      },
+      log() {},
+      execute() { assert.fail('--opencode must not invoke CLIs'); },
+    });
+
+    const configText = fs.readFileSync(prepared.opencodeConfigPath, 'utf8');
+    const mcpSourceText = fs.readFileSync(path.join(prepared.opencodeDestination, 'config', 'mcp-source.json'), 'utf8');
+    for (const [label, text] of [['opencode.json', configText], ['config/mcp-source.json', mcpSourceText]]) {
+      assert.equal(text.includes(secretA), false, `${label} must never contain MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD value`);
+      assert.equal(text.includes(secretB), false, `${label} must never contain OPENCODE_SERVER_PASSWORD value`);
+      assert.doesNotMatch(text, /PASSWORD/i, `${label} must never contain any PASSWORD key`);
+    }
+
+    const ocConfig = JSON.parse(configText);
+    const ocEnv = ocConfig.mcp.servers[PLUGIN_NAME].environment;
+    assert.equal(ocEnv.MULTI_AGENT_BRIDGE_OPENCODE_URL, 'http://127.0.0.1:4096');
+    assert.equal(ocEnv.MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE, path.resolve(customServiceFile));
+    assert.equal(ocEnv.MULTI_AGENT_BRIDGE_OPENCODE_USERNAME, 'custom-user');
+    assert.equal(ocEnv.MULTI_AGENT_BRIDGE_OPENCODE_BIN, path.resolve(customBin));
+  }
+});

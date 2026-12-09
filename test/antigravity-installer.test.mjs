@@ -244,8 +244,9 @@ test('install.mjs --antigravity installs plugin & sidecar without touching confi
       ...(process.env.PATH ? { PATH: process.env.PATH } : {}),
     },
   });
+  const expectedVersion = readJson(path.join(repoRoot, 'package.json')).version;
   assert.equal(startup.initialize.serverInfo.name, PLUGIN_NAME);
-  assert.equal(startup.initialize.serverInfo.version, '2.0.0');
+  assert.equal(startup.initialize.serverInfo.version, expectedVersion);
   const toolNames = startup.tools.map(tool => tool.name);
   assert.ok(toolNames.includes('list_conversations'));
   assert.ok(toolNames.includes('send'));

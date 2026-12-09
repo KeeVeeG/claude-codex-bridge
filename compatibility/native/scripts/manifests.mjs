@@ -17,6 +17,7 @@ export const COMMON_RUNTIME_FILES = [
   'lib/child-env.mjs', 'lib/delivery.mjs', 'lib/entry-point.mjs', 'lib/history-ledger-reader.mjs',
   'lib/ledger-worker.mjs', 'lib/legacy-environment.mjs', 'lib/local-socket.mjs', 'lib/manual-ledger.mjs',
   'lib/manual-service.mjs', 'lib/node-debug.mjs', 'lib/outcome.mjs', 'lib/peer-framing.mjs',
+  'lib/provider-ids.mjs',
   'lib/state-directory.mjs', 'lib/state-files.mjs', 'lib/state-lock.mjs', 'lib/store.mjs',
   'lib/providers/index.mjs',
   'lib/providers/antigravity/binary.mjs', 'lib/providers/antigravity/caller.mjs',
@@ -26,6 +27,8 @@ export const COMMON_RUNTIME_FILES = [
   'lib/providers/codex/binary.mjs', 'lib/providers/codex/daemon.mjs', 'lib/providers/codex/desktop.mjs',
   'lib/providers/codex/host.mjs', 'lib/providers/codex/index.mjs', 'lib/providers/codex/settings.mjs',
   'lib/providers/codex/ssh.mjs', 'lib/providers/codex/ws-jsonrpc.mjs',
+  'lib/providers/opencode/binary.mjs', 'lib/providers/opencode/caller.mjs',
+  'lib/providers/opencode/client.mjs', 'lib/providers/opencode/index.mjs', 'lib/providers/opencode/service.mjs',
   'scripts/antigravity-host.mjs', 'scripts/install.mjs', 'scripts/manifests.mjs', 'scripts/mcp.mjs',
   'skills/bridge/SKILL.md', 'ui/bridge.html',
   'package.json', 'README.md', 'LICENSE', 'SECURITY.md', 'docs/PRIVACY.md', 'docs/PUBLISHING.md', 'docs/REFERENCE.md', 'docs/TERMS.md',
@@ -47,6 +50,10 @@ export const LOCAL_CONFIG_ENV_VARS = [
   'MULTI_AGENT_BRIDGE_SSH_HOST',
   'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN',
   'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST',
+  'MULTI_AGENT_BRIDGE_OPENCODE_URL',
+  'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE',
+  'MULTI_AGENT_BRIDGE_OPENCODE_USERNAME',
+  'MULTI_AGENT_BRIDGE_OPENCODE_BIN',
 ];
 const PINNED_CONFIG_ENV_VARS = ['MULTI_AGENT_BRIDGE_INSTALL_ROOT', 'MULTI_AGENT_BRIDGE_CLIENT'];
 export const LEGACY_CODEX_ENV_VARS = [
@@ -61,6 +68,8 @@ export const CODEX_CONTEXT_ENV_VARS = [
   'CLAUDE_CONFIG_DIR', 'MULTI_AGENT_BRIDGE_STATE_DIR', 'MULTI_AGENT_BRIDGE_REGISTRY_DIR',
   'MULTI_AGENT_BRIDGE_CODEX_BIN', 'MULTI_AGENT_BRIDGE_DAEMON', 'MULTI_AGENT_BRIDGE_SSH_HOST',
   'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST',
+  'MULTI_AGENT_BRIDGE_OPENCODE_URL', 'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE',
+  'MULTI_AGENT_BRIDGE_OPENCODE_USERNAME', 'MULTI_AGENT_BRIDGE_OPENCODE_BIN',
   ...LEGACY_CODEX_ENV_VARS,
 ];
 export const CLAUDE_CONTEXT_ENV_VARS = ['CLAUDE_CODE_MESSAGING_SOCKET', ...LOCAL_CONFIG_ENV_VARS];
@@ -293,7 +302,36 @@ export function antigravitySidecarConfig({ installRoot } = {}) {
     args: [`${posixInstallRoot}/scripts/antigravity-host.mjs`],
     restart_policy: 'always',
     display_name: 'Multi-Agent Bridge Host',
-    description: 'Keeps a local authenticated loopback host proxy running so Claude Code and Codex can list and message live Antigravity conversations.',
+    description: 'Keeps a local authenticated loopback host proxy running so Claude Code, Codex, and OpenCode can list and message live Antigravity conversations.',
+  };
+}
+
+/** OpenCode v2.5+ mcp.servers["multi-agent-bridge"] entry. Never accepts secrets or template expansions. */
+export function opencodeMcpServerEntry({ mcpScriptPath, env } = {}) {
+  if (
+    typeof mcpScriptPath !== 'string' || !mcpScriptPath.trim() || mcpScriptPath.includes('${') ||
+    /[\r\n\0]/.test(mcpScriptPath) ||
+    (!path.isAbsolute(mcpScriptPath) && !/^[A-Za-z]:[\\/]/.test(mcpScriptPath))
+  ) {
+    throw new Error('opencodeMcpServerEntry requires an absolute mcpScriptPath.');
+  }
+  if (env !== undefined) {
+    if (!object(env) || Object.entries(env).some(([key, value]) => !isAllowedPinnedEnvEntry(key, value))) {
+      throw new Error('Invalid OpenCode MCP environment: only supported nonsecret bridge configuration may be supplied as literals.');
+    }
+  }
+  const pinnedEnv = { ...(env ?? {}) };
+  delete pinnedEnv.MULTI_AGENT_BRIDGE_CLIENT;
+  const normalizedScriptPath = mcpScriptPath.replace(/\\/g, '/');
+  return {
+    type: 'local',
+    command: ['node', normalizedScriptPath],
+    environment: {
+      MULTI_AGENT_BRIDGE_CLIENT: 'opencode',
+      ...pinnedEnv,
+    },
+    codemode: false,
+    protocol: 'legacy',
   };
 }
 

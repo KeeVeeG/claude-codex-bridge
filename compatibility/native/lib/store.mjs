@@ -6,6 +6,7 @@ import { withStateLock, processAlive } from './state-lock.mjs';
 export { withStateLock, withStateLockAsync, processAlive, macLockOwnerAlive, readMacProcessStart } from './state-lock.mjs';
 import { performance } from 'node:perf_hooks';
 import { REASONS, failure, outcome } from './outcome.mjs';
+import { KNOWN_DIRECTIONS, KNOWN_PROVIDER_IDS } from './provider-ids.mjs';
 import { readBoundedJson, replaceTextSync, waitForSharingRetry } from './state-files.mjs';
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
@@ -195,7 +196,7 @@ function validateEndpoint(endpoint, name) {
   if (!endpoint || typeof endpoint !== 'object' || Array.isArray(endpoint) ||
       Object.keys(endpoint).some(key => !['kind', 'id', 'host_id'].includes(key)) ||
       !Object.hasOwn(endpoint, 'kind') || !Object.hasOwn(endpoint, 'id') ||
-      !['codex', 'claude', 'antigravity'].includes(endpoint.kind)) throw new Error('Invalid message route');
+      !KNOWN_PROVIDER_IDS.includes(endpoint.kind)) throw new Error('Invalid message route');
   const hosted = Object.hasOwn(endpoint, 'host_id');
   if (hosted && (endpoint.kind !== 'codex' || typeof endpoint.host_id !== 'string' ||
       !/^ssh:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(endpoint.host_id) || /[\r\n]/.test(endpoint.host_id))) {
@@ -236,7 +237,7 @@ export function retryableFailure(record) {
 
 function validRecord(key, record) {
   if (!record || typeof record !== 'object' || typeof record.message !== 'string' || !Number.isSafeInteger(record.createdAt) ||
-      !['sending', 'submitted', 'failed', 'uncertain'].includes(record.status) || !['to_claude', 'to_codex', 'to_antigravity'].includes(record.direction)) return false;
+      !['sending', 'submitted', 'failed', 'uncertain'].includes(record.status) || !KNOWN_DIRECTIONS.includes(record.direction)) return false;
   try { return key === messageKey(record.id, record.pairId, validateRoute(record.route)) && (!record.route || record.direction === 'to_' + record.route.to.kind); }
   catch { return false; }
 }
@@ -273,7 +274,9 @@ function messageInput({ id, pairId, direction, message, route, manual }) {
   if (typeof manual !== 'boolean') throw new Error('manual must be a boolean');
   const savedRoute = validateRoute(route);
   const key = messageKey(id, pairId, savedRoute);
-  if (!['to_claude', 'to_codex', 'to_antigravity'].includes(direction)) throw new Error('direction must be to_claude, to_codex, or to_antigravity');
+  if (!KNOWN_DIRECTIONS.includes(direction)) {
+    throw new Error(`direction must be ${KNOWN_DIRECTIONS.slice(0, -1).join(', ')}, or ${KNOWN_DIRECTIONS.at(-1)}`);
+  }
   if (savedRoute && savedRoute.to.kind !== direction.slice(3)) throw new Error('direction does not match message route');
   text(message, 'message');
   if (!message.isWellFormed()) throw failure('Message text contains invalid Unicode. Correct the text before sending.', 'invalid_argument');

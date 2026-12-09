@@ -864,8 +864,9 @@ test('runMcpServer enforces v2.0.0 identity, unified tool list, and claude_mod_i
     clientInfo: { name: 'claude-code', version: '2.1.335' },
   });
 
+  const expectedVersion = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
   assert.equal(client.initReply.result.serverInfo.name, 'multi-agent-bridge');
-  assert.equal(client.initReply.result.serverInfo.version, '2.0.0');
+  assert.equal(client.initReply.result.serverInfo.version, expectedVersion);
 
   const listed = await client.request('tools/list');
   const names = listed.result.tools.map(tool => tool.name);

@@ -385,7 +385,8 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
     clientInfo: { name: 'claude-code', version: '2.1.335' },
   });
   assert.equal(claudeMcp.initReply.result.serverInfo.name, 'multi-agent-bridge');
-  assert.equal(claudeMcp.initReply.result.serverInfo.version, '2.0.0');
+  const expectedVersion = JSON.parse(fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version;
+  assert.equal(claudeMcp.initReply.result.serverInfo.version, expectedVersion);
 
   const claudeListAg = await claudeMcp.request('tools/call', {
     name: 'list_conversations',

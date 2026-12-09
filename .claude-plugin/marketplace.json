@@ -1,12 +1,12 @@
 {
   "name": "keeveeg",
-  "description": "Asynchronous two-way MCP bridge between Claude Code, Codex, and Google Antigravity conversations.",
+  "description": "Asynchronous two-way MCP bridge between Claude Code, Codex, Google Antigravity, and OpenCode conversations.",
   "owner": { "name": "KeeVeeG" },
   "plugins": [
     {
       "name": "multi-agent-bridge",
       "source": "./compatibility/native",
-      "description": "Asynchronous two-way MCP bridge between Claude Code, Codex, and Google Antigravity conversations."
+      "description": "Asynchronous two-way MCP bridge between Claude Code, Codex, Google Antigravity, and OpenCode conversations."
     }
   ]
 }

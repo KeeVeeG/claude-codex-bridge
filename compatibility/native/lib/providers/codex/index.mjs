@@ -4,7 +4,7 @@
 import { beforeWrite, INQUIRY_ATTEMPT_MS, inquire, isCancelledError, monotonicNow, remainingMs, stopError, throwIfStopped, WRITE_RESERVE_MS } from '../../call-time.mjs';
 import { canonicalLocalSocket, localSocketPresence } from '../../local-socket.mjs';
 import { failure, REASONS } from '../../outcome.mjs';
-import { codexPeerContent, collaboratorNotice, formatSenderLabel, quoted } from '../../peer-framing.mjs';
+import { codexPeerContent, collaboratorNotice, formatSenderLabel, quoted, sanitizeSingleLine } from '../../peer-framing.mjs';
 import { ownerId } from '../../store.mjs';
 import {
   ABNORMAL_CLOSE, DaemonUnavailableError, listTerminalThreads, normalizeCodexThreadId, NOT_RUNNING_MESSAGE,
@@ -454,7 +454,7 @@ export function validateSend(args, _context, config) {
   };
 }
 
-export async function deliver({ target, route, messageId, message, who, config, signal, commit = fn => fn() }) {
+export async function deliver({ target, route, messageId, message, who, config, signal, senderProvider, commit = fn => fn() }) {
   // A loaded terminal thread's routing connection is kept for its send, and always closed here (O02).
   const held = { connection: null };
   try {
@@ -463,7 +463,14 @@ export async function deliver({ target, route, messageId, message, who, config, 
       ? await desktopRoute(who, config, signal, { targetId: route.to.id, limit: MAX_CODEX_CHAT_LIMIT }) : null;
     const host = target.ssh || desktop?.host || null;
     const peerText = terminalTarget || target.ssh
-      ? codexPeerContent({ fromKind: route.from.kind, fromId: route.from.id, bridgeMessageId: messageId, body: message, remote: Boolean(target.ssh) })
+      ? codexPeerContent({
+          fromKind: route.from.kind,
+          fromId: route.from.id,
+          bridgeMessageId: messageId,
+          body: message,
+          remote: Boolean(target.ssh),
+          replyHint: typeof who.replyHint === 'string' ? who.replyHint : '',
+        })
       : undefined;
     // Refuse before recordMessage reserves the ID, so a message that can never be sent does not spend it as failed.
     const targetRefused = terminalTarget?.queueRoute && queueTargetRefusal(route.to.id);
@@ -506,13 +513,19 @@ export async function deliver({ target, route, messageId, message, who, config, 
         return { ...delivered, host_id: route.to.host_id };
       }
       let fromHeader;
-      if (who.kind === 'antigravity') {
-        fromHeader = `[From Antigravity conversation ${quoted(route.from.id)}; bridge message ${quoted(messageId)}]`;
-      } else {
+      const explicitHint = typeof who.replyHint === 'string' && who.replyHint.trim()
+        ? `; ${sanitizeSingleLine(who.replyHint, 200, '').replace(/\.$/, '')}`
+        : '';
+      if (who.kind === 'claude') {
         const entrypoint = who.endpoint.entrypoint;
         const client = ['claude-desktop', 'claude-desktop-3p'].includes(entrypoint)
           ? 'Claude Desktop' : entrypoint === 'claude-vscode' ? 'Claude Code VS Code' : 'Claude Code CLI';
-        fromHeader = `[From ${client} session ${quoted(route.from.id)}; bridge message ${quoted(messageId)}]`;
+        fromHeader = `[From ${client} session ${quoted(route.from.id)}; bridge message ${quoted(messageId)}${explicitHint}]`;
+      } else if (who.kind === 'antigravity') {
+        fromHeader = `[From Antigravity conversation ${quoted(route.from.id)}; bridge message ${quoted(messageId)}${explicitHint}]`;
+      } else {
+        const name = senderProvider?.displayName ?? (who.kind === 'opencode' ? 'OpenCode' : who.kind);
+        fromHeader = `[From ${name} session ${quoted(route.from.id)}; bridge message ${quoted(messageId)}${explicitHint}]`;
       }
       const notice = collaboratorNotice(fromHeader, message);
       try {
