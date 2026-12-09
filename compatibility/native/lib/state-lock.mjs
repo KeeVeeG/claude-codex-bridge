@@ -182,7 +182,7 @@ function* transaction(directory, callback, io) {
   const lock = path.join(directory, 'state.lock'), guard = path.join(directory, 'state.lock.recovery');
   for (const file of [lock, guard]) if (pendingRelease.has(file)) try { clean(file, pendingRelease.get(file)); } catch {}
   const token = randomUUID();
-  const start = ownStart ?? (yield io.start(process.pid));
+  const start = ownStart ?? (yield io.start(process.pid, 2500));
   if (start) ownStart = start; // Only this same process's own immutable creation token is cached.
   const owner = { pid: process.pid, token, createdAt: Date.now(), ...publisherIdentity(process.platform, start) };
   let observedOwner;
@@ -225,7 +225,7 @@ function* transaction(directory, callback, io) {
 const mono = () => performance.now();
 function policy(async, { signal, now = mono, waitMs = 5000, probe } = {}) {
   const until = now() + Math.min(waitMs, remainingMs(signal));
-  return { signal, now, until, start: probe ?? (async ? pid => asyncStart(pid, { signal, until: mono() + Math.max(0, until - now()) }) : syncStart),
+  return { signal, now, until, start: probe ?? (async ? (pid, maxMs = Infinity) => asyncStart(pid, { signal, until: mono() + Math.max(0, Math.min(maxMs, until - now())) }) : syncStart),
     pause: async ? (ms, cancellable) => delay(ms, undefined, { signal: cancellable ? signal : undefined }).catch(error => { if (cancellable) throwIfStopped(signal); throw error; })
       : ms => Atomics.wait(sleep, 0, 0, ms) };
 }

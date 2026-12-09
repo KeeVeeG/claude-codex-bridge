@@ -951,7 +951,7 @@ test('runAntigravityHostSidecar does not emit uncaught EPIPE on immediate fast r
 
   const [exitCode, exitSignal] = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('Fast-return child did not exit in time')), 10_000);
-    child.once('exit', (code, signal) => { clearTimeout(timer); resolve([code, signal]); });
+    child.once('close', (code, signal) => { clearTimeout(timer); resolve([code, signal]); });
     child.once('error', err => { clearTimeout(timer); reject(err); });
   });
 

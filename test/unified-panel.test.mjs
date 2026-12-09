@@ -8,6 +8,7 @@ import { getBridgeConversation, listAllBridgeContacts } from '../lib/bridge-hist
 import { executeBridgeTool, PANEL_CATALOG } from '../lib/bridge-service.mjs';
 import { readManualRecords } from '../lib/manual-service.mjs';
 import { failure } from '../lib/outcome.mjs';
+import { canonicalClaudeSocket } from '../lib/providers/claude/sessions.mjs';
 import { createSession, finishMessage, recordMessage } from '../lib/store.mjs';
 import { encodeFrame, messageTool, mockPipe, nativeFixture } from './native-helpers.mjs';
 
@@ -44,7 +45,8 @@ async function setupUnifiedPanelFixture(t, { withClaude = true, antigravityConve
     claudePipe = await mockPipe(t);
     claudeSessionId = crypto.randomUUID();
     const token = crypto.randomUUID().replaceAll('-', '');
-    const pidDomain = `${process.platform}:${os.hostname().toLowerCase()}`;
+    const pidDomain = process.platform === 'win32' ? `win32:${os.hostname().toLowerCase()}` : 'darwin';
+    const keyStartField = process.platform === 'win32' ? 'procStartFt' : 'procStart';
     fs.writeFileSync(path.join(registryDir, `${process.pid}.json`), JSON.stringify({
       pid: process.pid,
       sessionId: claudeSessionId,
@@ -55,10 +57,10 @@ async function setupUnifiedPanelFixture(t, { withClaude = true, antigravityConve
       pidDomain,
       messagingSocketPath: claudePipe.pipePath,
     }));
-    const keyHash = hash(claudePipe.pipePath.toLowerCase());
+    const keyHash = hash(canonicalClaudeSocket(claudePipe.pipePath));
     fs.writeFileSync(path.join(registryDir, `${process.pid}.${keyHash}.key`), JSON.stringify({
       peerToken: token,
-      procStartFt: procStart,
+      [keyStartField]: procStart,
       pidDomain,
     }));
   }
