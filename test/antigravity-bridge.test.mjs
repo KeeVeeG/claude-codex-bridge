@@ -1490,7 +1490,7 @@ test('2A-M5: Antigravity caller_unverified in bridge_doctor does not corrupt cla
   assert.equal(docLiveClaude.application, 'antigravity');
   assert.equal(docLiveClaude.checks.find(c => c.name === 'caller')?.status, 'warning');
   assert.equal(docLiveClaude.checks.find(c => c.name === 'claude_inbox')?.status, 'pass');
-  assert.match(docLiveClaude.checks.find(c => c.name === 'platform')?.detail, /Claude Code, Codex, and Google Antigravity/);
+  assert.match(docLiveClaude.checks.find(c => c.name === 'platform')?.detail, /Claude Code, Codex, Google Antigravity, and OpenCode/);
 
   // 2. With NO Claude sessions registered, claude_inbox is 'fail' (target_unavailable), NOT 'warning' (target_unverified).
   const docNoClaude = await executeBridgeTool('bridge_doctor', {}, {

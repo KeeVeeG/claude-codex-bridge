@@ -1265,7 +1265,7 @@ test('Post-Review 4 (MEDIUM): bridge_doctor from Antigravity-alone gives multi-p
     assert.equal(report.diagnosis?.reason, 'route_unavailable', `${platform}: ${JSON.stringify(report.diagnosis)}`);
     assert.match(
       report.diagnosis?.next_action ?? '',
-      /Start a live Claude Code session or Codex task/i,
+      /Start a live Claude Code, Codex, or OpenCode conversation so Antigravity has a reachable peer\./i,
       `${platform} must show multi-peer guidance instead of blaming uninstalled Codex`,
     );
   }

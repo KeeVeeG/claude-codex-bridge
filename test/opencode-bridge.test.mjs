@@ -1,0 +1,495 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import test from 'node:test';
+import { executeBridgeTool } from '../lib/bridge-service.mjs';
+import { canonicalClaudeSocket } from '../lib/providers/claude/sessions.mjs';
+import { publishCodexHost } from '../lib/providers/codex/host.mjs';
+import { OPENCODE_META_KEY, STANDALONE_REPLY_HINT } from '../lib/providers/opencode/caller.mjs';
+import { basicAuthHeader } from '../lib/providers/opencode/service.mjs';
+import { runMcpServer } from '../scripts/mcp.mjs';
+import { encodeFrame, messageTool, mockPipe, nativeFixture } from './native-helpers.mjs';
+
+const procStart = process.platform === 'win32' ? '133700000000000000' : 'Thu Oct  8 02:03:04 2026';
+const pidDomain = process.platform === 'win32' ? `win32:${os.hostname().toLowerCase()}` : 'darwin';
+const listThreadsTool = {
+  name: 'list_threads',
+  namespace: 'codex_app',
+  inputSchema: { type: 'object', properties: { limit: { type: 'integer' } } },
+};
+
+async function startOpenCodeServer(t, { password = 'BRIDGE_OC_PW', version = '2.5.0', pid = process.pid, v1Mode = false, sessions = new Map(), active = {} } = {}) {
+  const sockets = new Set();
+  const prompts = [];
+  const server = http.createServer((req, res) => {
+    req.on('error', () => {});
+    res.on('error', () => {});
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      let body = null;
+      try { body = raw ? JSON.parse(raw) : null; } catch { body = null; }
+
+      if (req.url === '/api/info') {
+        if (v1Mode) { res.writeHead(404); res.end('Not Found'); return; }
+        if (password && req.headers.authorization !== basicAuthHeader('opencode', password)) {
+          res.writeHead(401); res.end(); return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ version, pid }));
+        return;
+      }
+      if (password && req.headers.authorization !== basicAuthHeader('opencode', password)) {
+        res.writeHead(401); res.end(); return;
+      }
+      if (req.method === 'GET' && req.url === '/api/session/active') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: active }));
+        return;
+      }
+      if (req.method === 'GET' && req.url.startsWith('/api/session?')) {
+        const list = [...sessions.values()].filter(s => !s.parentID && !s.time?.archived);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: list, cursor: { next: null } }));
+        return;
+      }
+      const promptMatch = /^\/api\/session\/([^/]+)\/prompt$/.exec(req.url);
+      if (req.method === 'POST' && promptMatch) {
+        const sessionId = decodeURIComponent(promptMatch[1]);
+        const found = sessions.get(sessionId);
+        if (!found) { res.writeHead(404); res.end(); return; }
+        if (found.time?.archived) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { code: 'session_archived' } }));
+          return;
+        }
+        prompts.push({ sessionId, ...body });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: { id: body.id } }));
+        return;
+      }
+      if (req.method === 'GET' && req.url.startsWith('/api/session/')) {
+        const sessionId = decodeURIComponent(req.url.slice('/api/session/'.length));
+        const found = sessions.get(sessionId);
+        if (!found) { res.writeHead(404); res.end(); return; }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: found }));
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+  });
+  server.on('connection', socket => {
+    sockets.add(socket);
+    socket.on('error', () => {});
+    socket.once('close', () => sockets.delete(socket));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); });
+  });
+  t.after(async () => {
+    for (const s of sockets) s.destroy();
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+  });
+  return { url: `http://127.0.0.1:${server.address().port}`, password, version, pid, prompts, sessions };
+}
+
+async function setupClaudeFixture(t, root, cwd) {
+  const registryDir = path.join(root, `claude-reg-${crypto.randomUUID().slice(0, 8)}`);
+  fs.mkdirSync(registryDir, { recursive: true });
+  const pipe = await mockPipe(t);
+  const sessionId = crypto.randomUUID();
+  const record = {
+    pid: process.pid,
+    sessionId,
+    entrypoint: 'cli',
+    procStart,
+    pidDomain,
+    messagingSocketPath: pipe.pipePath,
+    cwd,
+    name: 'Claude Live',
+    status: 'idle',
+  };
+  fs.writeFileSync(path.join(registryDir, `${process.pid}.json`), JSON.stringify(record));
+  const keyHash = crypto.createHash('sha256').update(canonicalClaudeSocket(pipe.pipePath)).digest('hex');
+  fs.writeFileSync(path.join(registryDir, `${process.pid}.${keyHash}.key`), JSON.stringify({
+    peerToken: '3'.repeat(32),
+    [process.platform === 'win32' ? 'procStartFt' : 'procStart']: procStart,
+    pidDomain,
+  }));
+  const processProbe = async pid => (pid === process.pid ? { start: procStart } : { missing: true });
+  const userFrames = () => pipe.messages.filter(m => m.message?.type === 'user');
+  return { registryDir, sessionId, pipe, processProbe, userFrames };
+}
+
+async function setupCodexFixture(t, cwd, threadId = 'codex-task-1') {
+  const sentPrompts = [];
+  const pipe = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') {
+        socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, result: { tools: [messageTool, listThreadsTool] } }));
+      } else if (message.method === 'tools/call' && message.params?.tool === 'list_threads') {
+        socket.write(encodeFrame({
+          jsonrpc: '2.0',
+          id: message.id,
+          result: {
+            success: true,
+            contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: threadId, kind: 'codex', hostId: 'local', title: 'Codex Task', status: 'idle', cwd }] }) }],
+          },
+        }));
+      } else if (message.method === 'tools/call' && message.params?.tool === 'send_message_to_thread') {
+        sentPrompts.push(message.params.arguments);
+        socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, result: { success: true, contentItems: [] } }));
+      }
+    },
+  });
+  return { pipe, threadId, sentPrompts };
+}
+
+async function createInMemoryMcp(t, { env = {}, clientInfo = { name: 'opencode', version: '2.5.0' }, executor } = {}) {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const done = runMcpServer({ input, output, env, ...(executor ? { executor } : {}) });
+  const pending = new Map();
+  let buf = '';
+  output.setEncoding('utf8');
+  output.on('data', chunk => {
+    buf += chunk;
+    for (;;) {
+      const nl = buf.indexOf('\n');
+      if (nl < 0) break;
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const resolve = pending.get(msg.id);
+        pending.delete(msg.id);
+        resolve(msg);
+      }
+    }
+  });
+  let idSeq = 1;
+  const rpc = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = idSeq++;
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`Timeout on ${method}`)); }, 10_000);
+    pending.set(id, msg => { clearTimeout(timer); resolve(msg); });
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+  });
+  const notify = (method, params = {}) => input.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+  t.after(async () => { input.end(); await done; });
+  await rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo });
+  notify('notifications/initialized', {});
+  return { rpc };
+}
+
+test('4-app cross-messaging: OpenCode <-> Claude, Codex, Antigravity with standalone replyHint, queued receipts, subagent & same-app refusals', async t => {
+  const fixture = await nativeFixture(t);
+  const claude = await setupClaudeFixture(t, fixture.root, fixture.cwd);
+  const codex = await setupCodexFixture(t, fixture.cwd, 'codex-main-1');
+  publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipe.pipePath, threadId: codex.threadId });
+
+  const ocSessions = new Map([
+    ['ses_oc_main', { id: 'ses_oc_main', title: 'OpenCode Main', location: { directory: fixture.cwd }, projectID: 'proj-1', time: { updated: 1765274400000 } }],
+    ['ses_oc_child', { id: 'ses_oc_child', parentID: 'ses_oc_main', title: 'OpenCode Subagent', time: { updated: 1765274400000 } }],
+    ['ses_oc_arch', { id: 'ses_oc_arch', title: 'OpenCode Archived', time: { updated: 1765274400000, archived: 1765274500000 } }],
+  ]);
+  const ocServer = await startOpenCodeServer(t, { sessions: ocSessions, active: { ses_oc_main: { type: 'running' } } });
+  const xdgState = path.join(fixture.root, 'xdg-state');
+  fs.mkdirSync(path.join(xdgState, 'opencode'), { recursive: true });
+  fs.writeFileSync(path.join(xdgState, 'opencode', 'service.json'), JSON.stringify({
+    url: ocServer.url, pid: ocServer.pid, version: ocServer.version, password: ocServer.password,
+  }));
+
+  const agSent = [];
+  const antigravity = {
+    async list() { return { conversations: [{ conversation_id: 'ag-main-1', title: 'AG Main', status: 'idle' }], warnings: [] }; },
+    async get({ conversationId }) { return { conversation_id: conversationId, title: 'AG Main', status: 'idle' }; },
+    async send(payload) { agSent.push(payload); return { status: 'submitted', targetStatus: 'idle' }; },
+    async probe() { return { configured: true, reachable: true, mode: 'direct', binaryAvailable: true, detail: 'OK' }; },
+  };
+
+  const ocContext = {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    opencodeClient: true,
+    metadata: { [OPENCODE_META_KEY]: 'ses_oc_main' },
+    env: { XDG_STATE_HOME: xdgState, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    antigravity,
+  };
+  const standaloneOcContext = {
+    ...ocContext,
+    env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  };
+  const claudeContext = {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    parentPid: process.pid,
+    env: { CLAUDE_CODE_MESSAGING_SOCKET: claude.pipe.pipePath, XDG_STATE_HOME: xdgState, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    antigravity,
+  };
+  const codexContext = {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    metadata: { 'openai/threadId': codex.threadId },
+    env: { CODEX_APP_TOOLS_PIPE_PATH: codex.pipe.pipePath, XDG_STATE_HOME: xdgState, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    antigravity,
+  };
+  const agContext = {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    antigravityClient: true,
+    metadata: { 'antigravity/conversationId': 'ag-main-1' },
+    env: { XDG_STATE_HOME: xdgState, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    antigravity,
+  };
+
+  // 1. list_conversations({ app: 'opencode' }) returns only root non-archived sessions with running status
+  const listed = await executeBridgeTool('list_conversations', { app: 'opencode' }, claudeContext);
+  assert.equal(listed.app, 'opencode');
+  assert.deepEqual(listed.conversations.map(c => [c.id, c.status, c.title]), [['ses_oc_main', 'running', 'OpenCode Main']]);
+
+  // 2. OpenCode -> Claude (live + standalone replyHint)
+  const ocToCl = await executeBridgeTool('send', { app: 'claude', target_id: claude.sessionId, message: 'Hello Claude from OC', message_id: 'oc-cl-1' }, ocContext);
+  assert.equal(ocToCl.delivery.status, 'submitted');
+  assert.deepEqual(ocToCl.delivery.from, { app: 'opencode', id: 'ses_oc_main' });
+  assert.match(claude.userFrames()[0].message.message.content, /from-name="OpenCode session ses_oc_main"/);
+  assert.match(claude.userFrames()[0].message.message.content, /^\[From OpenCode session "ses_oc_main"; bridge message "oc-cl-1"\]$/m);
+
+  await executeBridgeTool('send', { app: 'claude', target_id: claude.sessionId, message: 'Hello from standalone OC', message_id: 'oc-cl-2' }, standaloneOcContext);
+  assert.match(claude.userFrames()[1].message.message.content, /Return transport to the sender’s standalone OpenCode session is not verified/);
+
+  // 3. Claude -> OpenCode (queued receipt, idempotent replay, id_conflict)
+  const clToOc = await executeBridgeTool('send', { app: 'opencode', target_id: 'ses_oc_main', message: 'Hello OC from Claude', message_id: 'cl-oc-1' }, claudeContext);
+  assert.equal(clToOc.delivery.status, 'submitted');
+  assert.equal(clToOc.delivery.accepted_into_queue, true);
+  assert.equal(clToOc.summary, 'Accepted into the recipient’s queue. No resend needed.');
+  assert.equal(ocServer.prompts.length, 1);
+  assert.equal(ocServer.prompts[0].id, 'msg_bridge_cloc1');
+  assert.equal(ocServer.prompts[0].delivery, 'queue');
+  assert.equal(ocServer.prompts[0].resume, true);
+  assert.match(ocServer.prompts[0].text, /<cross-session-message from-kind="claude"/);
+
+  const clReplay = await executeBridgeTool('send', { app: 'opencode', target_id: 'ses_oc_main', message: 'Hello OC from Claude', message_id: 'cl-oc-1' }, claudeContext);
+  assert.equal(clReplay.outcome.reason, 'already_submitted');
+  assert.equal(ocServer.prompts.length, 1);
+
+  await assert.rejects(
+    executeBridgeTool('send', { app: 'opencode', target_id: 'ses_oc_main', message: 'Mutated body', message_id: 'cl-oc-1' }, claudeContext),
+    err => err.reason === 'id_conflict',
+  );
+
+  // 4. OpenCode -> Codex Desktop (does NOT crash on who.endpoint.entrypoint, formats header & propagates standalone replyHint)
+  const ocToCx = await executeBridgeTool('send', { app: 'codex', target_id: codex.threadId, message: 'Hello Codex from OC', message_id: 'oc-cx-1' }, ocContext);
+  assert.equal(ocToCx.delivery.status, 'submitted');
+  assert.match(codex.sentPrompts[0].prompt, /^\[From OpenCode session "ses_oc_main"; bridge message "oc-cx-1"\]/);
+
+  await executeBridgeTool('send', { app: 'codex', target_id: codex.threadId, message: 'Standalone to Codex', message_id: 'oc-cx-2' }, standaloneOcContext);
+  assert.match(codex.sentPrompts[1].prompt, /Return transport to the sender’s standalone OpenCode session is not verified/);
+
+  // 5. Codex -> OpenCode (normal + pre-delivery rejection of child/archived targets)
+  const cxToOc = await executeBridgeTool('send', { app: 'opencode', target_id: 'ses_oc_main', message: 'Hello OC from Codex', message_id: 'cx-oc-1' }, codexContext);
+  assert.equal(cxToOc.delivery.accepted_into_queue, true);
+  assert.equal(ocServer.prompts.length, 2);
+
+  await assert.rejects(
+    executeBridgeTool('send', { app: 'opencode', target_id: 'ses_oc_child', message: 'No subagents', message_id: 'cx-oc-child' }, codexContext),
+    err => err.reason === 'target_unavailable' && err.outcome?.delivered === false,
+  );
+  await assert.rejects(
+    executeBridgeTool('send', { app: 'opencode', target_id: 'ses_oc_arch', message: 'No archived', message_id: 'cx-oc-arch' }, codexContext),
+    err => err.reason === 'target_unavailable' && err.outcome?.delivered === false,
+  );
+  assert.equal(ocServer.prompts.length, 2, 'rejected child/archived targets must not send HTTP POST');
+
+  // 6. OpenCode <-> Antigravity (title uses displayName & propagates standalone replyHint)
+  const ocToAg = await executeBridgeTool('send', { app: 'antigravity', target_id: 'ag-main-1', message: 'Hello AG from OC', message_id: 'oc-ag-1' }, standaloneOcContext);
+  assert.equal(ocToAg.delivery.status, 'submitted');
+  assert.equal(agSent[0].title, 'Bridge message from OpenCode');
+  assert.match(agSent[0].text, new RegExp(STANDALONE_REPLY_HINT));
+
+  const agToOc = await executeBridgeTool('send', { app: 'opencode', target_id: 'ses_oc_main', message: 'Hello OC from AG', message_id: 'ag-oc-1' }, agContext);
+  assert.equal(agToOc.delivery.accepted_into_queue, true);
+  assert.equal(ocServer.prompts.length, 3);
+
+  // 7. Same-app rejection (opencode -> opencode -> wrong_tool) and bridge_panel rejection
+  await assert.rejects(
+    executeBridgeTool('send', { app: 'opencode', target_id: 'ses_oc_main', message: 'Self', message_id: 'oc-self' }, ocContext),
+    err => err.reason === 'wrong_tool',
+  );
+  await assert.rejects(
+    executeBridgeTool('bridge_panel', {}, ocContext),
+    err => err.reason === 'wrong_tool',
+  );
+
+  // 8. Subagent OpenCode caller refused with access_denied across send, list_deliveries, list_conversations, and bridge_doctor
+  const subagentContext = { ...ocContext, metadata: { [OPENCODE_META_KEY]: 'ses_oc_child' } };
+  await assert.rejects(
+    executeBridgeTool('send', { app: 'claude', target_id: claude.sessionId, message: 'Blocked' }, subagentContext),
+    err => err.reason === 'access_denied',
+  );
+  await assert.rejects(
+    executeBridgeTool('list_deliveries', {}, subagentContext),
+    err => err.reason === 'access_denied',
+  );
+  await assert.rejects(
+    executeBridgeTool('list_conversations', { app: 'claude' }, subagentContext),
+    err => err.reason === 'access_denied',
+  );
+  const subDoc = await executeBridgeTool('bridge_doctor', {}, subagentContext);
+  assert.equal(subDoc.ready, false);
+  assert.equal(subDoc.checks.find(c => c.name === 'caller').status, 'fail');
+  assert.equal(subDoc.issues.find(i => i.check === 'caller').reason, 'access_denied');
+});
+
+test('bridge_doctor symmetric 4-app readiness, peer downgrade, isRelevant non-intrusiveness, and v1 protocol_incompatible diagnosis', async t => {
+  const fixture = await nativeFixture(t);
+  const claude = await setupClaudeFixture(t, fixture.root, fixture.cwd);
+
+  // 1. Non-OpenCode user (no OpenCode env/service.json/staged runtime): ZERO opencode_* checks!
+  const nonOcDoctor = await executeBridgeTool('bridge_doctor', {}, {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    parentPid: process.pid,
+    env: { CLAUDE_CODE_MESSAGING_SOCKET: claude.pipe.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  });
+  assert.equal(nonOcDoctor.checks.some(c => c.name.startsWith('opencode_')), false, 'isRelevant must keep doctor quiet for non-OpenCode users');
+
+  // 2. OpenCode caller + live OpenCode v2 + live Claude (Codex offline) -> Codex checks downgrade to warning, ready === true!
+  const ocSessions = new Map([['ses_doc_1', { id: 'ses_doc_1', title: 'Doc Session', time: { updated: 1765274400000 } }]]);
+  const ocServer = await startOpenCodeServer(t, { sessions: ocSessions });
+  const xdgState = path.join(fixture.root, 'xdg-doc');
+  fs.mkdirSync(path.join(xdgState, 'opencode'), { recursive: true });
+  fs.writeFileSync(path.join(xdgState, 'opencode', 'service.json'), JSON.stringify({
+    url: ocServer.url, pid: ocServer.pid, version: ocServer.version, password: ocServer.password,
+  }));
+
+  const ocDoctorReady = await executeBridgeTool('bridge_doctor', {}, {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    opencodeClient: true,
+    metadata: { [OPENCODE_META_KEY]: 'ses_doc_1' },
+    env: { XDG_STATE_HOME: xdgState, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  });
+  assert.equal(ocDoctorReady.application, 'opencode');
+  assert.equal(ocDoctorReady.ready, true, JSON.stringify(ocDoctorReady));
+  assert.equal(ocDoctorReady.checks.find(c => c.name === 'opencode_service').status, 'pass');
+  assert.equal(ocDoctorReady.checks.every(c => c.status !== 'fail'), true);
+  assert.doesNotMatch(JSON.stringify(ocDoctorReady), new RegExp(ocServer.password));
+
+  // 3. Claude caller + live OpenCode v2 (Codex offline) -> Codex checks downgrade to warning, ready === true!
+  const clDoctorViaOc = await executeBridgeTool('bridge_doctor', {}, {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    parentPid: process.pid,
+    env: { CLAUDE_CODE_MESSAGING_SOCKET: claude.pipe.pipePath, XDG_STATE_HOME: xdgState, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  });
+  assert.equal(clDoctorViaOc.application, 'claude');
+  assert.equal(clDoctorViaOc.ready, true, JSON.stringify(clDoctorViaOc));
+
+  // 4. OpenCode caller on OpenCode v1 server (404 on /api/info) -> opencode_service fail (protocol_incompatible), ready: false!
+  const v1Server = await startOpenCodeServer(t, { v1Mode: true });
+  const v1Doctor = await executeBridgeTool('bridge_doctor', {}, {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    opencodeClient: true,
+    metadata: { [OPENCODE_META_KEY]: 'ses_doc_1' },
+    env: { MULTI_AGENT_BRIDGE_OPENCODE_URL: v1Server.url, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  });
+  assert.equal(v1Doctor.application, 'opencode');
+  assert.equal(v1Doctor.ready, false);
+  assert.equal(v1Doctor.checks.find(c => c.name === 'opencode_service').status, 'fail');
+  assert.equal(v1Doctor.diagnosis?.reason, 'protocol_incompatible');
+  assert.match(v1Doctor.diagnosis?.next_action ?? '', /OpenCode v2/);
+
+  // 5. OpenCode caller in --standalone mode -> ready: false (own return route unverified)
+  const standaloneDoc = await executeBridgeTool('bridge_doctor', {}, {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    opencodeClient: true,
+    metadata: { [OPENCODE_META_KEY]: 'ses_doc_1' },
+    env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  });
+  assert.equal(standaloneDoc.application, 'opencode');
+  assert.equal(standaloneDoc.ready, false);
+  assert.equal(standaloneDoc.checks.find(c => c.name === 'opencode_service').status, 'fail');
+  assert.equal(standaloneDoc.diagnosis?.reason, 'route_unavailable');
+});
+
+test('MCP server detects clientInfo.name === "opencode", refuses claude_mod_inbox, and emits opencode reloadAdvice', async t => {
+  const fixture = await nativeFixture(t);
+  const installRoot = path.join(fixture.root, 'install-stage');
+  fs.mkdirSync(path.join(installRoot, 'config'), { recursive: true });
+  fs.writeFileSync(path.join(installRoot, 'config', 'plugin-source.json'), JSON.stringify({ version: '99.0.0' }));
+
+  const ocSessions = new Map([['ses_mcp_1', { id: 'ses_mcp_1', title: 'MCP OC', time: { updated: 1765274400000 } }]]);
+  const ocServer = await startOpenCodeServer(t, { sessions: ocSessions });
+
+  const mcp = await createInMemoryMcp(t, {
+    clientInfo: { name: 'opencode', version: '2.5.0' },
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+      MULTI_AGENT_BRIDGE_INSTALL_ROOT: installRoot,
+      MULTI_AGENT_BRIDGE_OPENCODE_URL: ocServer.url,
+      MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD: ocServer.password,
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    },
+  });
+
+  // 1. list_deliveries works purely from clientInfo.name === 'opencode' + _meta['ai.opencode/sessionID']
+  const del = await mcp.rpc('tools/call', {
+    name: 'list_deliveries',
+    arguments: {},
+    _meta: { [OPENCODE_META_KEY]: 'ses_mcp_1' },
+  });
+  assert.equal(del.result.isError, undefined, JSON.stringify(del));
+  assert.equal(del.result.structuredContent.application, 'opencode');
+  assert.equal(del.result.structuredContent.sender_id, 'ses_mcp_1');
+
+  // 2. bridge_doctor emits opencode-specific reloadAdvice when installed version differs
+  const doc = await mcp.rpc('tools/call', {
+    name: 'bridge_doctor',
+    arguments: {},
+    _meta: { [OPENCODE_META_KEY]: 'ses_mcp_1' },
+  });
+  assert.equal(doc.result.isError, undefined);
+  assert.equal(doc.result.structuredContent.client, 'opencode');
+  const verCheck = doc.result.structuredContent.checks.find(c => c.name === 'plugin_version');
+  assert.ok(verCheck);
+  assert.match(verCheck.detail, /opencode service restart/);
+
+  // 3. claude_mod_inbox refuses OpenCode callers (unknown tool when client is opencode, and access_denied even if claude-code client passes OpenCode metadata!)
+  const modAttemptFromOc = await mcp.rpc('tools/call', {
+    name: 'claude_mod_inbox',
+    arguments: { action: 'take', session_id: 's', instance: '11111111-1111-4111-8111-111111111111' },
+    _meta: { [OPENCODE_META_KEY]: 'ses_mcp_1' },
+  });
+  assert.ok(modAttemptFromOc.error || modAttemptFromOc.result?.isError);
+
+  const claudeMcp = await createInMemoryMcp(t, {
+    clientInfo: { name: 'claude-code', version: '2.0.0' },
+    env: { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir },
+  });
+  const modWithOcMeta = await claudeMcp.rpc('tools/call', {
+    name: 'claude_mod_inbox',
+    arguments: { action: 'take', session_id: 's', instance: '11111111-1111-4111-8111-111111111111' },
+    _meta: { [OPENCODE_META_KEY]: 'ses_mcp_1' },
+  });
+  assert.equal(modWithOcMeta.result.isError, true);
+  assert.equal(modWithOcMeta.result._meta['multi-agent-bridge/outcome'].outcome.reason, 'access_denied');
+});

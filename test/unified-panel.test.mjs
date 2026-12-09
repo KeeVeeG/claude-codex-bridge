@@ -14,7 +14,7 @@ import { encodeFrame, messageTool, mockPipe, nativeFixture } from './native-help
 
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 
-async function setupUnifiedPanelFixture(t, { withClaude = true, antigravityConversations = new Map(), noticeFailure } = {}) {
+async function setupUnifiedPanelFixture(t, { withClaude = true, antigravityConversations = new Map(), opencodePages = null, opencodeSessions = new Map(), noticeFailure } = {}) {
   const fixture = await nativeFixture(t);
   const owner = `codex-owner-${crypto.randomUUID()}`;
   const claudeConfigDir = path.join(fixture.root, 'claude-config');
@@ -104,6 +104,44 @@ async function setupUnifiedPanelFixture(t, { withClaude = true, antigravityConve
     },
   };
 
+  const ocSent = [];
+  const ocState = {
+    sessions: new Map(opencodeSessions),
+    pages: opencodePages,
+    listError: null,
+    sendError: null,
+  };
+  const opencode = opencodePages || opencodeSessions.size > 0 ? {
+    async list({ cursor }) {
+      if (ocState.listError) throw ocState.listError;
+      if (ocState.pages) {
+        const key = cursor ?? 'first';
+        const page = ocState.pages.get(key);
+        if (!page) throw failure('Invalid OpenCode pagination cursor.', 'invalid_argument');
+        return { conversations: page.sessions, nextCursor: page.nextCursor ?? null, warnings: [] };
+      }
+      return {
+        conversations: [...ocState.sessions.values()].filter(s => !s.archived && !s.parentID),
+        nextCursor: null,
+        warnings: [],
+      };
+    },
+    async get({ sessionId }) {
+      const found = ocState.sessions.get(sessionId);
+      if (!found) throw failure('The selected OpenCode session was not found.', 'target_unavailable');
+      return { session: found, isChild: Boolean(found.parentID), isArchived: Boolean(found.archived) };
+    },
+    async send({ sessionId, id, text, metadata }) {
+      if (ocState.sendError) throw ocState.sendError;
+      const found = ocState.sessions.get(sessionId);
+      if (!found || found.archived || found.parentID) {
+        throw failure('The selected OpenCode session is unavailable.', 'target_unavailable');
+      }
+      ocSent.push({ sessionId, id, text, metadata });
+      return { status: 'queued', queue_id: id, acknowledged: true };
+    },
+  } : undefined;
+
   const context = {
     stateDir: fixture.stateDir,
     registryDir,
@@ -115,10 +153,11 @@ async function setupUnifiedPanelFixture(t, { withClaude = true, antigravityConve
     },
     processProbe: async () => ({ start: procStart }),
     antigravity,
+    ...(opencode ? { opencode } : {}),
   };
 
   const claudeFrames = () => (claudePipe?.messages ?? []).filter(entry => entry.message?.type === 'user');
-  return { ...fixture, owner, claudeSessionId, claudePipe, claudeFrames, notices, failureMode, agState, agSent, context };
+  return { ...fixture, owner, claudeSessionId, claudePipe, claudeFrames, notices, failureMode, agState, agSent, ocState, ocSent, context };
 }
 
 test('bridge_panel returns both Claude and Antigravity sessions with provider descriptors and zero noise when Antigravity is absent', async t => {
@@ -132,13 +171,19 @@ test('bridge_panel returns both Claude and Antigravity sessions with provider de
   assert.equal(panel.owner_thread_id, f.owner);
   assert.equal(panel.application, 'codex');
   assert.equal(panel.default_app, 'claude');
-  assert.deepEqual(panel.providers.map(p => [p.id, p.accent]), [['claude', '#D97757'], ['antigravity', '#4F8EF7']]);
+  assert.deepEqual(panel.providers.map(p => [p.id, p.accent]), [
+    ['claude', '#D97757'],
+    ['antigravity', '#4F8EF7'],
+    ['opencode', '#10B981'],
+  ]);
   assert.equal(panel.providers.every(p => !('entrypoint_labels' in p) && !('reason_overrides' in p)), true, 'public providers stay compact');
 
   const metaCatalog = panel[PANEL_CATALOG];
   assert.equal(metaCatalog.default_app, 'claude');
   assert.equal(metaCatalog.providers.find(p => p.id === 'claude').entrypoint_labels.cli, 'Claude CLI');
   assert.ok(metaCatalog.providers.find(p => p.id === 'antigravity').reason_overrides.route_unavailable);
+  assert.ok(metaCatalog.providers.find(p => p.id === 'opencode').reason_overrides.route_unavailable);
+  assert.ok(metaCatalog.providers.find(p => p.id === 'opencode').reason_overrides.protocol_incompatible);
 
   const byKey = new Map(panel.sessions.map(s => [`${s.app}:${s.session_id}`, s]));
   assert.equal(byKey.get(`claude:${f.claudeSessionId}`)?.live, true);
@@ -503,4 +548,100 @@ test('bridge_panel parses numeric-string Antigravity updated_at timestamps and i
   const contacts = await listAllBridgeContacts({ stateDir: f.stateDir, ownerThreadId: f.owner });
   assert.equal(contacts.byApp.get('claude')?.contacts.has(f.claudeSessionId), true, 'Claude manual contact survives damaged AG partition');
   assert.equal(contacts.warnings.length, 1, 'corrupted partition emits one deduplicated manual warning');
+});
+
+test('bridge_panel supports OpenCode cursor pagination, manual/<owner>/opencode/state.json isolation, history, and manual send', async t => {
+  const ocSessions = new Map([
+    ['ses_page1_a', { id: 'ses_page1_a', title: 'OpenCode Page 1', status: 'running', location: { directory: 'C:/work/oc1' }, projectID: 'proj-oc1', time: { updated: 1765274400000 } }],
+    ['ses_page2_b', { id: 'ses_page2_b', title: 'OpenCode Page 2', status: 'idle', location: { directory: 'C:/work/oc2' }, projectID: 'proj-oc2', time: { updated: 1765270800000 } }],
+  ]);
+  const ocPages = new Map([
+    ['first', { sessions: [ocSessions.get('ses_page1_a')], nextCursor: 'oc_cur_2' }],
+    ['oc_cur_2', { sessions: [ocSessions.get('ses_page2_b')], nextCursor: null }],
+  ]);
+  const f = await setupUnifiedPanelFixture(t, { withClaude: true, opencodeSessions: ocSessions, opencodePages: ocPages });
+
+  // Seed a historical Codex <-> OpenCode exchange on the page-2 session to verify last_contact_at survives pagination.
+  const ownerLedger = createSession({ stateDir: f.stateDir, threadId: f.owner, cwd: f.cwd });
+  const ocLedger = createSession({ stateDir: f.stateDir, threadId: 'opencode:ses_page2_b', cwd: f.cwd });
+  const toOc2 = { from: { kind: 'codex', id: f.owner }, to: { kind: 'opencode', id: 'ses_page2_b' } };
+  const fromOc2 = { from: { kind: 'opencode', id: 'ses_page2_b' }, to: { kind: 'codex', id: f.owner } };
+  recordMessage(ownerLedger, { id: 'oc-hist-1', direction: 'to_opencode', route: toOc2, message: 'Earlier Codex -> OpenCode' });
+  finishMessage(ownerLedger, 'oc-hist-1', { status: 'submitted', route: toOc2 });
+  recordMessage(ocLedger, { id: 'oc-hist-2', direction: 'to_codex', route: fromOc2, message: 'Earlier OpenCode -> Codex' });
+  finishMessage(ocLedger, 'oc-hist-2', { status: 'submitted', route: fromOc2 });
+
+  // Page 1 returns OpenCode page-1 live session plus wrapped cursor for OpenCode page 2.
+  const page1 = await executeBridgeTool('bridge_panel', {}, f.context);
+  assert.deepEqual(page1.providers.map(p => [p.id, p.accent]), [
+    ['claude', '#D97757'],
+    ['antigravity', '#4F8EF7'],
+    ['opencode', '#10B981'],
+  ]);
+  assert.equal(page1.sessions.some(s => s.app === 'opencode' && s.session_id === 'ses_page1_a' && s.status === 'running' && s.live), true);
+  const nextCursor = page1[PANEL_CATALOG].next_cursor;
+  assert.equal(typeof nextCursor, 'string');
+  assert.ok(nextCursor.length > 0 && nextCursor.length <= 512);
+
+  // Page 2 routes to OpenCode, returns ses_page2_b as live: true with its preserved last_contact_at, and clears next_cursor.
+  const page2 = await executeBridgeTool('bridge_panel', { cursor: nextCursor }, f.context);
+  assert.equal(page2[PANEL_CATALOG].next_cursor, null);
+  const ocPage2Row = page2[PANEL_CATALOG].sessions.find(s => s.app === 'opencode' && s.session_id === 'ses_page2_b');
+  assert.ok(ocPage2Row);
+  assert.equal(ocPage2Row.live, true);
+  assert.equal(ocPage2Row.cwd, 'C:/work/oc2');
+  assert.ok(ocPage2Row.last_contact_at > 0, 'page-2 OpenCode session retains last_contact_at from bridge history');
+
+  // panel_send to OpenCode queues message, sets accepted_into_queue: true, posts Codex owner notice, and partitions manual ledger!
+  const sendRes = await executeBridgeTool('panel_send', {
+    app: 'opencode',
+    session_id: 'ses_page1_a',
+    message: 'Manual hello to OpenCode',
+    message_id: 'oc-manual-1',
+  }, f.context);
+  assert.equal(sendRes.delivery.status, 'submitted');
+  assert.equal(sendRes.delivery.to.app, 'opencode');
+  assert.equal(sendRes.delivery.accepted_into_queue, true);
+  assert.equal(sendRes.manual, true);
+  assert.equal(sendRes.notice_status, 'submitted');
+  assert.equal(f.ocSent.length, 1);
+  assert.equal(f.ocSent[0].id, 'msg_bridge_ocmanual1');
+  assert.match(f.ocSent[0].text, /manual="true"/);
+  assert.match(f.notices[0].arguments.prompt, /^\[User sent to OpenCode session "ses_page1_a"; bridge message "oc-manual-1"; context only\]/);
+
+  // Verify on-disk manual/<ownerKey>/opencode/state.json partition isolation.
+  const ownerKey = hash(f.owner);
+  const ocManualPath = path.join(f.stateDir, 'manual', ownerKey, 'opencode', 'state.json');
+  assert.equal(fs.existsSync(ocManualPath), true);
+  const ocManualLedger = JSON.parse(fs.readFileSync(ocManualPath, 'utf8'));
+  assert.equal(ocManualLedger.app, 'opencode');
+  assert.deepEqual(
+    readManualRecords({ stateDir: f.stateDir, threadId: f.owner, app: 'opencode' }).map(r => r.message),
+    ['Manual hello to OpenCode'],
+  );
+  assert.deepEqual(readManualRecords({ stateDir: f.stateDir, threadId: f.owner, app: 'claude' }), []);
+
+  // panel_history joins both Codex <-> OpenCode directions cleanly with zero warnings.
+  const hist = await executeBridgeTool('panel_history', { app: 'opencode', target_id: 'ses_page2_b' }, f.context);
+  assert.equal(hist.app, 'opencode');
+  assert.equal(hist.session_id, 'ses_page2_b');
+  assert.deepEqual(hist.warnings, []);
+  assert.deepEqual(hist.messages.map(m => [m.id, m.direction, m.message]), [
+    ['oc-hist-1', 'to_opencode', 'Earlier Codex -> OpenCode'],
+    ['oc-hist-2', 'to_codex', 'Earlier OpenCode -> Codex'],
+  ]);
+
+  // OpenCode failure degrades gracefully with sanitized warning (no secret leakage).
+  f.ocState.listError = failure('Raw secret password=TOPSECRET http://127.0.0.1:4096', 'protocol_incompatible');
+  const degraded = await executeBridgeTool('bridge_panel', {}, f.context);
+  assert.equal(degraded.warnings.length, 1);
+  assert.match(degraded.warnings[0], /OpenCode v2/);
+  assert.doesNotMatch(JSON.stringify(degraded), /TOPSECRET/);
+
+  // Invalid v2 panel cursor is rejected fail-closed with invalid_argument.
+  const badV2Cursor = Buffer.from(JSON.stringify({ v: 2, q: [['antigravity', 'bad']] })).toString('base64url');
+  await assert.rejects(
+    executeBridgeTool('bridge_panel', { cursor: badV2Cursor }, f.context),
+    err => err.reason === 'invalid_argument',
+  );
 });

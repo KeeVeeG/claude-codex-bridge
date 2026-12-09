@@ -959,3 +959,109 @@ test('unified multi-provider panel supports Claude, Antigravity, and a synthetic
   findRow('claude', 'shared-id').dispatch('click'); await flush();
   assert.equal(h.node('message').value, 'Claude-only draft');
 });
+
+test('OpenCode works out-of-the-box in ui/bridge.html with zero UI edits across loading, empty, filter, queued receipt, and error banner states', async () => {
+  const { panelProviderDescriptors } = await import('../lib/providers/index.mjs');
+  const descriptors = panelProviderDescriptors();
+  const publicDescriptors = panelProviderDescriptors({ publicOnly: true });
+  const ocDescriptor = descriptors.find(p => p.id === 'opencode');
+  assert.equal(ocDescriptor.accent, '#10B981');
+
+  const h = harness();
+  // 1. Intermediate !ready loading state: provider-neutral copy, never leaks Claude/OpenCode or "Open All".
+  assert.match(h.node('chat-list').textContent, /Loading conversations…/);
+  assert.match(h.node('chat-list').textContent, /Checking connected apps and bridge history\./);
+  assert.doesNotMatch(h.node('chat-list').textContent, /Claude Code|OpenCode|Open All/);
+
+  h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+  await flush();
+
+  // 2. Empty OpenCode state (no OpenCode sessions yet): scoped empty copy on both Messaged and All tabs!
+  h.emit({
+    jsonrpc: '2.0',
+    method: 'ui/notifications/tool-result',
+    params: {
+      structuredContent: { owner_thread_id: 'codex-owner', application: 'codex', default_app: 'claude', providers: publicDescriptors, sessions: [], warnings: [] },
+      _meta: { [CATALOG]: { history_order: 'commit', default_app: 'claude', providers: descriptors, sessions: [], warnings: [], next_cursor: null } },
+    },
+  });
+  await flush();
+  await h.bootstrap;
+
+  const filters = h.node('provider-filters');
+  assert.equal(filters.hidden, false);
+  assert.deepEqual(filters.children.map(p => p.textContent), ['All', 'Claude', 'Antigravity', 'OpenCode']);
+  const ocPill = filters.children.find(p => p.dataset.filterApp === 'opencode');
+  const ocDot = descendants(ocPill).find(n => n.className === 'app-dot');
+  assert.equal(ocDot.style.backgroundColor, '#10B981');
+
+  ocPill.dispatch('click');
+  assert.match(h.node('chat-list').textContent, /No messaged conversations yet/);
+  assert.match(h.node('chat-list').textContent, /Open All to message a conversation in OpenCode\./);
+  h.node('tab-all').dispatch('click');
+  assert.match(h.node('chat-list').textContent, /No conversations found/);
+  assert.match(h.node('chat-list').textContent, /Open a conversation in OpenCode, then refresh the list\./);
+
+  // 3. Live OpenCode session: queued receipt, tooltip, and provider-owned route_unavailable & protocol_incompatible error banners!
+  const ocSessions = [
+    { app: 'opencode', session_id: 'ses_ui_1', title: 'OpenCode Main Chat', cwd: 'C:/work/oc-app', status: 'running', live: true, last_contact_at: 2000, last_activity_at: 3000 },
+  ];
+  h.emit({
+    jsonrpc: '2.0',
+    method: 'ui/notifications/tool-result',
+    params: {
+      structuredContent: { owner_thread_id: 'codex-owner', application: 'codex', default_app: 'claude', providers: publicDescriptors, sessions: ocSessions, warnings: [] },
+      _meta: { [CATALOG]: { history_order: 'commit', default_app: 'claude', providers: descriptors, sessions: ocSessions, warnings: [], next_cursor: null } },
+    },
+  });
+  await flush();
+
+  const ocRow = h.node('chat-list').children.find(n => n.dataset.app === 'opencode' && n.dataset.sessionId === 'ses_ui_1');
+  assert.ok(ocRow);
+  ocRow.dispatch('click'); await flush();
+  const histReq = h.requests('panel_history').at(-1);
+  assert.equal(histReq.message.params.arguments.app, 'opencode');
+  h.reply(histReq, { app: 'opencode', session_id: 'ses_ui_1', messages: [], has_more: false, next_cursor: null, warnings: [] }); await flush();
+  assert.equal(h.node('message').placeholder, 'Message to OpenCode…');
+  assert.equal(h.node('composer-dest').textContent, 'To “OpenCode Main Chat” in OpenCode');
+
+  // OpenCode route_unavailable reason_override banner
+  type(h, 'Test offline banner');
+  h.node('composer').dispatch('submit'); await flush();
+  h.result(h.requests('panel_send').at(-1), errorResult('Message not sent. Service down.', { delivered: false, retry: 'after_fix', reason: 'route_unavailable' }));
+  await flush();
+  assert.equal(h.node('alert-text').textContent, 'Not sent. The OpenCode local service is unavailable. Start OpenCode v2 or run bridge_doctor, then refresh the list. The draft is kept.');
+  assert.ok(alertButton(h, 'Refresh list'));
+
+  // OpenCode protocol_incompatible reason_override banner
+  type(h, 'Test v1 banner');
+  h.node('composer').dispatch('submit'); await flush();
+  h.result(h.requests('panel_send').at(-1), errorResult('Message not sent. OpenCode v1.', { delivered: false, retry: 'after_fix', reason: 'protocol_incompatible' }));
+  await flush();
+  assert.equal(h.node('alert-text').textContent, 'Not sent. This OpenCode server version is not supported. Upgrade to OpenCode v2 (@opencode/cli >= 2.0), then refresh the list. The draft is kept.');
+
+  // Successful queued send to OpenCode
+  type(h, 'Hello OpenCode');
+  h.node('composer').dispatch('submit'); await flush();
+  const ocSend = h.requests('panel_send').at(-1);
+  assert.equal(ocSend.message.params.arguments.app, 'opencode');
+  assert.equal(ocSend.message.params.arguments.session_id, 'ses_ui_1');
+  h.reply(ocSend, {
+    delivery: {
+      message_id: ocSend.message.params.arguments.message_id,
+      message: 'Hello OpenCode',
+      from: { app: 'codex', id: 'codex-owner' },
+      to: { app: 'opencode', id: 'ses_ui_1' },
+      created_at: 3100,
+      status: 'submitted',
+      manual: true,
+      accepted_into_queue: true,
+    },
+    manual: true,
+    notice_status: 'submitted',
+  });
+  await flush();
+  assert.match(h.node('timeline').textContent, /Handed to OpenCode \(queued\)/);
+  const metaNode = descendants(h.node('timeline')).find(n => n.className === 'message-meta');
+  assert.equal(metaNode.title, ocDescriptor.handoff_tooltip);
+});

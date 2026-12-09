@@ -11,7 +11,7 @@ const tests = fs.readdirSync(path.join(root, 'test'))
 if (!tests.length) throw new Error('No tests found in test/.');
 // The lock-recovery stress tests already run several child processes. Running
 // every file concurrently can exhaust their bounded lock-acquisition deadline.
-// Running inside a Claude Code, Codex, or Antigravity session must not lend its runtime identity to the fixtures.
+// Running inside a Claude Code, Codex, Antigravity, or OpenCode session must not lend its runtime identity to the fixtures.
 const env = { ...process.env };
 for (const name of Object.keys(env)) {
   if (
@@ -19,6 +19,7 @@ for (const name of Object.keys(env)) {
     name.startsWith('CLAUDE_CODEX_BRIDGE_') ||
     name.startsWith('CODEX_CLAUDE_BRIDGE_') ||
     name.startsWith('ANTIGRAVITY_') ||
+    name.startsWith('OPENCODE_') ||
     name.startsWith('CLAUDE_CODE_MESSAGING_') ||
     name === 'CODEX_APP_TOOLS_PIPE_PATH' ||
     name === 'CODEX_THREAD_ID'
