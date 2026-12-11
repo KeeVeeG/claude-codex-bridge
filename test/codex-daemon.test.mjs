@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { DaemonUnavailableError, TerminalNotLoadedError, openDaemon, queueTargetRefusal, queueToTerminalThread, readDaemonVersions } from '../lib/providers/codex/daemon.mjs';
+import { codexProvider } from '../lib/providers/codex/index.mjs';
 import { fakeDaemon, fakeQueue } from './codex-daemon-helpers.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -431,4 +432,61 @@ test('the queue route honors the kill switch and refuses a codex.cmd shim', asyn
   await assert.rejects(() => queueToTerminalThread({ threadId: QUEUE_TARGET_ID, text: 'y',
     env: { MULTI_AGENT_BRIDGE_CODEX_BIN: shim, MULTI_AGENT_BRIDGE_DAEMON: '' } }),
     error => error instanceof DaemonUnavailableError && /must point to a native Codex \.exe/.test(error.message));
+});
+
+test('Wave 1C: readDaemonVersions honors AbortSignal and codexProvider.doctor forwards cancellation immediately', async t => {
+  // 1. Pre-aborted signal returns null immediately without waiting for timeout.
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const tPre = Date.now();
+  const preRes = await readDaemonVersions({
+    command: process.execPath,
+    args: ['-e', 'setTimeout(() => {}, 15000)'],
+    signal: preAborted.signal,
+    timeoutMs: 15000,
+  });
+  assert.equal(preRes, null);
+  assert.ok(Date.now() - tPre < 500, 'pre-aborted signal must resolve immediately');
+
+  // 2. Mid-flight abort terminates a hanging version probe immediately.
+  const ac = new AbortController();
+  const abortTimer = setTimeout(() => ac.abort(), 80);
+  const tMid = Date.now();
+  let midRes;
+  try {
+    midRes = await readDaemonVersions({
+      command: process.execPath,
+      args: ['-e', 'setTimeout(() => {}, 15000)'],
+      signal: ac.signal,
+      timeoutMs: 15000,
+    });
+  } finally {
+    clearTimeout(abortTimer);
+  }
+  assert.equal(midRes, null);
+  assert.ok(Date.now() - tMid < 2000, `aborted readDaemonVersions must stop promptly (took ${Date.now() - tMid}ms)`);
+
+  // 3. codexProvider.doctor forwards signal to readDaemonVersions so doctor cancellation terminates it promptly.
+  const fixture = await nativeFixture(t);
+  const docAc = new AbortController();
+  const docTimer = setTimeout(() => docAc.abort(), 100);
+  const tDoc = Date.now();
+  try {
+    await assert.rejects(
+      codexProvider.doctor(
+        { signal: docAc.signal },
+        {
+          platform: 'win32',
+          stateDir: fixture.stateDir,
+          env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+          daemonVersion: { command: process.execPath, args: ['-e', 'setTimeout(() => {}, 15000)'], timeoutMs: 10000 },
+        },
+        { signal: docAc.signal },
+      ),
+      err => err.name === 'AbortError' || err.code === 'ABORT_ERR',
+    );
+  } finally {
+    clearTimeout(docTimer);
+  }
+  assert.ok(Date.now() - tDoc < 2000, `cancelled codexProvider.doctor must abort readDaemonVersions promptly (took ${Date.now() - tDoc}ms)`);
 });

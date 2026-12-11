@@ -562,3 +562,109 @@ test('security L9: OpenCode inheriting CODEX_APP_TOOLS_PIPE_PATH neither publish
   assert.equal(envDoc.application, 'opencode');
   assert.equal(fs.existsSync(path.join(fixture.stateDir, 'codex-host.json')), false);
 });
+
+test('Wave 1C: OpenCode 429/409 busy returns retry=same_id without burning message_id, and restart ECONNREFUSED allows safe retry_failed', async t => {
+  const fixture = await nativeFixture(t);
+  const claude = await setupClaudeFixture(t, fixture.root, fixture.cwd);
+
+  let mode = '429';
+  let sawPrecheckGet = false;
+  let server;
+  const sockets = new Set();
+  const receivedPrompts = [];
+  const startOnPort = port => new Promise((resolve, reject) => {
+    server = http.createServer((req, res) => {
+      req.on('error', () => {});
+      res.on('error', () => {});
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null;
+        if (req.url === '/api/info') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ version: '2.5.0', pid: process.pid }), () => {
+            if (mode === 'close_before_post' && sawPrecheckGet) {
+              for (const s of sockets) s.destroy();
+              server.close();
+            }
+          });
+          return;
+        }
+        if (req.method === 'GET' && req.url === '/api/session/ses_oc_resil') {
+          if (mode === 'close_before_post') sawPrecheckGet = true;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ data: { id: 'ses_oc_resil', title: 'Resil', time: { updated: 1765274400000 } } }));
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/api/session/ses_oc_resil/prompt') {
+          if (mode === '429') { res.writeHead(429); res.end(); return; }
+          if (mode === '409_busy') {
+            res.writeHead(409, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: { code: 'session_compacting', message: 'Compacting' } }));
+            return;
+          }
+          receivedPrompts.push(body);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ data: { id: body.id } }));
+          return;
+        }
+        res.writeHead(404); res.end();
+      });
+    });
+    server.on('connection', s => {
+      sockets.add(s);
+      s.on('error', () => {});
+      s.once('close', () => sockets.delete(s));
+    });
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', () => { server.off('error', reject); resolve(server.address().port); });
+  });
+
+  const port = await startOnPort(0);
+  t.after(async () => {
+    for (const s of sockets) s.destroy();
+    if (server?.listening) await new Promise(resolve => server.close(resolve));
+  });
+
+  const claudeContext = {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    parentPid: process.pid,
+    env: {
+      CLAUDE_CODE_MESSAGING_SOCKET: claude.pipe.pipePath,
+      MULTI_AGENT_BRIDGE_OPENCODE_URL: `http://127.0.0.1:${port}`,
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    },
+  };
+
+  // 1. 429 -> target_busy, delivered: false, retry: same_id
+  await assert.rejects(
+    executeBridgeTool('send', { app: 'opencode', target_id: 'ses_oc_resil', message: 'Busy msg', message_id: 'oc-busy-1' }, claudeContext),
+    err => err.reason === 'target_busy' && err.outcome?.delivered === false && err.outcome?.retry === 'same_id',
+  );
+
+  // 2. 409 compacting -> target_busy, delivered: false, retry: same_id
+  mode = '409_busy';
+  await assert.rejects(
+    executeBridgeTool('send', { app: 'opencode', target_id: 'ses_oc_resil', message: 'Busy msg', message_id: 'oc-busy-1', retry_failed: true }, claudeContext),
+    err => err.reason === 'target_busy' && err.outcome?.delivered === false && err.outcome?.retry === 'same_id',
+  );
+
+  // 3. Server closes between /api/info and POST /prompt -> route_unavailable, NOT uncertain!
+  mode = 'close_before_post';
+  await assert.rejects(
+    executeBridgeTool('send', { app: 'opencode', target_id: 'ses_oc_resil', message: 'Busy msg', message_id: 'oc-busy-1', retry_failed: true }, claudeContext),
+    err => err.reason === 'route_unavailable' && err.outcome?.delivered === false,
+  );
+  const deliveriesBefore = await executeBridgeTool('list_deliveries', {}, claudeContext);
+  assert.equal(deliveriesBefore.deliveries.find(d => d.message_id === 'oc-busy-1')?.status, 'failed');
+
+  // 4. Server comes back up on same port -> retry_failed with same message_id succeeds cleanly!
+  mode = 'ok';
+  await startOnPort(port);
+  const retried = await executeBridgeTool('send', { app: 'opencode', target_id: 'ses_oc_resil', message: 'Busy msg', message_id: 'oc-busy-1', retry_failed: true }, claudeContext);
+  assert.equal(retried.delivery.status, 'submitted');
+  assert.equal(retried.delivery.accepted_into_queue, true);
+  assert.equal(receivedPrompts.length, 1);
+});

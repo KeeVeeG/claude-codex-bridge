@@ -374,3 +374,95 @@ test('security H2 & L10d: listOpenCodeSessions and sendOpenCodePrompt abort stal
   );
   assert.equal(promptHits, beforeHits);
 });
+
+test('Wave 1C: sendOpenCodePrompt classifies pre-connect ECONNREFUSED as route_unavailable (deliveryUnknown=false) and classifies 409/429 accurately', async t => {
+  // 1. Pre-connect ECONNREFUSED between /api/info pre-check and POST /prompt must NOT burn message_id as delivery_unconfirmed!
+  let restartServer;
+  const restartSockets = new Set();
+  restartServer = http.createServer((req, res) => {
+    req.on('error', () => {});
+    res.on('error', () => {});
+    if (req.url === '/api/info') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ version: '2.5.0', pid: process.pid }), () => {
+        // Simulate OpenCode restarting immediately after /api/info responds, before POST /prompt connects.
+        for (const s of restartSockets) s.destroy();
+        restartServer.close();
+      });
+      return;
+    }
+    res.writeHead(500);
+    res.end();
+  });
+  restartServer.on('connection', s => {
+    restartSockets.add(s);
+    s.on('error', () => {});
+    s.once('close', () => restartSockets.delete(s));
+  });
+  await new Promise((resolve, reject) => {
+    restartServer.once('error', reject);
+    restartServer.listen(0, '127.0.0.1', () => { restartServer.off('error', reject); resolve(); });
+  });
+  const restartUrl = `http://127.0.0.1:${restartServer.address().port}`;
+  t.after(async () => {
+    for (const s of restartSockets) s.destroy();
+    if (restartServer.listening) await new Promise(resolve => restartServer.close(resolve));
+  });
+
+  await assert.rejects(
+    sendOpenCodePrompt({
+      sessionId: 'ses_restart_1',
+      messageId: 'msg-restart-1',
+      text: 'Retryable after restart',
+      opencode: { url: restartUrl },
+    }),
+    err => err.reason === 'route_unavailable' && err.deliveryUnknown === false,
+  );
+
+  // 2. HTTP 409 variants & HTTP 429 classification matrix
+  let nextStatus = 409;
+  let nextBody = {};
+  const stub = await startOpenCodeStub(t, (req, res) => {
+    if (req.url === '/api/info') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ version: '2.5.0', pid: process.pid }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/api/session/ses_cls_1/prompt') {
+      res.writeHead(nextStatus, { 'Content-Type': 'application/json' });
+      res.end(typeof nextBody === 'string' ? nextBody : JSON.stringify(nextBody));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const opencode = { url: stub.url };
+
+  const cases = [
+    ['429_rate_limit', 429, { error: { message: 'Too many requests' } }, 'target_busy'],
+    ['409_busy', 409, { error: { code: 'session_busy', message: 'Session is busy' } }, 'target_busy'],
+    ['409_compacting', 409, { error: { code: 'session_compacting', message: 'Compacting context' } }, 'target_busy'],
+    ['409_locked', 409, { error: { message: 'Session locked' } }, 'target_busy'],
+    ['409_in_progress', 409, { error: { code: 'in_progress', message: 'Turn in-progress' } }, 'target_busy'],
+    ['409_queue_full', 409, { error: { code: 'queue_full', message: 'Queue is full' } }, 'target_busy'],
+    ['409_already_running', 409, { error: { message: 'Prompt already running' } }, 'target_busy'],
+    ['409_rate_limit', 409, { error: { code: 'rate_limit', message: 'Rate limit hit' } }, 'target_busy'],
+    ['409_worktree_missing', 409, { error: { code: 'worktree_missing', message: 'Session worktree not found' } }, 'target_unavailable'],
+    ['409_dir_enoent', 409, { error: { message: 'ENOENT: no such file or directory' } }, 'target_unavailable'],
+    ['409_workspace_deleted', 409, { error: { message: 'Workspace directory missing' } }, 'target_unavailable'],
+    ['409_session_closed', 409, { error: { code: 'session_closed', message: 'Session ended' } }, 'target_unavailable'],
+    ['409_id_conflict', 409, { error: { code: 'message_conflict', message: 'Conflicting message ID' } }, 'id_conflict'],
+    ['409_workspace_id_conflict', 409, { error: { message: 'Message ID conflict in workspace' } }, 'id_conflict'],
+    ['409_plain_conflict', 409, 'conflict', 'id_conflict'],
+  ];
+
+  for (const [label, status, body, expectedReason] of cases) {
+    nextStatus = status;
+    nextBody = body;
+    await assert.rejects(
+      sendOpenCodePrompt({ sessionId: 'ses_cls_1', messageId: `msg-${label}`, text: 'Test', opencode }),
+      err => err.reason === expectedReason && err.deliveryUnknown === false,
+      `${label} must map to ${expectedReason} with deliveryUnknown=false`,
+    );
+  }
+});

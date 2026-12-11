@@ -10,6 +10,7 @@ import { findOpenCodeBinary, resolveOpenCodeConfigDir } from '../lib/providers/o
 import {
   basicAuthHeader,
   discoverOpenCodeRegistrations,
+  discoverOpenCodeRegistrationsAsync,
   hasLiveOrDamagedRegistration,
   MAX_SERVICE_FILE_BYTES,
   probeOpenCodeService,
@@ -136,15 +137,15 @@ test('discovery honors priority order (seam > env URL > serviceFile > service.js
       return;
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ version: '2.5.0-beta', pid: 4321 }));
+    res.end(JSON.stringify({ version: '2.5.0-beta', pid: process.pid }));
   });
 
   // service.json is dead -> falls back to live sibling service-beta.json
   fs.writeFileSync(path.join(ocStateDir, 'service.json'), JSON.stringify({
-    url: deadUrl, pid: 1111, version: '2.5.0', password: 'DEAD_PASSWORD',
+    url: deadUrl, pid: 2147483000, version: '2.5.0', password: 'DEAD_PASSWORD',
   }));
   fs.writeFileSync(path.join(ocStateDir, 'service-beta.json'), JSON.stringify({
-    url: liveChannel.url, pid: 4321, version: '2.5.0-beta', password: channelPassword,
+    url: liveChannel.url, pid: process.pid, version: '2.5.0-beta', password: channelPassword,
   }));
 
   const env = { XDG_STATE_HOME: stateHome };
@@ -157,7 +158,7 @@ test('discovery honors priority order (seam > env URL > serviceFile > service.js
   // Explicit MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE overrides default dir and never falls through.
   const explicitFile = path.join(root, 'custom-service.json');
   fs.writeFileSync(explicitFile, JSON.stringify({
-    url: liveChannel.url, pid: 4321, version: '2.5.0-beta', password: channelPassword,
+    url: liveChannel.url, pid: process.pid, version: '2.5.0-beta', password: channelPassword,
   }));
   const byFile = await resolveLiveOpenCodeService({
     env: { ...env, MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: explicitFile },
@@ -203,7 +204,7 @@ test('discovery honors priority order (seam > env URL > serviceFile > service.js
   // Symlinked state directory (Windows junction / POSIX symlink) is refused fail-closed.
   const realTarget = path.join(root, 'real-oc');
   fs.mkdirSync(realTarget, { recursive: true });
-  fs.writeFileSync(path.join(realTarget, 'service.json'), JSON.stringify({ url: liveChannel.url, pid: 4321, version: '2.5.0-beta', password: channelPassword }));
+  fs.writeFileSync(path.join(realTarget, 'service.json'), JSON.stringify({ url: liveChannel.url, pid: process.pid, version: '2.5.0-beta', password: channelPassword }));
   const linkParent = path.join(root, 'link-state');
   fs.mkdirSync(linkParent, { recursive: true });
   const linkedOcDir = path.join(linkParent, 'opencode');
@@ -240,7 +241,7 @@ test('probeOpenCodeService verifies PID/version, classifies v1 404/401/403/503/5
   const redirectTarget = await startStubServer(t, (_req, res) => {
     redirectHit = true;
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ version: '2.5.0', pid: 777 }));
+    res.end(JSON.stringify({ version: '2.5.0', pid: process.pid }));
   });
 
   const stub = await startStubServer(t, (req, res) => {
@@ -250,17 +251,17 @@ test('probeOpenCodeService verifies PID/version, classifies v1 404/401/403/503/5
     if (mode === '503') { res.writeHead(503); res.end('Starting'); return; }
     if (mode === '500') { res.writeHead(500); res.end('Boom'); return; }
     if (mode === 'redirect') { res.writeHead(302, { Location: `${redirectTarget.url}/api/info` }); res.end(); return; }
-    if (mode === 'bad_pid') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ version: '2.5.0', pid: 9999 })); return; }
-    if (mode === 'bad_ver') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ version: '2.4.0', pid: 777 })); return; }
+    if (mode === 'bad_pid') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ version: '2.5.0', pid: process.pid + 1 })); return; }
+    if (mode === 'bad_ver') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ version: '2.4.0', pid: process.pid })); return; }
     if (mode === 'bad_json') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{not-json'); return; }
     assert.equal(req.headers.authorization, expectedAuth);
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ version: '2.5.0', pid: 777 }));
+    res.end(JSON.stringify({ version: '2.5.0', pid: process.pid }));
   });
 
   const serviceFile = path.join(root, 'service.json');
   fs.writeFileSync(serviceFile, JSON.stringify({
-    url: stub.url, pid: 777, version: '2.5.0', password: secretPassword,
+    url: stub.url, pid: process.pid, version: '2.5.0', password: secretPassword,
   }));
   const env = { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: serviceFile };
 
@@ -268,7 +269,7 @@ test('probeOpenCodeService verifies PID/version, classifies v1 404/401/403/503/5
   const ok = await probeOpenCodeService({ env });
   assert.equal(ok.reachable, true);
   assert.equal(ok.version, '2.5.0');
-  assert.equal(ok.pid, 777);
+  assert.equal(ok.pid, process.pid);
   assert.doesNotMatch(JSON.stringify(ok), new RegExp(`${secretPassword}|${expectedAuth.slice(6)}`));
 
   // Failure matrix + password redaction check
@@ -711,4 +712,184 @@ test('security M8 & L10a: rejects UNC/relative service files, pid <= 0, symlinks
   });
   assert.equal(wwDisc.registrations.length, 0);
   assert.equal(wwDisc.issues[0]?.reason, 'state_unavailable');
+});
+
+test('Wave 1C: pre-connect ECONNREFUSED sets route_unavailable with deliveryUnknown=false', async t => {
+  const closed = await startStubServer(t, (_req, res) => { res.writeHead(200); res.end('{}'); });
+  const closedUrl = closed.url;
+  await new Promise(resolve => closed.server.close(resolve));
+
+  await assert.rejects(
+    requestBounded(`${closedUrl}/api/session/ses_1/prompt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'msg_1', text: 'hi' }),
+    }),
+    err => err.reason === 'route_unavailable' && err.deliveryUnknown === false,
+  );
+});
+
+test('Wave 1C: dead-PID service.json skips HTTP probe completely and never leaks Basic Auth header', async t => {
+  const root = makeTempDir(t);
+  let hits = 0;
+  let receivedAuth = null;
+  const bystander = await startStubServer(t, (req, res) => {
+    hits++;
+    receivedAuth = req.headers.authorization ?? null;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ version: '2.5.0', pid: 2147483000 }));
+  });
+
+  const serviceFile = path.join(root, 'service.json');
+  fs.writeFileSync(serviceFile, JSON.stringify({
+    url: bystander.url,
+    pid: 2147483000,
+    version: '2.5.0',
+    password: 'STALE_SECRET_NEVER_LEAK',
+  }));
+  const env = { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: serviceFile };
+
+  const probed = await probeOpenCodeService({ env });
+  assert.equal(probed.reachable, false);
+  assert.equal(probed.reason, 'route_unavailable');
+  assert.equal(hits, 0, 'dead PID registration must not send HTTP requests');
+  assert.equal(receivedAuth, null, 'Basic Auth header must never be sent to a stale port');
+
+  await assert.rejects(
+    resolveLiveOpenCodeService({ env }),
+    err => err.reason === 'route_unavailable' && err.deliveryUnknown === false,
+  );
+  assert.equal(hits, 0);
+
+  // Injected isAlive override: false blocks even process.pid, true allows synthetic PID.
+  const liveFile = path.join(root, 'live-service.json');
+  fs.writeFileSync(liveFile, JSON.stringify({
+    url: bystander.url,
+    pid: process.pid,
+    version: '2.5.0',
+    password: 'STALE_SECRET_NEVER_LEAK',
+  }));
+  const blockedByHook = await probeOpenCodeService({
+    env: { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: liveFile },
+    isAlive: () => false,
+  });
+  assert.equal(blockedByHook.reachable, false);
+  assert.equal(blockedByHook.reason, 'route_unavailable');
+  assert.equal(hits, 0);
+
+  const allowedByHook = await probeOpenCodeService({
+    env,
+    isAlive: pid => pid === 2147483000,
+  });
+  assert.equal(allowedByHook.reachable, true);
+  assert.equal(hits, 1);
+});
+
+test('Wave 1C: atomic-rewrite retry recovers transient empty/truncated JSON without blocking the event loop, and fails closed after stabilization', async t => {
+  const root = makeTempDir(t);
+  const serviceFile = path.join(root, 'service.json');
+  const validPayload = JSON.stringify({ url: 'http://127.0.0.1:4096', pid: process.pid, version: '2.5.0' });
+
+  // 1. Async rewrite retry recovers when empty/truncated service.json finishes writing, while event-loop timers keep firing!
+  fs.writeFileSync(serviceFile, '{"url":"http://127.0.0.1:');
+  let timerTicks = 0;
+  const tickInterval = setInterval(() => { timerTicks++; }, 5);
+  const rewriteTimer = setTimeout(() => {
+    fs.writeFileSync(serviceFile, validPayload);
+  }, 45);
+  let asyncRecovered;
+  try {
+    asyncRecovered = await discoverOpenCodeRegistrationsAsync({
+      env: { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: serviceFile },
+    });
+  } finally {
+    clearInterval(tickInterval);
+    clearTimeout(rewriteTimer);
+  }
+  assert.equal(asyncRecovered.issues.length, 0);
+  assert.equal(asyncRecovered.registrations.length, 1);
+  assert.equal(asyncRecovered.registrations[0].origin, 'http://127.0.0.1:4096');
+  assert.ok(timerTicks >= 1, `event loop must stay responsive during async retries (got ${timerTicks} ticks)`);
+
+  // 2. Permanently truncated file fails closed with state_unavailable after ~250ms stabilization window.
+  const brokenFile = path.join(root, 'broken.json');
+  fs.writeFileSync(brokenFile, '{"url":"http://127.0.0.1:');
+  const t0 = Date.now();
+  const broken = await discoverOpenCodeRegistrationsAsync({
+    env: { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: brokenFile },
+  });
+  const elapsed = Date.now() - t0;
+  assert.equal(broken.registrations.length, 0);
+  assert.equal(broken.issues[0]?.reason, 'state_unavailable');
+  assert.ok(elapsed >= 200 && elapsed < 1500, `stabilization window should be ~250ms, took ${elapsed}ms`);
+
+  // 3. AbortSignal cancels async EBUSY / truncated retry immediately.
+  let ebusyAttempts = 0;
+  const busyFs = {
+    lstatSync: (...a) => fs.lstatSync(...a),
+    realpathSync: (...a) => fs.realpathSync(...a),
+    fstatSync: (...a) => fs.fstatSync(...a),
+    readSync: (...a) => fs.readSync(...a),
+    closeSync: (...a) => fs.closeSync(...a),
+    readdirSync: (...a) => fs.readdirSync(...a),
+    openSync: () => {
+      ebusyAttempts++;
+      const err = new Error('busy');
+      err.code = 'EBUSY';
+      throw err;
+    },
+  };
+  const ac = new AbortController();
+  const abortTimer = setTimeout(() => ac.abort(new Error('cancel-retry')), 35);
+  const tCancel = Date.now();
+  try {
+    await assert.rejects(
+      discoverOpenCodeRegistrationsAsync({
+        env: { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: serviceFile },
+        fsImpl: busyFs,
+        signal: ac.signal,
+      }),
+      err => err.name === 'AbortError' || err.code === 'ABORT_ERR',
+    );
+  } finally {
+    clearTimeout(abortTimer);
+  }
+  assert.ok(ebusyAttempts >= 1);
+  assert.ok(Date.now() - tCancel < 500, 'async retry must cancel promptly on AbortSignal');
+
+  // 4. Sync discoverOpenCodeRegistrations also retries transient truncated JSON and succeeds cleanly.
+  let syncReadCount = 0;
+  const truncatedSyncFs = {
+    lstatSync: target => {
+      const real = fs.lstatSync(target);
+      if (path.resolve(target) === path.resolve(serviceFile)) {
+        const len = syncReadCount < 2 ? 0 : Buffer.byteLength(validPayload);
+        return { ...real, size: len, mtimeMs: Date.now(), isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false };
+      }
+      return real;
+    },
+    realpathSync: (...a) => fs.realpathSync(...a),
+    openSync: (...a) => {
+      syncReadCount++;
+      return fs.openSync(...a);
+    },
+    fstatSync: fd => {
+      const real = fs.fstatSync(fd);
+      const len = syncReadCount <= 2 ? 0 : Buffer.byteLength(validPayload);
+      return { ...real, size: len, isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false };
+    },
+    readSync: (fd, buf, offset, length, position) => {
+      if (syncReadCount <= 2) return 0;
+      return fs.readSync(fd, buf, offset, length, position);
+    },
+    closeSync: (...a) => fs.closeSync(...a),
+    readdirSync: (...a) => fs.readdirSync(...a),
+  };
+  const syncRecovered = discoverOpenCodeRegistrations({
+    env: { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: serviceFile },
+    fsImpl: truncatedSyncFs,
+  });
+  assert.equal(syncReadCount, 3);
+  assert.equal(syncRecovered.issues.length, 0);
+  assert.equal(syncRecovered.registrations.length, 1);
 });

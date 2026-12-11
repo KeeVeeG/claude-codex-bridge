@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
+import { createHash } from 'node:crypto';
+import { EventEmitter, once } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { sendToCodex, listCodexChats } from '../lib/providers/codex/desktop.mjs';
 import { runMcpServer } from '../scripts/mcp.mjs';
@@ -254,4 +255,92 @@ test('LF04: close in the read response preserves a pre-write SSH route failure',
   const f = sshFixture({ closeAfterRead: true });
   await assert.rejects(sendToCodex(options(f)), e => e.reason === 'route_unavailable' && !e.deliveryUnknown);
   assert.equal(f.requests.some(request => request.method === 'turn/start'), false);
+});
+
+test('Wave 1C: listSshCodexChats skips threads that vanish mid-scan (target_unavailable) and still fails on other RPC errors', async () => {
+  function wsFrame(text) {
+    const payload = Buffer.from(text);
+    const header = Buffer.alloc(payload.length < 126 ? 2 : 4);
+    header[0] = 0x81;
+    header[1] = payload.length < 126 ? payload.length : 126;
+    if (header.length === 4) header.writeUInt16BE(payload.length, 2);
+    return Buffer.concat([header, payload]);
+  }
+  function makeCustomSsh(onRequest) {
+    return () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => { child.stdout.end(); child.stdin.destroy(); queueMicrotask(() => child.emit('close', 0, 'SIGTERM')); return true; };
+      let pending = Buffer.alloc(0);
+      let upgraded = false;
+      child.stdin.on('data', chunk => {
+        pending = Buffer.concat([pending, chunk]);
+        if (!upgraded) {
+          const end = pending.indexOf('\r\n\r\n');
+          if (end < 0) return;
+          const headers = pending.subarray(0, end).toString();
+          const key = /Sec-WebSocket-Key: ([^\r]+)/i.exec(headers)[1];
+          const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+          pending = pending.subarray(end + 4);
+          upgraded = true;
+          child.stdout.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+        }
+        for (;;) {
+          if (pending.length < 2) return;
+          const opcode = pending[0] & 15;
+          let length = pending[1] & 127, offset = 2;
+          if (length === 126) { if (pending.length < 4) return; length = pending.readUInt16BE(2); offset = 4; }
+          if (pending.length < offset + 4 + length) return;
+          const mask = pending.subarray(offset, offset + 4);
+          const payload = Buffer.from(pending.subarray(offset + 4, offset + 4 + length));
+          for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
+          pending = pending.subarray(offset + 4 + length);
+          if (opcode !== 1) continue;
+          const req = JSON.parse(payload.toString());
+          if (req.id === undefined) continue;
+          const reply = onRequest(req);
+          child.stdout.write(wsFrame(JSON.stringify({ id: req.id, ...reply })));
+        }
+      });
+      return child;
+    };
+  }
+
+  // 1. Mid-scan thread-not-found (-32600) is skipped cleanly while valid threads before & after are returned.
+  const vanishSpawn = makeCustomSsh(req => {
+    if (req.method === 'initialize') return { result: { userAgent: 'codex-test' } };
+    if (req.method === 'thread/loaded/list') return { result: { data: ['chat-1', 'vanished-chat', 'chat-2'] } };
+    if (req.method === 'thread/read') {
+      if (req.params.threadId === 'vanished-chat') {
+        return { error: { code: -32600, message: 'thread not found: vanished-chat' } };
+      }
+      return {
+        result: {
+          thread: {
+            id: req.params.threadId,
+            name: `Chat ${req.params.threadId}`,
+            cwd: '/repo',
+            status: { type: 'idle' },
+          },
+        },
+      };
+    }
+    assert.fail(`Unexpected method ${req.method}`);
+  });
+  const chats = await listCodexChats({ sshHostAlias: 'codex-test-host', spawnImpl: vanishSpawn, timeoutMs: 2000 });
+  assert.deepEqual(chats.map(c => c.thread_id), ['chat-1', 'chat-2']);
+
+  // 2. Non-target_unavailable RPC errors (e.g., access_denied / internal_error) still propagate.
+  const deniedSpawn = makeCustomSsh(req => {
+    if (req.method === 'initialize') return { result: { userAgent: 'codex-test' } };
+    if (req.method === 'thread/loaded/list') return { result: { data: ['chat-1'] } };
+    if (req.method === 'thread/read') return { error: { code: -32600, message: 'permission denied' } };
+    assert.fail(`Unexpected method ${req.method}`);
+  });
+  await assert.rejects(
+    listCodexChats({ sshHostAlias: 'codex-test-host', spawnImpl: deniedSpawn, timeoutMs: 2000 }),
+    err => err.reason === 'access_denied',
+  );
 });
