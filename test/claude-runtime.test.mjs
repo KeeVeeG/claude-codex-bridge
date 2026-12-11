@@ -1,11 +1,20 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { canonicalLocalSocket } from '../lib/local-socket.mjs';
 import { EventEmitter } from 'node:events';
 import { performance } from 'node:perf_hooks';
 import { readProcessStart, stopProcessProbe, testing, verifyClaudeProcess } from '../lib/providers/claude/process.mjs';
+import { listClaudeConversations } from '../lib/providers/claude/history.mjs';
+import { canonicalClaudeSocket, verifiedClaudeSessions } from '../lib/providers/claude/sessions.mjs';
 import { pinnedPowerShellPath } from '../lib/child-env.mjs';
 import { inquire, startCall } from '../lib/call-time.mjs';
+import { mockPipe, nativeFixture } from './native-helpers.mjs';
 
 test('Unix endpoint byte boundaries preserve exact addresses on each supported OS', () => {
   for (const [platform, maxBytes] of [['darwin', 103], ['linux', 107]]) {
@@ -197,4 +206,171 @@ test('a helper that never becomes ready is replaced before the next attempt', as
     assert.deepEqual(await inquire(({ signal }) => helper.query(1, signal), { attemptMs: 30 }), { start: '123' });
     assert.equal(spawns, 2);
   } finally { helper.stop(); }
+});
+
+test('Wave 1C: Claude history metadata cache skips re-opening unchanged files, isolates owners, tracks sidecar changes, and preserves symlink/deletion invariants', async t => {
+  const fixture = await nativeFixture(t);
+  const sessionId = randomUUID();
+  const projectsDir = path.join(fixture.root, 'projects');
+  const projectDir = path.join(projectsDir, 'proj-cache');
+  fs.mkdirSync(projectDir, { recursive: true });
+  const jsonlPath = path.join(projectDir, `${sessionId}.jsonl`);
+  fs.writeFileSync(jsonlPath, `${JSON.stringify({ type: 'custom-title', sessionId, customTitle: 'JSONL Title V1', cwd: fixture.cwd })}\n`);
+  const sidecarDir = path.join(projectDir, sessionId);
+  fs.mkdirSync(sidecarDir, { recursive: true });
+  const sidecarFile = path.join(sidecarDir, 'custom-title.json');
+  fs.writeFileSync(sidecarFile, JSON.stringify({ customTitle: 'Sidecar Title V1' }));
+
+  const baseArgs = {
+    projectsDir,
+    registryDir: path.join(fixture.root, 'absent-reg'),
+    stateDir: fixture.stateDir,
+    ownerThreadId: 'owner-a',
+    exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+  };
+
+  let openCalls = 0;
+  const origOpen = fsPromises.open;
+  t.mock.method(fsPromises, 'open', async (target, ...rest) => {
+    if (String(target) === jsonlPath || String(target) === sidecarFile) openCalls++;
+    return origOpen.call(fsPromises, target, ...rest);
+  });
+
+  // 1. Cold poll reads both .jsonl and custom-title.json.
+  const first = await listClaudeConversations(baseArgs);
+  assert.equal(first.conversations.length, 1);
+  assert.equal(first.conversations[0].title, 'Sidecar Title V1');
+  assert.equal(openCalls, 2);
+
+  // 2. Warm poll with unchanged files opens 0 files and applies owner-specific last_contact_at.
+  openCalls = 0;
+  const warmOwnerA = await listClaudeConversations({
+    ...baseArgs,
+    exchange: { contacts: new Map([[sessionId, 5555]]), orders: new Map([[sessionId, 5555]]), warnings: [] },
+  });
+  assert.equal(openCalls, 0, 'unchanged .jsonl and sidecar must be served from cache without fs.open');
+  assert.equal(warmOwnerA.conversations[0].title, 'Sidecar Title V1');
+  assert.equal(warmOwnerA.conversations[0].last_contact_at, 5555);
+
+  // 3. Different owner with no bridge contact must NOT inherit owner-a's mutated last_contact_at.
+  const warmOwnerB = await listClaudeConversations({
+    ...baseArgs,
+    ownerThreadId: 'owner-b',
+  });
+  assert.equal(openCalls, 0);
+  assert.equal(warmOwnerB.conversations[0].last_contact_at, null);
+
+  // 4. Modifying sidecar invalidates cache and picks up the new title.
+  await new Promise(resolve => setTimeout(resolve, 25));
+  fs.writeFileSync(sidecarFile, JSON.stringify({ customTitle: 'Sidecar Title V2 Extended' }));
+  const afterSidecarEdit = await listClaudeConversations(baseArgs);
+  assert.ok(openCalls >= 2, 'sidecar change must invalidate cached metadata');
+  assert.equal(afterSidecarEdit.conversations[0].title, 'Sidecar Title V2 Extended');
+
+  // 5. Deleting sidecar and appending to .jsonl invalidates cache and reflects the new .jsonl title.
+  openCalls = 0;
+  fs.rmSync(sidecarFile);
+  await new Promise(resolve => setTimeout(resolve, 25));
+  fs.appendFileSync(jsonlPath, `${JSON.stringify({ type: 'custom-title', sessionId, customTitle: 'JSONL Title V2' })}\n`);
+  const afterJsonlEdit = await listClaudeConversations(baseArgs);
+  assert.equal(openCalls, 1);
+  assert.equal(afterJsonlEdit.conversations[0].title, 'JSONL Title V2');
+
+  // 6. Corrupted sidecar is never silently cached: warning must appear on repeated polls.
+  fs.writeFileSync(sidecarFile, '{corrupted');
+  const corrupt1 = await listClaudeConversations(baseArgs);
+  assert.ok(corrupt1.warnings.some(w => /custom title metadata/.test(w)));
+  const corrupt2 = await listClaudeConversations(baseArgs);
+  assert.ok(corrupt2.warnings.some(w => /custom title metadata/.test(w)));
+
+  // 7. Deleting the .jsonl file or replacing the project dir with a junction NEVER serves cached metadata.
+  fs.rmSync(sidecarFile);
+  await listClaudeConversations(baseArgs); // repopulate clean cache
+  fs.rmSync(jsonlPath);
+  const afterDelete = await listClaudeConversations(baseArgs);
+  assert.deepEqual(afterDelete.conversations, []);
+
+  // Re-seed, warm cache, then swap project dir with a junction to an outside dir.
+  const outsideDir = path.join(fixture.root, 'outside-proj');
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.writeFileSync(jsonlPath, `${JSON.stringify({ type: 'custom-title', sessionId, customTitle: 'Cached Before Symlink' })}\n`);
+  fs.writeFileSync(path.join(outsideDir, `${sessionId}.jsonl`), `${JSON.stringify({ type: 'custom-title', sessionId, customTitle: 'Outside Secret' })}\n`);
+  assert.equal((await listClaudeConversations(baseArgs)).conversations[0].title, 'Cached Before Symlink');
+  fs.rmSync(projectDir, { recursive: true, force: true });
+  fs.symlinkSync(outsideDir, projectDir, process.platform === 'win32' ? 'junction' : 'dir');
+  const afterSymlink = await listClaudeConversations(baseArgs);
+  assert.deepEqual(afterSymlink.conversations, []);
+});
+
+test('Wave 1C: verifiedClaudeSessions probes most-recently-active session groups first so hung old windows cannot starve active ones', {
+  skip: !['win32', 'darwin'].includes(process.platform) && 'Native Claude process identity supports Windows and macOS.',
+}, async t => {
+  const fixture = await nativeFixture(t);
+  const registryDir = path.join(fixture.root, 'sessions');
+  fs.mkdirSync(registryDir, { recursive: true });
+
+  // Spawn a real sleeping child process so both registrations pass processAlive(pid).
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  t.after(() => { try { child.kill(); } catch {} });
+  assert.ok(Number.isInteger(child.pid) && child.pid > 0 && child.pid !== process.pid);
+
+  const lowPid = Math.min(process.pid, child.pid);
+  const highPid = Math.max(process.pid, child.pid);
+  const procStart = process.platform === 'win32' ? '133700000000000000' : 'Thu Oct  8 02:03:04 2026';
+  const pidDomain = process.platform === 'win32' ? `win32:${os.hostname().toLowerCase()}` : 'darwin';
+
+  const oldPipe = await mockPipe(t);
+  const activePipe = await mockPipe(t);
+  const oldSessionId = randomUUID();
+  const activeSessionId = randomUUID();
+
+  const writeSession = (pid, sessionId, socketPath, statusUpdatedAt, name) => {
+    fs.writeFileSync(path.join(registryDir, `${pid}.json`), JSON.stringify({
+      pid,
+      sessionId,
+      entrypoint: 'cli',
+      procStart,
+      pidDomain,
+      messagingSocketPath: socketPath,
+      cwd: fixture.cwd,
+      name,
+      status: 'idle',
+      statusUpdatedAt,
+    }));
+    const keyHash = createHash('sha256').update(canonicalClaudeSocket(socketPath)).digest('hex');
+    fs.writeFileSync(path.join(registryDir, `${pid}.${keyHash}.key`), JSON.stringify({
+      peerToken: '4'.repeat(32),
+      [process.platform === 'win32' ? 'procStartFt' : 'procStart']: procStart,
+      pidDomain,
+    }));
+  };
+
+  // Lower PID is OLD and hung; higher PID is NEWER and active.
+  writeSession(lowPid, oldSessionId, oldPipe.pipePath, 1000, 'Hung Old Window');
+  writeSession(highPid, activeSessionId, activePipe.pipePath, 9000, 'Active Recent Window');
+
+  const probedPids = [];
+  const probe = (pid, { signal } = {}) => {
+    probedPids.push(pid);
+    if (pid === highPid) return Promise.resolve({ start: procStart });
+    return new Promise((_resolve, reject) => {
+      const onAbort = () => reject(Object.assign(new Error('hung probe'), { transient: true }));
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  };
+
+  // 1. Full scan with tight budget: active higher-PID session is verified FIRST and returned even though old lower-PID hangs!
+  const result = await verifiedClaudeSessions({ registryDir, probe, budgetMs: 350 });
+  assert.equal(probedPids[0], highPid, 'most recently active group must be probed first');
+  assert.deepEqual(result.sessions.map(s => s.sessionId), [activeSessionId]);
+
+  // 2. firstOnly (bridge_doctor mode) succeeds immediately on the active session without touching the hung old window!
+  probedPids.length = 0;
+  const firstOnlyRes = await verifiedClaudeSessions({ registryDir, probe, firstOnly: true, budgetMs: 2000 });
+  assert.deepEqual(probedPids, [highPid]);
+  assert.deepEqual(firstOnlyRes.sessions.map(s => s.sessionId), [activeSessionId]);
 });
