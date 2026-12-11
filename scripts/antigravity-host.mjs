@@ -12,7 +12,6 @@ import { isMainModule, releaseOwnCwd } from '../lib/entry-point.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../lib/node-debug.mjs';
 import { readBoundedJson } from '../lib/state-files.mjs';
 import { defaultStateDir } from '../lib/store.mjs';
-import { listAntigravityConversationsDirect } from '../lib/providers/antigravity/client.mjs';
 import { findLiveAntigravityHostForLs, startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
 
 const MAX_CONFIG_BYTES = 65_536;
@@ -131,6 +130,9 @@ export async function runAntigravityHostSidecar({
         env: effectiveEnv,
         unref: false,
       });
+      if (typeof host.warmList === 'function') {
+        void Promise.resolve(host.warmList()).catch(() => {});
+      }
     } catch (error) {
       logError.write(`Antigravity bridge host failed to start: ${error instanceof Error ? error.message : 'unknown error'}\n`);
       return 1;
@@ -171,17 +173,15 @@ export async function runAntigravityHostSidecar({
           probing = true;
           probeController = new AbortController();
           try {
-            await listAntigravityConversationsDirect({
-              lsAddress,
-              csrfToken,
-              limit: 1,
-              signal: probeController.signal,
-              timeoutMs: livenessTimeoutMs,
-            });
+            await host.checkLsHealth(probeController.signal, livenessTimeoutMs);
             consecutiveFailures = 0;
           } catch (error) {
             if (stopping) return;
-            if (error?.reason === 'route_unavailable' || error?.reason === 'access_denied') {
+            if (
+              error?.reason === 'route_unavailable' ||
+              error?.reason === 'access_denied' ||
+              error?.reason === 'protocol_incompatible'
+            ) {
               consecutiveFailures++;
               if (consecutiveFailures >= livenessFailureLimit) {
                 logError.write('Antigravity Language Server is no longer reachable; shutting down bridge host.\n');
