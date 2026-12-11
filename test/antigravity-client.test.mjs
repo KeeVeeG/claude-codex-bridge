@@ -1,14 +1,21 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  ANTIGRAVITY_PARTIAL_LIST_WARNING,
+  ANTIGRAVITY_STALE_LIST_WARNING,
+  createAntigravityListState,
+  discoverDiskCandidateIds,
   getAntigravityConversationDirect,
   listAntigravityConversationsDirect,
   normalizeAntigravityStatus,
+  probeAntigravityLsHealth,
   sendAntigravityMessageDirect,
   validateLoopbackAddress,
 } from '../lib/providers/antigravity/client.mjs';
@@ -693,9 +700,9 @@ test('Live Antigravity 2.0 ListConversations/GetConversation metadata.projectId 
 
   // Multi-surface merge sorts strictly by state.updateTime (falling back to metadata.createTime).
   const fixture = await nativeFixture(t);
-  const hostA = await startAntigravityHostServer({ stateDir: fixture.stateDir, lsAddress: serverA.lsAddress, csrfToken: tokenA });
+  const hostA = await startAntigravityHostServer({ stateDir: fixture.stateDir, lsAddress: serverA.lsAddress, csrfToken: tokenA, env: {} });
   t.after(() => hostA.close());
-  const hostB = await startAntigravityHostServer({ stateDir: fixture.stateDir, lsAddress: serverB.lsAddress, csrfToken: tokenB });
+  const hostB = await startAntigravityHostServer({ stateDir: fixture.stateDir, lsAddress: serverB.lsAddress, csrfToken: tokenB, env: {} });
   t.after(() => hostB.close());
 
   const merged = await listAntigravityConversations({ stateDir: fixture.stateDir, env: {}, limit: 10 });
@@ -745,4 +752,555 @@ test('security M5: sendAntigravityMessageDirect scrubs OPENCODE_SERVER_PASSWORD 
   assert.equal(capturedEnv.ANTIGRAVITY_LS_ADDRESS, '127.0.0.1:44555');
   assert.equal(capturedEnv.ANTIGRAVITY_CSRF_TOKEN, 'ag-csrf-secret');
   assert.equal(capturedEnv.SAFE_KEEP_VAR, 'kept');
+});
+
+test('Wave 1B: sendAntigravityMessageDirect splits auth vs CLI pre-delivery errors (including CamelCase PermissionDenied) and scrubs all ANTIGRAVITY_*', async () => {
+  const binary = { command: 'fake-agy', prefixArgs: ['agentapi'] };
+
+  // Auth errors -> access_denied, deliveryUnknown: false
+  for (const stderrText of [
+    'rpc error: code = PermissionDenied desc = invalid csrf token',
+    'error: permission_denied',
+    'error: Unauthenticated request',
+  ]) {
+    await assert.rejects(
+      sendAntigravityMessageDirect({
+        lsAddress: '127.0.0.1:44555',
+        csrfToken: 'tok',
+        conversationId: 'conv-auth-err',
+        text: 'hello',
+        binary,
+        env: {},
+        execFileImpl(_cmd, _args, _opts, cb) {
+          queueMicrotask(() => cb(Object.assign(new Error('exit 1'), { code: 1 }), '', stderrText));
+          return { kill() {} };
+        },
+      }),
+      err => err.reason === 'access_denied' && err.deliveryUnknown === false,
+      `expected access_denied for ${stderrText}`,
+    );
+  }
+
+  // Broadened pre-delivery CLI errors -> request_rejected, deliveryUnknown: false
+  for (const [stdoutText, stderrText] of [
+    [JSON.stringify({ error: 'InvalidArgument: bad payload' }), ''],
+    ['', 'rpc error: code = NotFound desc = conversation missing'],
+    ['', 'rpc error: code = FailedPrecondition desc = workspace closed'],
+    ['', 'rpc error: code = Unimplemented desc = unknown method'],
+    ['', 'Error: ANTIGRAVITY_CSRF_TOKEN not set'],
+    ['', 'Usage: agy agentapi send-message <id> <text>'],
+  ]) {
+    await assert.rejects(
+      sendAntigravityMessageDirect({
+        lsAddress: '127.0.0.1:44555',
+        csrfToken: 'tok',
+        conversationId: 'conv-cli-err',
+        text: 'hello',
+        binary,
+        env: {},
+        execFileImpl(_cmd, _args, _opts, cb) {
+          queueMicrotask(() => cb(Object.assign(new Error('exit 1'), { code: 1 }), stdoutText, stderrText));
+          return { kill() {} };
+        },
+      }),
+      err => err.reason === 'request_rejected' && err.deliveryUnknown === false,
+      `expected request_rejected for ${stdoutText || stderrText}`,
+    );
+  }
+
+  // Opaque error still stays delivery_unconfirmed with deliveryUnknown: true
+  await assert.rejects(
+    sendAntigravityMessageDirect({
+      lsAddress: '127.0.0.1:44555',
+      csrfToken: 'tok',
+      conversationId: 'conv-opaque',
+      text: 'hello',
+      binary,
+      env: {},
+      execFileImpl(_cmd, _args, _opts, cb) {
+        queueMicrotask(() => cb(Object.assign(new Error('exit 1'), { code: 1 }), '', 'socket hang up after write'));
+        return { kill() {} };
+      },
+    }),
+    err => err.reason === 'delivery_unconfirmed' && err.deliveryUnknown === true,
+  );
+});
+
+test('Wave 1B: subagents are filtered from listing while public GetConversation and ListConversations shapes stay unchanged', async t => {
+  const token = 'csrf-subagent-filter';
+  const server = await mockConnectServer(t, (info, _req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (info.url === '/product.v1.ConversationService/ListConversations') {
+      res.end(JSON.stringify({
+        conversations: [
+          { id: 'root-1', annotations: { title: 'Root One' }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-10T10:00:00Z' } },
+          { id: 'sub-1', metadata: { parentConversationId: 'root-1' }, annotations: { title: 'Sub 1' }, state: { runState: 'RUN_STATE_IDLE' } },
+          { id: 'sub-2', metadata: { parent_conversation_id: 'root-1' }, annotations: { title: 'Sub 2' }, state: { runState: 'RUN_STATE_IDLE' } },
+          { id: 'sub-3', parentConversationId: 'root-1', annotations: { title: 'Sub 3' }, state: { runState: 'RUN_STATE_IDLE' } },
+          { id: 'sub-4', parent_conversation_id: 'root-1', annotations: { title: 'Sub 4' }, state: { runState: 'RUN_STATE_IDLE' } },
+          { id: 'arch-1', annotations: { title: 'Archived', archived: true }, state: { runState: 'RUN_STATE_IDLE' } },
+        ],
+      }));
+      return;
+    }
+    if (info.url === '/product.v1.ConversationService/GetConversation') {
+      res.end(JSON.stringify({
+        conversation: {
+          id: info.json.conversationId,
+          metadata: info.json.conversationId === 'sub-1' ? { parentConversationId: 'root-1' } : {},
+          annotations: { title: 'Direct Record' },
+          state: { runState: 'RUN_STATE_RUNNING' },
+        },
+      }));
+      return;
+    }
+    res.end('{}');
+  });
+
+  const listed = await listAntigravityConversationsDirect({ lsAddress: server.lsAddress, csrfToken: token, limit: 10 });
+  assert.deepEqual(listed.conversations.map(c => c.conversation_id), ['root-1']);
+  assert.deepEqual(Object.keys(listed.conversations[0]).sort(), ['conversation_id', 'project_id', 'status', 'title', 'updated_at']);
+  assert.equal('isSubagent' in listed.conversations[0], false);
+  assert.equal('archived' in listed.conversations[0], false);
+
+  const gotSub = await getAntigravityConversationDirect({ lsAddress: server.lsAddress, csrfToken: token, conversationId: 'sub-1' });
+  assert.deepEqual(Object.keys(gotSub).sort(), ['archived', 'conversation_id', 'project_id', 'status', 'title', 'updated_at']);
+  assert.equal(gotSub.archived, false);
+  assert.equal('isSubagent' in gotSub, false);
+});
+
+test('Wave 1B: discoverDiskCandidateIds never falls back to os.homedir(), validates paths/symlinks, deduplicates .db/.db-wal/.pb, and never opens files', async t => {
+  const fixture = await nativeFixture(t);
+
+  // 1. Empty env or unsafe UNC/relative paths -> zero candidates, NEVER reads os.homedir().
+  assert.deepEqual(discoverDiskCandidateIds({ env: {} }), { explicitAppData: false, surfaces: [], candidates: [] });
+  assert.deepEqual(
+    discoverDiskCandidateIds({ env: { ANTIGRAVITY_APP_DATA_DIR: '\\\\evil\\share\\ag' }, platform: 'win32' }),
+    { explicitAppData: false, surfaces: [], candidates: [] },
+  );
+  assert.deepEqual(
+    discoverDiskCandidateIds({ env: { USERPROFILE: '.\\relative' }, platform: 'win32' }),
+    { explicitAppData: false, surfaces: [], candidates: [] },
+  );
+
+  // 2. Valid ANTIGRAVITY_APP_DATA_DIR deduplicates .db/.db-wal/.pb case-insensitively by max mtimeMs, ignores junk/dirs/symlinks, never opens files.
+  const appData = path.join(fixture.root, 'ag-data');
+  const convDir = path.join(appData, 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  const idOld = '11111111-1111-4111-8111-111111111111';
+  const idNew = '22222222-2222-4222-8222-222222222222';
+  const idPb = '33333333-3333-4333-8333-333333333333';
+
+  const oldDb = path.join(convDir, `${idOld}.db`);
+  const newDb = path.join(convDir, `${idNew}.db`);
+  const newWal = path.join(convDir, `${idNew.toUpperCase()}.db-wal`);
+  const pbFile = path.join(convDir, `${idPb}.pb`);
+  fs.writeFileSync(oldDb, 'not-a-db');
+  fs.writeFileSync(newDb, 'not-a-db');
+  fs.writeFileSync(newWal, 'wal-bytes');
+  fs.writeFileSync(pbFile, 'pb-bytes');
+  fs.writeFileSync(path.join(convDir, 'not-a-uuid.db'), 'ignore');
+  fs.writeFileSync(path.join(convDir, `${idOld}.txt`), 'ignore');
+  fs.mkdirSync(path.join(convDir, '44444444-4444-4444-8444-444444444444.db'));
+
+  const baseSec = Math.floor(Date.now() / 1000) - 100;
+  fs.utimesSync(oldDb, baseSec, baseSec + 10);
+  fs.utimesSync(newDb, baseSec, baseSec + 5);
+  fs.utimesSync(newWal, baseSec, baseSec + 30); // WAL is newest -> idNew wins over idPb and idOld!
+  fs.utimesSync(pbFile, baseSec, baseSec + 20);
+
+  // Symlinked directory must be rejected.
+  const linkAppData = path.join(fixture.root, 'link-app-data');
+  fs.mkdirSync(linkAppData, { recursive: true });
+  fs.symlinkSync(convDir, path.join(linkAppData, 'conversations'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.deepEqual(
+    discoverDiskCandidateIds({ env: { ANTIGRAVITY_APP_DATA_DIR: linkAppData } }).candidates,
+    [],
+    'symlinked conversations directory must be rejected',
+  );
+
+  // Spy on fs.openSync / fs.readFileSync to prove zero DB file reads occur.
+  const openSpy = t.mock.method(fs, 'openSync', () => { throw new Error('must never open DB files'); });
+  const readSpy = t.mock.method(fs, 'readFileSync', () => { throw new Error('must never read DB files'); });
+  try {
+    const discovered = discoverDiskCandidateIds({ env: { ANTIGRAVITY_APP_DATA_DIR: appData } });
+    assert.equal(discovered.explicitAppData, true);
+    assert.equal(discovered.surfaces.length, 1);
+    assert.deepEqual(discovered.candidates.map(c => c.id), [idNew, idPb, idOld]);
+    assert.equal(openSpy.mock.callCount(), 0);
+    assert.equal(readSpy.mock.callCount(), 0);
+  } finally {
+    openSpy.mock.restore();
+    readSpy.mock.restore();
+  }
+});
+
+test('Wave 1B: Adaptive Rule A disk-ID discovery skips doomed ListConversations, bounds concurrency=2, caches subagents for 0 RPCs on rescan, and invalidates negative cache on mtime change', async t => {
+  const fixture = await nativeFixture(t);
+  const appData = path.join(fixture.root, 'rule-a-app');
+  const convDir = path.join(appData, 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+
+  const records = new Map();
+  const rootIds = [];
+  const subIds = [];
+  const archivedId = 'aaaaaaaa-aaaa-4aaa-8aaa-000000000001';
+  const missingId = 'bbbbbbbb-bbbb-4bbb-8bbb-000000000002';
+
+  const baseSec = Math.floor(Date.now() / 1000) - 500;
+  // Create 35 UUID files (> 30 threshold -> Rule A): 3 roots, 30 subagents, 1 archived, 1 missing.
+  for (let i = 0; i < 30; i++) {
+    const id = `00000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`;
+    subIds.push(id);
+    const file = path.join(convDir, `${id}.db`);
+    fs.writeFileSync(file, '');
+    fs.utimesSync(file, baseSec, baseSec + 100 + i);
+    records.set(id, {
+      id,
+      metadata: { parentConversationId: '11111111-1111-4111-8111-000000000001' },
+      annotations: { title: `Subagent ${i}` },
+      state: { runState: 'RUN_STATE_IDLE', updateTime: `2026-12-10T00:${String(i).padStart(2, '0')}:00Z` },
+    });
+  }
+  for (let i = 0; i < 3; i++) {
+    const id = `11111111-1111-4111-8111-${String(i + 1).padStart(12, '0')}`;
+    rootIds.push(id);
+    const file = path.join(convDir, `${id}.db`);
+    fs.writeFileSync(file, '');
+    fs.utimesSync(file, baseSec, baseSec + 200 + i);
+    records.set(id, {
+      id,
+      annotations: { title: `Root ${i + 1}` },
+      state: { runState: i === 2 ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE', updateTime: `2026-12-10T1${i}:00:00Z` },
+    });
+  }
+  const archFile = path.join(convDir, `${archivedId}.db`);
+  fs.writeFileSync(archFile, '');
+  fs.utimesSync(archFile, baseSec, baseSec + 150);
+  records.set(archivedId, {
+    id: archivedId,
+    annotations: { title: 'Archived Chat', archived: true },
+    state: { runState: 'RUN_STATE_IDLE' },
+  });
+  const missingFile = path.join(convDir, `${missingId}.db`);
+  fs.writeFileSync(missingFile, '');
+  fs.utimesSync(missingFile, baseSec, baseSec + 140);
+
+  let listCalls = 0;
+  let inFlightGets = 0;
+  let maxConcurrentGets = 0;
+  const getCalls = [];
+  const server = await mockConnectServer(t, async (info, _req, res) => {
+    if (info.url === '/product.v1.ConversationService/ListConversations') {
+      listCalls++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversations: [] }));
+      return;
+    }
+    if (info.url === '/product.v1.ConversationService/GetConversation') {
+      inFlightGets++;
+      maxConcurrentGets = Math.max(maxConcurrentGets, inFlightGets);
+      getCalls.push(info.json.conversationId);
+      await new Promise(resolve => setTimeout(resolve, 10));
+      inFlightGets--;
+      const found = records.get(info.json.conversationId);
+      if (!found) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'not_found' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversation: found }));
+      return;
+    }
+    res.writeHead(404).end('{}');
+  });
+
+  const listState = createAntigravityListState();
+  const env = { ANTIGRAVITY_APP_DATA_DIR: appData };
+
+  // Pass 1 (cold cache): 0 ListConversations calls, concurrency strictly <= 2, finds all 3 roots sorted newest-first!
+  const pass1 = await listAntigravityConversationsDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-rule-a',
+    limit: 20,
+    env,
+    listState,
+  });
+  assert.equal(listCalls, 0, 'Rule A must skip ListConversations when >30 files exist and LS owns dir');
+  assert.ok(maxConcurrentGets <= 2, `default concurrency must be <= 2, saw ${maxConcurrentGets}`);
+  assert.deepEqual(pass1.conversations.map(c => c.conversation_id), [rootIds[2], rootIds[1], rootIds[0]]);
+  assert.equal(listState.subagentIds.size, 30);
+  assert.equal(listState.archivedCache.has(archivedId), true);
+  assert.equal(listState.notFoundCache.has(missingId), true);
+  assert.equal(listState.boundConversationsDir, convDir);
+
+  // Pass 2 (warm cache): mutate root 1 title + status; subagents/archived/notFound take 0 RPCs, roots stay 100% live!
+  records.get(rootIds[0]).annotations.title = 'Root 1 Updated Live';
+  records.get(rootIds[0]).state.runState = 'RUN_STATE_RUNNING';
+  getCalls.length = 0;
+
+  const pass2 = await listAntigravityConversationsDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-rule-a',
+    limit: 20,
+    env,
+    listState,
+  });
+  assert.equal(listCalls, 0);
+  assert.deepEqual(getCalls.sort(), [...rootIds].sort(), 'warm pass must make 0 RPCs for cached subagents/archived/notFound and only re-query live roots');
+  assert.equal(pass2.conversations.find(c => c.conversation_id === rootIds[0])?.title, 'Root 1 Updated Live');
+  assert.equal(pass2.conversations.find(c => c.conversation_id === rootIds[0])?.status, 'running');
+
+  // Pass 3: unarchive archivedId AND bump its file mtime -> archivedCache invalidates immediately!
+  records.get(archivedId).annotations.archived = false;
+  records.get(archivedId).state.updateTime = '2026-12-10T23:00:00Z';
+  fs.utimesSync(archFile, baseSec, baseSec + 400);
+  getCalls.length = 0;
+
+  const pass3 = await listAntigravityConversationsDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-rule-a',
+    limit: 20,
+    env,
+    listState,
+  });
+  assert.equal(getCalls.includes(archivedId), true, 'mtimeMs change must immediately invalidate archivedCache');
+  assert.equal(pass3.conversations[0].conversation_id, archivedId);
+
+  // Pass 4: waitForIdle pauses disk-scan RPCs until released.
+  let releaseIdle;
+  let paused = false;
+  const idleGate = new Promise(resolve => { releaseIdle = resolve; });
+  getCalls.length = 0;
+  const waitingScan = listAntigravityConversationsDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-rule-a',
+    limit: 20,
+    env,
+    listState,
+    waitForIdle: async () => { paused = true; await idleGate; },
+  });
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(paused, true, 'waitForIdle must be invoked before disk-scan RPCs');
+  assert.equal(getCalls.length, 0, 'no GetConversation RPC may start while waitForIdle is pending');
+  releaseIdle();
+  const afterIdle = await waitingScan;
+  assert.equal(afterIdle.conversations.length, 4);
+
+  // Unowned dir fallback: when all 3 newest disk UUIDs return not_found, Rule A falls back to ListConversations!
+  const unownedServer = await mockConnectServer(t, (info, _req, res) => {
+    if (info.url === '/product.v1.ConversationService/GetConversation') {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 'not_found' }));
+      return;
+    }
+    if (info.url === '/product.v1.ConversationService/ListConversations') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        conversations: [{ id: 'other-ls-root', annotations: { title: 'From ListConversations' }, state: { runState: 'RUN_STATE_IDLE' } }],
+      }));
+      return;
+    }
+    res.writeHead(404).end('{}');
+  });
+  const unownedRes = await listAntigravityConversationsDirect({
+    lsAddress: unownedServer.lsAddress,
+    csrfToken: 'tok-unowned',
+    limit: 10,
+    env,
+    listState: createAntigravityListState(),
+  });
+  assert.deepEqual(unownedRes.conversations.map(c => c.conversation_id), ['other-ls-root']);
+  assert.equal(unownedServer.requests.filter(r => r.url.endsWith('/GetConversation')).length, 3);
+  assert.equal(unownedServer.requests.filter(r => r.url.endsWith('/ListConversations')).length, 1);
+});
+
+test('Wave 1B: Rule B timeout trips preferDiskIndexUntil, binds owning surface dir, handles soft-stop partial + stale snapshot + fatal clear, and subagent-proof probeAntigravityLsHealth', async t => {
+  const fixture = await nativeFixture(t);
+  const fakeHome = path.join(fixture.root, 'fake-home');
+  const appConvDir = path.join(fakeHome, '.gemini', 'antigravity', 'conversations');
+  const ideConvDir = path.join(fakeHome, '.gemini', 'antigravity-ide', 'conversations');
+  fs.mkdirSync(appConvDir, { recursive: true });
+  fs.mkdirSync(ideConvDir, { recursive: true });
+
+  // App dir has 3 UUIDs not owned by IDE LS; IDE dir has 2 owned roots.
+  for (let i = 1; i <= 3; i++) {
+    fs.writeFileSync(path.join(appConvDir, `aaaaaaaa-0000-4000-8000-00000000000${i}.db`), '');
+  }
+  const ideRoot1 = 'cccccccc-0000-4000-8000-000000000001';
+  const ideRoot2 = 'cccccccc-0000-4000-8000-000000000002';
+  fs.writeFileSync(path.join(ideConvDir, `${ideRoot1}.db`), '');
+  fs.writeFileSync(path.join(ideConvDir, `${ideRoot2}.db`), '');
+
+  let mode = 'hang_list'; // hang ListConversations, answer GetConversation for IDE roots
+  let listRequests = 0;
+  let getDelayMs = 0;
+  const timers = new Set();
+  const server = await mockConnectServer(t, (info, _req, res) => {
+    if (mode === '401') {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 'unauthenticated' }));
+      return;
+    }
+    if (mode === 'html404') {
+      res.writeHead(404, { 'Content-Type': 'text/html' });
+      res.end('<html>404 Not Found</html>');
+      return;
+    }
+    if (info.url === '/product.v1.ConversationService/ListConversations') {
+      listRequests++;
+      if (mode === 'hang_list' || mode === 'hang_all') {
+        const timer = setTimeout(() => { if (!res.destroyed && !res.writableEnded) res.end('{}'); }, 30_000);
+        timer.unref?.();
+        timers.add(timer);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversations: [] }));
+      return;
+    }
+    if (info.url === '/product.v1.ConversationService/GetConversation') {
+      if (mode === 'hang_all') {
+        const timer = setTimeout(() => { if (!res.destroyed && !res.writableEnded) res.end('{}'); }, 30_000);
+        timer.unref?.();
+        timers.add(timer);
+        return;
+      }
+      const respond = () => {
+        if (res.destroyed || res.writableEnded) return;
+        const id = info.json.conversationId;
+        if (id === ideRoot1 || id === ideRoot2) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            conversation: {
+              id,
+              annotations: { title: id === ideRoot1 ? 'IDE One' : 'IDE Two' },
+              state: { runState: 'RUN_STATE_IDLE', updateTime: id === ideRoot1 ? '2026-12-10T01:00:00Z' : '2026-12-10T02:00:00Z' },
+            },
+          }));
+          return;
+        }
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'not_found' }));
+      };
+      if (getDelayMs > 0) {
+        const timer = setTimeout(respond, getDelayMs);
+        timer.unref?.();
+        timers.add(timer);
+      } else {
+        respond();
+      }
+    }
+  });
+  t.after(() => { for (const timer of timers) clearTimeout(timer); });
+
+  const listState = createAntigravityListState();
+  const env = { USERPROFILE: fakeHome, HOME: fakeHome };
+
+  // 1. Rule B: ListConversations times out at bounded probe -> trips preferDiskIndexUntil -> skips App dir (3x 404) -> binds IDE dir!
+  const first = await listAntigravityConversationsDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-rule-b',
+    limit: 10,
+    timeoutMs: 1_500,
+    env,
+    listState,
+  });
+  assert.equal(listRequests, 1);
+  assert.ok(listState.preferDiskIndexUntil > performance.now(), 'preferDiskIndexUntil must trip after ListConversations timeout');
+  assert.equal(listState.boundConversationsDir, ideConvDir);
+  assert.deepEqual(first.conversations.map(c => c.conversation_id), [ideRoot2, ideRoot1]);
+  assert.deepEqual(first.warnings, []);
+
+  // 2. Subsequent call skips ListConversations completely (0 new ListConversations RPCs)!
+  const second = await listAntigravityConversationsDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-rule-b',
+    limit: 10,
+    timeoutMs: 1_500,
+    env,
+    listState,
+  });
+  assert.equal(listRequests, 1, 'subsequent call while preferDiskIndexUntil is active must skip ListConversations');
+  assert.deepEqual(second.conversations.map(c => c.conversation_id), [ideRoot2, ideRoot1]);
+
+  // 3. Stale snapshot fallback when GetConversation hangs completely (returns cached snapshot + ANTIGRAVITY_STALE_LIST_WARNING).
+  mode = 'hang_all';
+  const staleRes = await listAntigravityConversationsDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-rule-b',
+    limit: 1,
+    timeoutMs: 350,
+    env,
+    listState,
+  });
+  assert.deepEqual(staleRes.conversations.map(c => c.conversation_id), [ideRoot2]);
+  assert.deepEqual(staleRes.warnings, [ANTIGRAVITY_STALE_LIST_WARNING]);
+
+  // 4. Fatal error (401 access_denied) clears lastSnapshot and propagates immediately!
+  mode = '401';
+  await assert.rejects(
+    listAntigravityConversationsDirect({
+      lsAddress: server.lsAddress,
+      csrfToken: 'tok-rule-b',
+      limit: 10,
+      timeoutMs: 1_000,
+      env,
+      listState,
+    }),
+    err => err.reason === 'access_denied',
+  );
+  assert.equal(listState.snapshotIfFresh(), null, 'fatal LS error must clear cached snapshot');
+
+  // 5. Soft-stop partial warning: add 10 more slow disk UUIDs and stop mid-scan after finding at least 1 root!
+  mode = 'hang_list';
+  getDelayMs = 120;
+  for (let i = 3; i <= 12; i++) {
+    fs.writeFileSync(path.join(ideConvDir, `dddddddd-0000-4000-8000-${String(i).padStart(12, '0')}.db`), '');
+  }
+  // Ensure ideRoot1 is newest on disk so it is discovered before soft-stop.
+  const nowSec = Math.floor(Date.now() / 1000) + 10;
+  fs.utimesSync(path.join(ideConvDir, `${ideRoot1}.db`), nowSec, nowSec);
+  const partialRes = await listAntigravityConversationsDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-rule-b',
+    limit: 10,
+    timeoutMs: 400,
+    env,
+    listState,
+    concurrency: 1,
+  });
+  assert.ok(partialRes.conversations.length >= 1, 'soft-stop should return partial roots found so far');
+  assert.deepEqual(partialRes.warnings, [ANTIGRAVITY_PARTIAL_LIST_WARNING]);
+
+  // 6. probeAntigravityLsHealth: survives hung ListConversations via GetConversation fallback; fails on 401 and HTML 404.
+  getDelayMs = 0;
+  const freshHealthState = createAntigravityListState();
+  assert.equal(
+    await probeAntigravityLsHealth({ lsAddress: server.lsAddress, csrfToken: 'tok-rule-b', timeoutMs: 600, listState: freshHealthState }),
+    true,
+    'probeAntigravityLsHealth must succeed via GetConversation fallback when ListConversations hangs',
+  );
+  assert.ok(freshHealthState.preferDiskIndexUntil > performance.now());
+
+  // Subsequent health probe goes straight to GetConversation (no ListConversations call).
+  const beforeHealthListCalls = listRequests;
+  assert.equal(
+    await probeAntigravityLsHealth({ lsAddress: server.lsAddress, csrfToken: 'tok-rule-b', timeoutMs: 600, listState: freshHealthState }),
+    true,
+  );
+  assert.equal(listRequests, beforeHealthListCalls);
+
+  mode = '401';
+  await assert.rejects(
+    probeAntigravityLsHealth({ lsAddress: server.lsAddress, csrfToken: 'tok-rule-b', timeoutMs: 600, listState: freshHealthState }),
+    err => err.reason === 'access_denied',
+  );
+
+  mode = 'html404';
+  await assert.rejects(
+    probeAntigravityLsHealth({ lsAddress: server.lsAddress, csrfToken: 'tok-rule-b', timeoutMs: 600, listState: freshHealthState }),
+    err => err.reason === 'protocol_incompatible',
+  );
 });

@@ -10,8 +10,10 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runAntigravityCallerHook } from '../hooks/antigravity-caller.mjs';
-import { antigravityConversationId, lookupAntigravityCaller, recordAntigravityCaller, resolveAntigravityCaller } from '../lib/providers/antigravity/caller.mjs';
+import { antigravityConversationId, CALLER_TTL_MS, hashAntigravityArgs, lookupAntigravityCaller, recordAntigravityCaller, resolveAntigravityCaller, TOOL_ARGS_TTL_MS } from '../lib/providers/antigravity/caller.mjs';
+import { ANTIGRAVITY_PARTIAL_LIST_WARNING, ANTIGRAVITY_STALE_LIST_WARNING } from '../lib/providers/antigravity/client.mjs';
 import { startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
+import { antigravityProvider } from '../lib/providers/antigravity/index.mjs';
 import { getBridgeConversation } from '../lib/bridge-history.mjs';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
 import { readProcessStart, stopProcessProbe } from '../lib/providers/claude/process.mjs';
@@ -1826,4 +1828,214 @@ test('PreToolUse hook emits empty stdout "" across normal, ignored, malformed, o
     await invokeCallerHook({ hookEventName: 'PreInvocation', conversationId: 'ag-evt-debug-2' }, { ...hookEnv, NODE_DEBUG: 'net' }),
     '{}\n',
   );
+});
+
+test('Wave 1B: deliver() avoids redundant GetConversation hops via resolveAntigravityTarget + preferredHost, and listPanelCatalog whitelists partial/stale warnings', async t => {
+  const fixture = await nativeFixture(t);
+  const log1 = path.join(fixture.root, 'deliver-1.jsonl');
+  const log2 = path.join(fixture.root, 'deliver-2.jsonl');
+  const binary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
+
+  let ls1Gets = 0;
+  let ls2Gets = 0;
+  const makeCountingLs = async (token, convs, onGet) => {
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        if (req.headers['x-antigravity-csrf-token'] !== token) {
+          res.writeHead(401).end(JSON.stringify({ code: 'unauthenticated' }));
+          return;
+        }
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        if (req.url === '/product.v1.ConversationService/GetConversation') {
+          onGet();
+          const found = convs.get(body.conversationId);
+          if (!found) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ code: 'not_found' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ conversation: found }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversations: [...convs.values()] }));
+      });
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    return `127.0.0.1:${server.address().port}`;
+  };
+
+  const ls1 = await makeCountingLs('tok-del-1', new Map([
+    ['ag-target-on-1', { conversationId: 'ag-target-on-1', annotations: { title: 'On 1' }, state: { runState: 'RUN_STATE_RUNNING' } }],
+  ]), () => { ls1Gets++; });
+  const ls2 = await makeCountingLs('tok-del-2', new Map([
+    ['ag-target-on-2', { conversationId: 'ag-target-on-2', annotations: { title: 'On 2' }, state: { runState: 'RUN_STATE_IDLE' } }],
+  ]), () => { ls2Gets++; });
+
+  const host1 = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: ls1,
+    csrfToken: 'tok-del-1',
+    binary,
+    env: { ...process.env, FAKE_ANTIGRAVITY_LOG_FILE: log1, FAKE_ANTIGRAVITY_MODE: 'ok' },
+  });
+  t.after(() => host1.close());
+  await delay(25);
+  const host2 = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: ls2,
+    csrfToken: 'tok-del-2',
+    binary,
+    env: { ...process.env, FAKE_ANTIGRAVITY_LOG_FILE: log2, FAKE_ANTIGRAVITY_MODE: 'ok' },
+  });
+  t.after(() => host2.close());
+
+  const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+  const sent = await executeBridgeTool('send', {
+    app: 'antigravity',
+    target_id: 'ag-target-on-1',
+    message: 'Single-hop preferredHost delivery',
+    message_id: 'wave1b-deliver-1',
+  }, {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    parentPid: process.pid,
+    processProbe: claude.processProbe,
+    env: { CLAUDE_CODE_MESSAGING_SOCKET: claude.pipe.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  });
+  assert.equal(sent.delivery.status, 'submitted');
+  assert.equal(sent.delivery.accepted_into_queue, true);
+  // Pre-commit resolveAntigravityTarget probes host2 (1x 404) then host1 (1x 200);
+  // commit() sends straight to preferredHost=host1 (1x mandatory pre-write GetConversation inside /send).
+  assert.equal(ls2Gets, 1, 'host2 must only be probed once (no redundant 2nd commit get or sendToAntigravity scan)');
+  assert.equal(ls1Gets, 2, 'host1 must only see 1 resolve + 1 mandatory pre-write /send GetConversation');
+  assert.equal(readJsonl(log1).length, 1);
+
+  // SAFE_ANTIGRAVITY_CATALOG_WARNINGS passes through partial & stale warnings while stripping raw unapproved warnings.
+  const catalog = await antigravityProvider.listPanelCatalog({
+    config: {
+      stateDir: fixture.stateDir,
+      env: {},
+      antigravity: {
+        async list() {
+          return {
+            conversations: [{ conversation_id: 'ag-c1', title: 'C1', status: 'idle', updated_at: '2026-12-10T01:00:00Z' }],
+            warnings: [ANTIGRAVITY_PARTIAL_LIST_WARNING, ANTIGRAVITY_STALE_LIST_WARNING, 'UNSAFE RAW SECRET /tmp/leak'],
+          };
+        },
+      },
+    },
+    exchange: null,
+  });
+  assert.deepEqual(catalog.warnings, [ANTIGRAVITY_PARTIAL_LIST_WARNING, ANTIGRAVITY_STALE_LIST_WARNING]);
+  assert.deepEqual(catalog.publicWarnings, [ANTIGRAVITY_PARTIAL_LIST_WARNING, ANTIGRAVITY_STALE_LIST_WARNING]);
+});
+
+test('Wave 1B: caller receivedAt preserves queued toolArgs match without extending TTL on future timestamps, and pruneCallersDir cleans stale corrupt files while keeping fresh ones fail-closed', async t => {
+  const fixture = await nativeFixture(t);
+  const baseNow = Date.now();
+  const sendArgs = { app: 'claude', target_id: 'c-queued', message: 'queued send' };
+  const argsHash = hashAntigravityArgs(sendArgs);
+
+  // 1. Queued call: recorded at T=0, receivedAt=T+2s, looked up at T+45s (>30s TOOL_ARGS_TTL_MS, <=60s CALLER_TTL_MS) -> matches!
+  recordAntigravityCaller({
+    stateDir: fixture.stateDir,
+    conversationId: 'conv-queued',
+    toolName: 'send',
+    argsHash,
+    event: 'PreToolUse',
+    now: baseNow,
+  });
+  const queuedMatch = await resolveAntigravityCaller({
+    stateDir: fixture.stateDir,
+    env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+    toolName: 'send',
+    args: sendArgs,
+    now: baseNow + 45_000,
+    receivedAt: baseNow + 2_000,
+  });
+  assert.equal(queuedMatch.conversationId, 'conv-queued');
+  assert.equal(queuedMatch.source, 'hook');
+
+  // 2. Future receivedAt is clamped to now and cannot extend TOOL_ARGS_TTL_MS; entry older than CALLER_TTL_MS still fails even with early receivedAt.
+  recordAntigravityCaller({
+    stateDir: fixture.stateDir,
+    conversationId: 'conv-clamped',
+    toolName: 'send',
+    argsHash,
+    event: 'PreToolUse',
+    now: baseNow,
+  });
+  assert.equal(
+    lookupAntigravityCaller({
+      stateDir: fixture.stateDir,
+      toolName: 'send',
+      argsHash,
+      now: baseNow + TOOL_ARGS_TTL_MS + 5_000,
+      receivedAt: baseNow + TOOL_ARGS_TTL_MS + 50_000,
+      allowSessionFallback: false,
+    }),
+    null,
+    'future receivedAt must be clamped to now and cannot extend TOOL_ARGS_TTL_MS',
+  );
+  assert.equal(
+    lookupAntigravityCaller({
+      stateDir: fixture.stateDir,
+      toolName: 'send',
+      argsHash,
+      now: baseNow + CALLER_TTL_MS + 5_000,
+      receivedAt: baseNow + 1_000,
+      allowSessionFallback: false,
+    }),
+    null,
+    'entry older than CALLER_TTL_MS at now must still be rejected regardless of receivedAt',
+  );
+
+  // 3. pruneCallersDir: fresh corrupt ptu/ses files stay fail-closed; stale corrupt files (> CALLER_TTL_MS mtime) are unlinked!
+  const pruneFixture = await nativeFixture(t);
+  const callersDir = path.join(pruneFixture.stateDir, 'antigravity-callers');
+  fs.mkdirSync(callersDir, { recursive: true, mode: 0o700 });
+  const freshCorrupt = path.join(callersDir, 'ses-1111111111111111.json');
+  const staleCorruptPtu = path.join(callersDir, `ptu-${String(baseNow - 120_000).padStart(13, '0')}-deadbeef.json`);
+  const staleCorruptSes = path.join(callersDir, 'ses-2222222222222222.json');
+  fs.writeFileSync(freshCorrupt, '{fresh-corrupt');
+  fs.writeFileSync(staleCorruptPtu, '{stale-corrupt-ptu');
+  fs.writeFileSync(staleCorruptSes, JSON.stringify({ schemaVersion: 999, broken: true }));
+
+  const staleSec = Math.floor((baseNow - CALLER_TTL_MS - 10_000) / 1000);
+  fs.utimesSync(staleCorruptPtu, staleSec, staleSec);
+  fs.utimesSync(staleCorruptSes, staleSec, staleSec);
+
+  // Recording a fresh entry triggers pruneCallersDir(dir, baseNow): stale corrupt files are unlinked, fresh corrupt file survives!
+  recordAntigravityCaller({
+    stateDir: pruneFixture.stateDir,
+    conversationId: 'conv-after-corrupt',
+    event: 'PreInvocation',
+    now: baseNow,
+  });
+  assert.equal(fs.existsSync(staleCorruptPtu), false, 'stale corrupt ptu-* file must be pruned');
+  assert.equal(fs.existsSync(staleCorruptSes), false, 'stale corrupt ses-* file must be pruned');
+  assert.equal(fs.existsSync(freshCorrupt), true, 'fresh corrupt file must remain fail-closed');
+
+  // Fresh corrupt file still causes lookupAntigravityCaller to throw state_unavailable.
+  assert.throws(
+    () => lookupAntigravityCaller({ stateDir: pruneFixture.stateDir, now: baseNow }),
+    err => err.reason === 'state_unavailable',
+  );
+
+  // Once freshCorrupt becomes stale (> CALLER_TTL_MS), next recordAntigravityCaller prunes it and caller lookup recovers!
+  fs.utimesSync(freshCorrupt, staleSec, staleSec);
+  recordAntigravityCaller({
+    stateDir: pruneFixture.stateDir,
+    conversationId: 'conv-after-corrupt',
+    event: 'PreInvocation',
+    now: baseNow,
+  });
+  assert.equal(fs.existsSync(freshCorrupt), false);
+  const recovered = lookupAntigravityCaller({ stateDir: pruneFixture.stateDir, now: baseNow, allowSessionFallback: true });
+  assert.equal(recovered?.conversationId, 'conv-after-corrupt');
 });

@@ -1366,3 +1366,30 @@ test('Post-Review 6 (LOW): scrubChildEnv and pinnedPowerShellPath match Windows 
   );
   assert.throws(() => pinnedPowerShellPath({ SYSTEMROOT: '\\\\attacker\\share' }), /SystemRoot/);
 });
+
+test('Wave 1B: scrubChildEnv strips ALL ANTIGRAVITY_* vars and Claude/Codex/OpenCode secret env keys case-insensitively', () => {
+  const scrubbed = scrubChildEnv({
+    ANTIGRAVITY_SOURCE_METADATA: '{"tool":{}}',
+    ANTIGRAVITY_TRAJECTORY_ID: 'traj-1',
+    ANTIGRAVITY_AGENT: '1',
+    ANTIGRAVITY_AGENTAPI_EXE: 'C:\\bin\\agy.exe',
+    ANTIGRAVITY_APP_DATA_DIR: 'C:\\Users\\u\\.gemini\\antigravity',
+    ANTIGRAVITY_CONVERSATION_ID: 'conv-1',
+    ANTIGRAVITY_PROJECT_ID: 'proj-1',
+    antigravity_future_custom_key: 'strip-me-too',
+    CLAUDE_CODE_MESSAGING_SOCKET: '\\\\.\\pipe\\claude',
+    claude_code_session_access_token: 'tok-sess',
+    CLAUDE_CODE_OAUTH_TOKEN: 'tok-oauth',
+    CLAUDE_CODE_SSE_PORT: '12345',
+    CODEX_APP_TOOLS_PIPE_PATH: '\\\\.\\pipe\\codex',
+    codex_thread_id: 'thr-1',
+    OPENCODE_SERVER_PASSWORD: 'pw1',
+    MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD: 'pw2',
+    PATH: 'C:\\Windows\\System32',
+    SAFE_VAR: 'keep',
+  });
+  assert.deepEqual(scrubbed, {
+    PATH: 'C:\\Windows\\System32',
+    SAFE_VAR: 'keep',
+  });
+});

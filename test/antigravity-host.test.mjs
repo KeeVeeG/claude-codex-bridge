@@ -15,9 +15,11 @@ import {
   getAntigravityHosts,
   listAntigravityConversations,
   probeAntigravityHost,
+  resolveAntigravityTarget,
   sendToAntigravity,
   startAntigravityHostServer,
 } from '../lib/providers/antigravity/host.mjs';
+import { startCall } from '../lib/call-time.mjs';
 import { runAntigravityHostSidecar } from '../scripts/antigravity-host.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
@@ -1073,4 +1075,292 @@ test('Antigravity host coalesces concurrent /list requests into one LS RPC and k
   assert.equal(listCalls, 1, 'still only one upstream LS RPC should have executed');
   assert.equal(r2.conversations.length, 2, 'coalesced caller with smaller limit must receive sliced result');
   assert.equal(r3.conversations.length, 3, 'coalesced caller with larger limit must receive full result');
+});
+
+test('Wave 1B: listFromHostGroups runs distinct lsKey groups in parallel, preserves newest-host tie-break order, and forwards budgetMs', async t => {
+  const fixture = await nativeFixture(t);
+  const binary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
+
+  const makeDelayedLs = async (token, delayMs, convs) => {
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', async () => {
+        if (req.url === '/product.v1.ConversationService/ListConversations') {
+          await delay(delayMs);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ conversations: convs }));
+          return;
+        }
+        res.writeHead(404).end('{}');
+      });
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    return `127.0.0.1:${server.address().port}`;
+  };
+
+  // Older host answers FASTER (50ms), newer host answers SLOWER (250ms), both run in parallel!
+  const lsOld = await makeDelayedLs('tok-par-old', 50, [
+    { conversationId: 'conv-tie', annotations: { title: 'From Older Faster Host' }, state: { runState: 'RUN_STATE_IDLE' } },
+    { conversationId: 'conv-old', annotations: { title: 'Old Only' }, state: { runState: 'RUN_STATE_IDLE' } },
+  ]);
+  const lsNew = await makeDelayedLs('tok-par-new', 250, [
+    { conversationId: 'conv-tie', annotations: { title: 'From Newer Slower Host' }, state: { runState: 'RUN_STATE_IDLE' } },
+    { conversationId: 'conv-new', annotations: { title: 'New Only' }, state: { runState: 'RUN_STATE_IDLE' } },
+  ]);
+
+  const hostOld = await startAntigravityHostServer({ stateDir: fixture.stateDir, lsAddress: lsOld, csrfToken: 'tok-par-old', binary, env: {} });
+  t.after(() => hostOld.close());
+  await delay(25);
+  const hostNew = await startAntigravityHostServer({ stateDir: fixture.stateDir, lsAddress: lsNew, csrfToken: 'tok-par-new', binary, env: {} });
+  t.after(() => hostNew.close());
+
+  const call = startCall({ deadlineMs: 10_000 });
+  t.after(() => call.dispose());
+  const started = Date.now();
+  const listed = await listAntigravityConversations({ stateDir: fixture.stateDir, env: {}, limit: 20, signal: call.signal });
+  const elapsed = Date.now() - started;
+
+  const byId = new Map(listed.conversations.map(c => [c.conversation_id, c]));
+  assert.equal(byId.get('conv-tie')?.title, 'From Newer Slower Host', 'newest host group must still win tie-break despite responding slower');
+  assert.equal(byId.get('conv-old')?.title, 'Old Only');
+  assert.equal(byId.get('conv-new')?.title, 'New Only');
+  assert.ok(elapsed < 2_500, `parallel host listing should finish promptly, took ${elapsed}ms`);
+});
+
+test('Wave 1B: resolveAntigravityTarget + sendToAntigravity(preferredHost) skips redundant multi-host scan and fails over once on pre-write death', async t => {
+  const fixture = await nativeFixture(t);
+  const log1 = path.join(fixture.root, 'pref-1.jsonl');
+  const log2 = path.join(fixture.root, 'pref-2.jsonl');
+  const binary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
+
+  let getCount1 = 0;
+  let getCount2 = 0;
+  const makeCountingLs = async (token, convs, onGet) => {
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        if (req.headers['x-antigravity-csrf-token'] !== token) {
+          res.writeHead(401).end(JSON.stringify({ code: 'unauthenticated' }));
+          return;
+        }
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        if (req.url === '/product.v1.ConversationService/GetConversation') {
+          onGet(body.conversationId);
+          const found = convs.get(body.conversationId);
+          if (!found) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ code: 'not_found' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ conversation: found }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversations: [...convs.values()] }));
+      });
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    return `127.0.0.1:${server.address().port}`;
+  };
+
+  const convA = { conversationId: 'conv-host-1', annotations: { title: 'Host 1 Chat' }, state: { runState: 'RUN_STATE_IDLE' } };
+  const convShared = { conversationId: 'conv-failover', annotations: { title: 'Failover Chat' }, state: { runState: 'RUN_STATE_RUNNING' } };
+  const ls1 = await makeCountingLs('tok-pref-1', new Map([['conv-host-1', convA], ['conv-failover', convShared]]), () => { getCount1++; });
+  const ls2 = await makeCountingLs('tok-pref-2', new Map([['conv-failover', convShared]]), () => { getCount2++; });
+
+  const host1 = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: ls1,
+    csrfToken: 'tok-pref-1',
+    binary,
+    env: { ...process.env, FAKE_ANTIGRAVITY_LOG_FILE: log1, FAKE_ANTIGRAVITY_MODE: 'ok' },
+  });
+  t.after(() => host1.close());
+  await delay(25);
+  const host2 = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: ls2,
+    csrfToken: 'tok-pref-2',
+    binary,
+    env: { ...process.env, FAKE_ANTIGRAVITY_LOG_FILE: log2, FAKE_ANTIGRAVITY_MODE: 'ok' },
+  });
+  t.after(() => host2.close());
+
+  // 1. resolveAntigravityTarget finds conv-host-1 on host1 and returns { target, host }.
+  const resolved = await resolveAntigravityTarget({ stateDir: fixture.stateDir, env: {}, conversationId: 'conv-host-1' });
+  assert.equal(resolved.target.conversation_id, 'conv-host-1');
+  assert.equal(resolved.host?.generation, host1.generation);
+
+  // 2. Passing preferredHost sends straight to host1 WITHOUT probing host2 again!
+  getCount1 = 0;
+  getCount2 = 0;
+  const sent = await sendToAntigravity({
+    stateDir: fixture.stateDir,
+    env: {},
+    conversationId: 'conv-host-1',
+    text: 'direct to preferredHost',
+    preferredHost: resolved.host,
+  });
+  assert.equal(sent.status, 'submitted');
+  assert.equal(getCount2, 0, 'preferredHost must skip redundant getFromHostGroups probe on host2');
+  assert.equal(getCount1, 1, 'host1 /send still performs its single mandatory pre-write GetConversation');
+  assert.equal(readJsonl(log1).length, 1);
+
+  // 3. If preferredHost dies pre-write (unreachableHost: true), sendToAntigravity falls back once to surviving host1!
+  const resolvedFailover = await resolveAntigravityTarget({ stateDir: fixture.stateDir, env: {}, conversationId: 'conv-failover' });
+  assert.equal(resolvedFailover.host?.generation, host2.generation);
+  await host2.close();
+
+  const failedOver = await sendToAntigravity({
+    stateDir: fixture.stateDir,
+    env: {},
+    conversationId: 'conv-failover',
+    text: 'failover after preferredHost died',
+    preferredHost: resolvedFailover.host,
+  });
+  assert.equal(failedOver.status, 'submitted');
+  assert.equal(failedOver.targetStatus, 'running');
+  assert.equal(readJsonl(log1).length, 2);
+});
+
+test('Wave 1B: host /health, probeAntigravityHost direct, warmList abort on /send, and sidecar protocol_incompatible shutdown', async t => {
+  const fixture = await nativeFixture(t);
+  const logFile = path.join(fixture.root, 'priority-cli.jsonl');
+  const binary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
+  const appData = path.join(fixture.root, 'warm-app');
+  const convDir = path.join(appData, 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+
+  const rootId = 'eeeeeeee-0000-4000-8000-000000000001';
+  fs.writeFileSync(path.join(convDir, `${rootId}.db`), '');
+  for (let i = 2; i <= 35; i++) {
+    fs.writeFileSync(path.join(convDir, `eeeeeeee-0000-4000-8000-${String(i).padStart(12, '0')}.db`), '');
+  }
+
+  let mode = 'hang_list';
+  const timers = new Set();
+  const ls = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      if (mode === 'port_reused_html') {
+        res.writeHead(404, { 'Content-Type': 'text/html' });
+        res.end('<html>not antigravity</html>');
+        return;
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (req.url === '/product.v1.ConversationService/ListConversations') {
+        const timer = setTimeout(() => { if (!res.destroyed && !res.writableEnded) res.end('{}'); }, 30_000);
+        timer.unref?.();
+        timers.add(timer);
+        return;
+      }
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        if (body.conversationId === rootId) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            conversation: {
+              id: rootId,
+              annotations: { title: 'Live Root' },
+              state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-10T12:00:00Z' },
+            },
+          }));
+          return;
+        }
+        const timer = setTimeout(() => {
+          if (!res.destroyed && !res.writableEnded) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ code: 'not_found' }));
+          }
+        }, 40);
+        timer.unref?.();
+        timers.add(timer);
+        return;
+      }
+      res.writeHead(404).end('{}');
+    });
+  });
+  await new Promise(resolve => ls.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    for (const timer of timers) clearTimeout(timer);
+    return new Promise(resolve => ls.close(resolve));
+  });
+  const lsAddress = `127.0.0.1:${ls.address().port}`;
+  const csrfToken = 'csrf-wave1b-health';
+
+  // 1. Direct probeAntigravityHost succeeds even when ListConversations hangs!
+  const directProbe = await probeAntigravityHost({
+    stateDir: fixture.stateDir,
+    env: { ANTIGRAVITY_LS_ADDRESS: lsAddress, ANTIGRAVITY_CSRF_TOKEN: csrfToken },
+    binary,
+  });
+  assert.equal(directProbe.reachable, true);
+  assert.equal(directProbe.mode, 'direct');
+
+  // 2. Host /health succeeds even when ListConversations hangs, and incoming /send aborts warmList cleanly.
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress,
+    csrfToken,
+    binary,
+    env: {
+      ...process.env,
+      ANTIGRAVITY_LS_ADDRESS: lsAddress,
+      ANTIGRAVITY_APP_DATA_DIR: appData,
+      FAKE_ANTIGRAVITY_LOG_FILE: logFile,
+      FAKE_ANTIGRAVITY_MODE: 'ok',
+    },
+  });
+  t.after(() => host.close());
+
+  const warmPromise = host.warmList();
+  const sent = await sendToAntigravity({ stateDir: fixture.stateDir, env: {}, conversationId: rootId, text: 'priority send' });
+  assert.equal(sent.status, 'submitted');
+  await warmPromise; // must settle cleanly without unhandled rejection after abort
+
+  const hostProbe = await probeAntigravityHost({ stateDir: fixture.stateDir, env: {} });
+  assert.equal(hostProbe.reachable, true);
+  assert.equal(hostProbe.mode, 'host');
+  await host.close();
+
+  // 3. runAntigravityHostSidecar stays alive while ListConversations hangs (via checkLsHealth), then shuts down on protocol_incompatible (port reuse)!
+  const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
+  const stderr = new PassThrough();
+  let errText = '';
+  stderr.setEncoding('utf8').on('data', chunk => { errText += chunk; });
+  let finished = false;
+  const sidecarDone = runAntigravityHostSidecar({
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+      ANTIGRAVITY_LS_ADDRESS: lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+    },
+    argv: [],
+    stdin: new PassThrough(),
+    stderr,
+    livenessIntervalMs: 40,
+    livenessTimeoutMs: 300,
+    livenessFailureLimit: 2,
+  }).then(code => {
+    finished = true;
+    return code;
+  });
+
+  const waitPub = Date.now() + 5000;
+  while (!fs.existsSync(hostFile) && Date.now() < waitPub) await delay(20);
+  assert.equal(fs.existsSync(hostFile), true);
+  await delay(500);
+  assert.equal(finished, false, 'sidecar must stay alive when ListConversations hangs but GetConversation responds');
+
+  // Simulate LS exiting and another HTTP server reusing the port (returns HTML 404 -> protocol_incompatible).
+  mode = 'port_reused_html';
+  const exitCode = await sidecarDone;
+  assert.equal(exitCode, 0);
+  assert.match(errText, /no longer reachable/i);
+  assert.equal(fs.existsSync(hostFile), false, 'protocol_incompatible liveness failures must shut down & unpublish orphan host');
 });

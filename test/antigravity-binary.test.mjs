@@ -417,3 +417,107 @@ test('H6: Windows CreateProcess quoted command-line length check rejects quote-h
   assert.ok(estimated < 32_767);
   assert.doesNotThrow(() => validateAntigravityMessageArgs(safeQuotes, { platform: 'win32', command: cmd, args: safeArgv }));
 });
+
+test('Wave 1B: ANTIGRAVITY_AGENTAPI_EXE resolves with full guards and falls through when stale or invalid', () => {
+  const homeDir = 'C:\\Users\\Alice';
+  const defaultAgy = path.win32.join(homeDir, '.gemini', 'bin', 'agy.exe');
+  const ambientAgy = 'C:\\Program Files\\Antigravity\\agy.exe';
+  const ambientAgentapi = 'C:\\Program Files\\Antigravity\\agentapi.exe';
+  const ambientShim = 'C:\\Users\\Alice\\.gemini\\antigravity\\bin\\custom-agentapi.bat';
+  const overrideExe = 'C:\\Custom\\agy.exe';
+
+  // 1. MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN still wins over ANTIGRAVITY_AGENTAPI_EXE and fails closed when invalid.
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir,
+      env: { MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: overrideExe, ANTIGRAVITY_AGENTAPI_EXE: ambientAgy },
+      exists: filesOnly([overrideExe, ambientAgy, defaultAgy]),
+    }),
+    { command: overrideExe, prefixArgs: ['agentapi'] },
+  );
+  assert.equal(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir,
+      env: { MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: 'C:\\missing\\agy.exe', ANTIGRAVITY_AGENTAPI_EXE: ambientAgy },
+      exists: filesOnly([ambientAgy, defaultAgy]),
+    }),
+    null,
+    'explicit MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN must fail closed without falling back to ANTIGRAVITY_AGENTAPI_EXE',
+  );
+
+  // 2. Valid ANTIGRAVITY_AGENTAPI_EXE resolves before default home/PATH search (.exe and safe .bat shim).
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir,
+      env: { ANTIGRAVITY_AGENTAPI_EXE: ambientAgentapi },
+      exists: filesOnly([ambientAgentapi, defaultAgy]),
+    }),
+    { command: ambientAgentapi, prefixArgs: [] },
+  );
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir,
+      env: { ANTIGRAVITY_AGENTAPI_EXE: ambientAgy },
+      exists: filesOnly([ambientAgy, defaultAgy]),
+    }),
+    { command: ambientAgy, prefixArgs: ['agentapi'] },
+  );
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir,
+      env: { ANTIGRAVITY_AGENTAPI_EXE: ambientShim },
+      exists: filesOnly([ambientShim, ambientAgy, defaultAgy]),
+      read: () => `@echo off\r\n"${ambientAgy}" agentapi %*\r\n`,
+    }),
+    { command: ambientAgy, prefixArgs: ['agentapi'] },
+  );
+
+  // 3. Stale/missing, UNC, relative, non-.exe, or unsafe .bat ANTIGRAVITY_AGENTAPI_EXE falls through cleanly to default agy.exe!
+  for (const badAmbient of [
+    'C:\\stale\\deleted\\agentapi.exe',
+    '\\\\evil\\share\\agentapi.exe',
+    '.\\relative\\agentapi.exe',
+    'C:\\tools\\agentapi.ps1',
+    ambientShim,
+  ]) {
+    assert.deepEqual(
+      resolveAntigravityExecutable({
+        platform: 'win32',
+        homeDir,
+        env: { ANTIGRAVITY_AGENTAPI_EXE: badAmbient },
+        exists: filesOnly([defaultAgy, 'C:\\tools\\agentapi.ps1', ambientShim, '\\\\evil\\share\\agentapi.exe']),
+        read: () => '@echo off\r\n"C:\\bad.exe" & calc.exe\r\n',
+      }),
+      { command: defaultAgy, prefixArgs: ['agentapi'] },
+      `invalid ambient ANTIGRAVITY_AGENTAPI_EXE (${badAmbient}) must fall through to default agy.exe`,
+    );
+  }
+
+  // 4. POSIX ANTIGRAVITY_AGENTAPI_EXE resolves valid local absolute binary and falls through when missing/relative.
+  const posixHome = '/Users/alice';
+  const posixDefault = '/Users/alice/.gemini/bin/agy';
+  const posixAmbient = '/opt/antigravity/bin/agentapi';
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'darwin',
+      homeDir: posixHome,
+      env: { ANTIGRAVITY_AGENTAPI_EXE: posixAmbient },
+      exists: filesOnly([posixAmbient, posixDefault]),
+    }),
+    { command: posixAmbient, prefixArgs: [] },
+  );
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'darwin',
+      homeDir: posixHome,
+      env: { ANTIGRAVITY_AGENTAPI_EXE: 'relative/agentapi' },
+      exists: filesOnly([posixDefault]),
+    }),
+    { command: posixDefault, prefixArgs: ['agentapi'] },
+  );
+});
