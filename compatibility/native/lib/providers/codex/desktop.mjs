@@ -58,6 +58,7 @@ function request(pipePath, method, params, { timeoutMs = 30000, mutating = false
       span.annotate({
         wrote: submitted,
         err_code: 'DESKTOP_TIMEOUT',
+        reason: 'route_unverified',
         detail: submitted ? 'desktop_reply_timeout' : 'desktop_connect_timeout',
       });
       fail(Object.assign(new Error(submitted
@@ -81,7 +82,11 @@ function request(pipePath, method, params, { timeoutMs = 30000, mutating = false
     }
 
     function malformedReply(detail) {
-      span.annotate({ wrote: submitted, detail: 'desktop_malformed_reply' });
+      span.annotate({
+        wrote: submitted,
+        reason: mutating && submitted ? 'delivery_unconfirmed' : 'protocol_incompatible',
+        detail: 'desktop_malformed_reply',
+      });
       finish(mutating && submitted ? unconfirmedReply('Codex Desktop', detail)
         : failure(`Codex Desktop returned ${detail}.`, 'protocol_incompatible'));
     }
@@ -101,12 +106,12 @@ function request(pipePath, method, params, { timeoutMs = 30000, mutating = false
     });
     socket.on('error', error => {
       if (['EACCES', 'EPERM'].includes(error.code)) {
-        span.annotate({ wrote: submitted, err_code: error.code, detail: 'desktop_access_denied' });
+        span.annotate({ wrote: submitted, err_code: error.code, reason: 'access_denied', detail: 'desktop_access_denied' });
         fail(failure('Access to the selected Codex Desktop endpoint was denied. Check authorization before retrying.', 'access_denied'));
         return;
       }
       if (error.code === 'ENOENT') {
-        span.annotate({ wrote: submitted, err_code: 'ENDPOINT_GONE', detail: 'desktop_endpoint_gone' });
+        span.annotate({ wrote: submitted, err_code: 'ENDPOINT_GONE', reason: 'route_unavailable', detail: 'desktop_endpoint_gone' });
         fail(Object.assign(new Error('This Codex Desktop endpoint belongs to an earlier Codex Desktop launch and no longer exists.'),
           { code: 'ENDPOINT_GONE' }));
         return;
@@ -114,6 +119,7 @@ function request(pipePath, method, params, { timeoutMs = 30000, mutating = false
       span.annotate({
         wrote: submitted,
         ...(typeof error.code === 'string' ? { err_code: error.code } : {}),
+        reason: 'route_unavailable',
         detail: 'desktop_socket_error',
       });
       const code = error.code ? ` (${error.code})` : '';
@@ -121,7 +127,7 @@ function request(pipePath, method, params, { timeoutMs = 30000, mutating = false
     });
     socket.on('close', () => {
       if (!finished) {
-        span.annotate({ wrote: submitted, detail: 'desktop_closed_early' });
+        span.annotate({ wrote: submitted, reason: 'route_unavailable', detail: 'desktop_closed_early' });
         fail(new Error('Codex Desktop closed its local connection before replying.'));
       }
     });
@@ -153,9 +159,14 @@ function request(pipePath, method, params, { timeoutMs = 30000, mutating = false
         const kind = rpcReplyKind(response, true);
         if (kind === 'error') {
           const { code, message } = response.error;
-          span.annotate({ wrote: submitted, rpc_code: code, detail: 'desktop_rpc_error' });
           const reason = code === -32602 && message === 'Invalid app tool request' ? 'request_rejected'
             : code === -32601 ? 'protocol_incompatible' : 'internal_error';
+          span.annotate({
+            wrote: submitted,
+            rpc_code: code,
+            reason: mutating && submitted && reason === 'internal_error' ? 'delivery_unconfirmed' : reason,
+            detail: 'desktop_rpc_error',
+          });
           finish(mutating && submitted && reason === 'internal_error' ? unconfirmedReply('Codex Desktop')
             : failure(reason === 'request_rejected' ? 'Codex Desktop rejected the app tool request. Check its arguments.'
               : reason === 'protocol_incompatible' ? 'Codex Desktop does not support this method. Check the app-tools configuration.'

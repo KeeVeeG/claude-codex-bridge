@@ -991,8 +991,8 @@ export function runWithDiagContext(options, fn) {
     target_ref: opts.target_ref ?? parent?.target_ref,
     msg_ref: opts.msg_ref ?? parent?.msg_ref,
     quietSuccess: Boolean(opts.quietSuccess),
-    slowPhaseMs: Number.isFinite(opts.slowPhaseMs) && opts.slowPhaseMs >= 0 ? opts.slowPhaseMs : 2000,
-    slowCallMs: Number.isFinite(opts.slowCallMs) && opts.slowCallMs >= 0 ? opts.slowCallMs : 3000,
+    slowPhaseMs: opts.slowPhaseMs === Infinity || (Number.isFinite(opts.slowPhaseMs) && opts.slowPhaseMs >= 0) ? opts.slowPhaseMs : 2000,
+    slowCallMs: opts.slowCallMs === Infinity || (Number.isFinite(opts.slowCallMs) && opts.slowCallMs >= 0) ? opts.slowCallMs : 3000,
     maxSegmentBytes: opts.maxSegmentBytes ?? parent?.maxSegmentBytes ?? DEFAULT_MAX_SEGMENT_BYTES,
     maxSegments: opts.maxSegments ?? parent?.maxSegments ?? DEFAULT_MAX_SEGMENTS,
     retentionDays: opts.retentionDays ?? parent?.retentionDays ?? DEFAULT_RETENTION_DAYS,
@@ -1407,8 +1407,9 @@ export function readRecentDoctorDiagnostics({
     predicate(ev) {
       if (ev.op === 'bridge_doctor') return false;
       if (Date.parse(ev.ts) < minTs) return false;
-      return ev.lvl === 'error' || ev.lvl === 'warn' || ev.ok === false ||
-        (typeof ev.ms === 'number' && ev.ms >= 2000);
+      if (ev.lvl === 'error' || ev.lvl === 'warn' || ev.ok === false) return true;
+      if (ev.op === 'claude_mod_inbox') return false;
+      return typeof ev.ms === 'number' && ev.ms >= 2000;
     },
   });
 

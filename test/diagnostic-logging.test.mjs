@@ -1206,3 +1206,62 @@ test('2-second active segment cache avoids per-write readdirSync calls', t => {
   assert.ok(readdirCalls <= 2, `expected <= 2 readdirSync calls across 20 cached writes, got ${readdirCalls}`);
   assert.equal(readDiagnosticEvents({ stateDir, limit: 100 }).length, 20);
 });
+
+test('slowCallMs: Infinity suppresses slow-call flushes for long-poll tools and readRecentDoctorDiagnostics skips slow heuristic for claude_mod_inbox', async t => {
+  const stateDir = makeTempDir(t);
+  let mono = 1000;
+  const monoNow = () => mono;
+
+  // 1. Healthy 8.5s claude_mod_inbox long-poll with slowCallMs: Infinity performs 0 disk writes at warn & info levels.
+  for (const env of [{}, { MULTI_AGENT_BRIDGE_LOG: 'info' }]) {
+    await runWithDiagContext(
+      { stateDir, env, comp: 'mcp', op: 'claude_mod_inbox', quietSuccess: true, slowCallMs: Infinity, monoNow },
+      async () => { mono += 8500; },
+    );
+  }
+  assert.equal(fs.existsSync(path.join(stateDir, 'diagnostics')), false, 'slowCallMs: Infinity healthy long-poll must write 0 bytes');
+
+  // 2. Real error inside a slowCallMs: Infinity context still flushes normally.
+  await assert.rejects(
+    runWithDiagContext(
+      { stateDir, env: {}, comp: 'mcp', op: 'claude_mod_inbox', quietSuccess: true, slowCallMs: Infinity, monoNow },
+      async () => {
+        mono += 4000;
+        throw failure('Inbox disconnected', 'caller_changed');
+      },
+    ),
+    { reason: 'caller_changed' },
+  );
+  const flushedErr = readDiagnosticEvents({ stateDir, op: 'claude_mod_inbox' });
+  assert.equal(flushedErr.length, 1);
+  assert.equal(flushedErr[0].ok, false);
+  assert.equal(flushedErr[0].reason, 'caller_changed');
+
+  // 3. readRecentDoctorDiagnostics excludes healthy slow claude_mod_inbox events (>=2000ms) while keeping warn/error claude_mod_inbox and other slow ops.
+  const docStateDir = makeTempDir(t);
+  const now = Date.UTC(2026, 11, 11, 18, 0, 0);
+  const env = { MULTI_AGENT_BRIDGE_LOG: 'debug' };
+  diagEvent(
+    { comp: 'mcp', lvl: 'info', op: 'claude_mod_inbox', phase: 'finish', ok: true, ms: 8000 },
+    { stateDir: docStateDir, env, now: () => now - 10_000 },
+  );
+  diagEvent(
+    { comp: 'mcp', lvl: 'warn', op: 'claude_mod_inbox', phase: 'finish', ok: true, ms: 100, detail: 'inbox_warn' },
+    { stateDir: docStateDir, env, now: () => now - 8_000 },
+  );
+  diagEvent(
+    { comp: 'mcp', lvl: 'error', op: 'claude_mod_inbox', phase: 'finish', ok: false, ms: 50, reason: 'target_busy' },
+    { stateDir: docStateDir, env, now: () => now - 6_000 },
+  );
+  diagEvent(
+    { comp: 'service', lvl: 'info', op: 'send', phase: 'finish', ok: true, ms: 2500 },
+    { stateDir: docStateDir, env, now: () => now - 4_000 },
+  );
+
+  const recent = readRecentDoctorDiagnostics({ stateDir: docStateDir, now, limit: 10 });
+  assert.equal(recent.length, 3, `expected 3 events (healthy 8s claude_mod_inbox excluded), got ${JSON.stringify(recent)}`);
+  assert.equal(recent.some(ev => ev.op === 'claude_mod_inbox' && ev.lvl === 'info' && ev.ok === true), false);
+  assert.equal(recent.some(ev => ev.op === 'claude_mod_inbox' && ev.lvl === 'warn'), true);
+  assert.equal(recent.some(ev => ev.op === 'claude_mod_inbox' && ev.lvl === 'error'), true);
+  assert.equal(recent.some(ev => ev.op === 'send' && ev.ms === 2500), true);
+});

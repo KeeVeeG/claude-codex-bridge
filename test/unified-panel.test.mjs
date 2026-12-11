@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { getBridgeConversation, listAllBridgeContacts } from '../lib/bridge-history.mjs';
 import { decodePanelCursor, encodePanelCursor, executeBridgeTool, MAX_PANEL_CURSOR_LENGTH, PANEL_CATALOG } from '../lib/bridge-service.mjs';
+import { diagSpan, readDiagnosticEvents, resetDiagnosticsCache } from '../lib/diagnostics.mjs';
 import { readManualRecords } from '../lib/manual-service.mjs';
 import { failure } from '../lib/outcome.mjs';
 import { canonicalClaudeSocket } from '../lib/providers/claude/sessions.mjs';
@@ -787,4 +788,169 @@ test('Wave 2 pending_cursor_apps tracks exact providers with remaining pages acr
     assert.deepEqual(ocPage2[PANEL_CATALOG].pending_cursor_apps, []);
     assert.equal(ocPage2[PANEL_CATALOG].sessions.some(s => s.app === 'opencode' && s.session_id === 'ses_p2' && s.live), true);
   }
+});
+
+test('runCoalescedPanelScan isolates differing env/adapters and isolates Caller 1 abort diagnostics from Caller 2 healthy shared scan', async t => {
+  const fixture = await nativeFixture(t);
+  t.after(() => resetDiagnosticsCache());
+  fs.mkdirSync(fixture.stateDir, { recursive: true });
+  const owner = `codex-panel-iso-${crypto.randomUUID()}`;
+  const regA = path.join(fixture.root, 'reg-a');
+  const regB = path.join(fixture.root, 'reg-b');
+  const claudeA = path.join(fixture.root, 'claude-a');
+  const claudeB = path.join(fixture.root, 'claude-b');
+  fs.mkdirSync(regA, { recursive: true });
+  fs.mkdirSync(regB, { recursive: true });
+  fs.mkdirSync(path.join(claudeA, 'projects'), { recursive: true });
+  fs.mkdirSync(path.join(claudeB, 'projects'), { recursive: true });
+  const pipePath = process.platform === 'win32'
+    ? `\\\\.\\pipe\\panel-iso-${crypto.randomUUID()}`
+    : path.join(fixture.root, 'panel-iso.sock');
+
+  const makeGateAdapter = label => {
+    let calls = 0;
+    let release;
+    let startedResolve;
+    const started = new Promise(resolve => { startedResolve = resolve; });
+    const adapter = {
+      async list({ signal }) {
+        calls++;
+        const gate = new Promise((resolve, reject) => {
+          release = resolve;
+          signal?.addEventListener('abort', () => reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+        });
+        startedResolve?.();
+        await gate;
+        return {
+          conversations: [{ conversation_id: `ag-${label}`, title: `Chat ${label}`, status: 'idle', updated_at: '2026-12-11T10:00:00Z' }],
+          warnings: [],
+        };
+      },
+    };
+    return { adapter, started, release: () => release?.(), calls: () => calls };
+  };
+
+  // 1. Differing injected adapters never coalesce.
+  const g1 = makeGateAdapter('one');
+  const g2 = makeGateAdapter('two');
+  const p1 = executeBridgeTool('bridge_panel', {}, {
+    stateDir: fixture.stateDir,
+    registryDir: regA,
+    metadata: { 'x-codex-turn-metadata': { thread_id: owner } },
+    env: { CODEX_APP_TOOLS_PIPE_PATH: pipePath, CLAUDE_CONFIG_DIR: claudeA, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    antigravity: g1.adapter,
+  });
+  await g1.started;
+  const p2 = executeBridgeTool('bridge_panel', {}, {
+    stateDir: fixture.stateDir,
+    registryDir: regA,
+    metadata: { 'x-codex-turn-metadata': { thread_id: owner } },
+    env: { CODEX_APP_TOOLS_PIPE_PATH: pipePath, CLAUDE_CONFIG_DIR: claudeA, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    antigravity: g2.adapter,
+  });
+  await g2.started;
+  assert.equal(g1.calls(), 1);
+  assert.equal(g2.calls(), 1);
+  g1.release();
+  g2.release();
+  const [res1, res2] = await Promise.all([p1, p2]);
+  assert.equal(res1.sessions[0].session_id, 'ag-one');
+  assert.equal(res2.sessions[0].session_id, 'ag-two');
+
+  // 2. Same adapter with differing provider-routing env (CLAUDE_CONFIG_DIR) or registryDir never coalesce.
+  let envScanCalls = 0;
+  const releases = [];
+  const startedWaiters = [];
+  const sharedEnvAdapter = {
+    async list() {
+      const idx = ++envScanCalls;
+      let rel;
+      const gate = new Promise(resolve => { rel = resolve; });
+      releases.push(rel);
+      startedWaiters.shift()?.();
+      await gate;
+      return {
+        conversations: [{ conversation_id: `ag-env-${idx}`, title: `Env ${idx}`, status: 'idle', updated_at: '2026-12-11T10:00:00Z' }],
+        warnings: [],
+      };
+    },
+  };
+  const nextStarted = () => new Promise(resolve => startedWaiters.push(resolve));
+  const waitE1 = nextStarted();
+  const e1 = executeBridgeTool('bridge_panel', {}, {
+    stateDir: fixture.stateDir,
+    registryDir: regA,
+    metadata: { 'x-codex-turn-metadata': { thread_id: owner } },
+    env: { CODEX_APP_TOOLS_PIPE_PATH: pipePath, CLAUDE_CONFIG_DIR: claudeA, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    antigravity: sharedEnvAdapter,
+  });
+  await waitE1;
+  const waitE2 = nextStarted();
+  const e2 = executeBridgeTool('bridge_panel', {}, {
+    stateDir: fixture.stateDir,
+    registryDir: regA,
+    metadata: { 'x-codex-turn-metadata': { thread_id: owner } },
+    env: { CODEX_APP_TOOLS_PIPE_PATH: pipePath, CLAUDE_CONFIG_DIR: claudeB, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    antigravity: sharedEnvAdapter,
+  });
+  await waitE2;
+  const waitE3 = nextStarted();
+  const e3 = executeBridgeTool('bridge_panel', {}, {
+    stateDir: fixture.stateDir,
+    registryDir: regB,
+    metadata: { 'x-codex-turn-metadata': { thread_id: owner } },
+    env: { CODEX_APP_TOOLS_PIPE_PATH: pipePath, CLAUDE_CONFIG_DIR: claudeA, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    antigravity: sharedEnvAdapter,
+  });
+  await waitE3;
+  assert.equal(envScanCalls, 3, 'differing CLAUDE_CONFIG_DIR and registryDir must not coalesce');
+  for (const rel of releases) rel();
+  await Promise.all([e1, e2, e3]);
+
+  // 3. Caller 1 aborting a coalesced scan must NOT flush Caller 2's healthy shared scan spans to disk under Caller 1's trace!
+  const isoStateDir = path.join(fixture.root, 'diag-iso-state');
+  fs.mkdirSync(isoStateDir, { recursive: true });
+  let releaseShared;
+  let sharedStartedResolve;
+  const sharedStarted = new Promise(resolve => { sharedStartedResolve = resolve; });
+  const diagAdapter = {
+    async list({ signal }) {
+      const gate = new Promise((resolve, reject) => {
+        releaseShared = resolve;
+        signal?.addEventListener('abort', () => reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+      });
+      sharedStartedResolve();
+      await gate;
+      await diagSpan({ comp: 'antigravity', phase: 'shared_post_abort', detail: 'healthy_shared_span' }, () => {});
+      return {
+        conversations: [{ conversation_id: 'ag-shared-clean', title: 'Healthy Shared', status: 'idle', updated_at: '2026-12-11T10:00:00Z' }],
+        warnings: [],
+      };
+    },
+  };
+  const sharedBaseCtx = {
+    stateDir: isoStateDir,
+    registryDir: regA,
+    metadata: { 'x-codex-turn-metadata': { thread_id: owner } },
+    env: { CODEX_APP_TOOLS_PIPE_PATH: pipePath, CLAUDE_CONFIG_DIR: claudeA, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    antigravity: diagAdapter,
+  };
+  const ac1 = new AbortController();
+  const c1 = executeBridgeTool('bridge_panel', {}, { ...sharedBaseCtx, signal: ac1.signal });
+  await sharedStarted;
+  const c2 = executeBridgeTool('bridge_panel', {}, sharedBaseCtx);
+  await new Promise(resolve => setImmediate(resolve));
+
+  ac1.abort();
+  await assert.rejects(c1, { name: 'AbortError' });
+  releaseShared();
+  const c2Result = await c2;
+  assert.equal(c2Result.sessions[0].session_id, 'ag-shared-clean');
+
+  const flushed = readDiagnosticEvents({ stateDir: isoStateDir, limit: 100 });
+  assert.equal(
+    flushed.some(ev => ev.phase === 'shared_post_abort' || ev.detail === 'healthy_shared_span'),
+    false,
+    `Caller 2 healthy shared scan spans must never leak under Caller 1 aborted trace: ${JSON.stringify(flushed)}`,
+  );
 });

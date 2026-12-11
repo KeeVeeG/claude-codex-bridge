@@ -700,6 +700,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
       comp: 'mcp',
       op: tool.name,
       quietSuccess: tool.name === 'claude_mod_inbox' || tool.name === 'bridge_doctor' || tool.name === 'list_deliveries',
+      ...(tool.name === 'claude_mod_inbox' ? { slowCallMs: Infinity } : {}),
     }, async () => {
       try {
         throwIfStopped(request.call.signal);

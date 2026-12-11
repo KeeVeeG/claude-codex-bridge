@@ -111,9 +111,24 @@ function sshHost(config) {
   };
 }
 
+const DIAG_LIST_COUNTS = Symbol.for('multi-agent-bridge.diagListCounts');
+
+const isExpectedOptionalDaemonSkip = (error, env) =>
+  error instanceof DaemonUnavailableError && (
+    /^Codex terminal support is disabled/.test(error.message) ||
+    error.message === NOT_RUNNING_MESSAGE ||
+    (!env?.MULTI_AGENT_BRIDGE_CODEX_BIN && /executable was not found/i.test(error.message))
+  );
+
 /** Run `action` on a new daemon connection and close it, unless `keep(result, connection)` takes it over. */
-async function withDaemon(config, signal, action, { timeoutMs, keep } = {}) {
-  const connection = await openDaemon({ env: config.env, signal, ...(timeoutMs === undefined ? {} : { timeoutMs }), ...(config.daemon ?? {}) });
+async function withDaemon(config, signal, action, { timeoutMs, keep, optional = false } = {}) {
+  const connection = await openDaemon({
+    env: config.env,
+    signal,
+    optional,
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    ...(config.daemon ?? {}),
+  });
   let kept = false;
   try {
     const result = await action(connection);
@@ -123,11 +138,11 @@ async function withDaemon(config, signal, action, { timeoutMs, keep } = {}) {
 }
 
 // Class (a): a repeatable daemon check gets the shared 3 × 15 s attempts, each on a fresh proxy.
-function daemonInquiry(config, signal, action, { keep, budgetMs } = {}) {
+function daemonInquiry(config, signal, action, { keep, budgetMs, optional = false } = {}) {
   const until = budgetMs === undefined ? undefined : monotonicNow() + budgetMs;
   const attemptMs = Math.min(config.daemon?.timeoutMs ?? INQUIRY_ATTEMPT_MS, INQUIRY_ATTEMPT_MS);
   return inquire(async attempt => {
-    try { return await withDaemon(config, attempt.signal, connection => action(connection, attempt), { timeoutMs: attempt.timeoutMs, keep }); }
+    try { return await withDaemon(config, attempt.signal, connection => action(connection, attempt), { timeoutMs: attempt.timeoutMs, keep, optional }); }
     catch (error) {
       if (error.code === 'DAEMON_TIMEOUT') error.transient = true;
       throw error;
@@ -149,7 +164,7 @@ async function resolveTerminalTarget(threadId, transport, config, signal, held) 
   };
   try {
     const thread = await daemonInquiry(config, signal, (connection, attempt) =>
-      readTerminalThread(connection, threadId, { signal: attempt.signal, timeoutMs: attempt.timeoutMs }), { keep });
+      readTerminalThread(connection, threadId, { signal: attempt.signal, timeoutMs: attempt.timeoutMs }), { keep, optional: transport === 'auto' });
     if (!thread) {
       if (transport === 'terminal') throw failure('The selected Codex session was not found in the Codex daemon thread store.', 'target_unavailable');
       return false;
@@ -400,7 +415,7 @@ export async function list(args, context, config) {
       };
     })(),
     daemonInquiry(config, signal, (connection, attempt) =>
-      listTerminalThreads(connection, { limit, signal: attempt.signal, timeoutMs: attempt.timeoutMs })),
+      listTerminalThreads(connection, { limit, signal: attempt.signal, timeoutMs: attempt.timeoutMs }), { optional: true }),
   ]);
   throwIfStopped(signal);
   const warnings = [];
@@ -426,6 +441,8 @@ export async function list(args, context, config) {
     warnings.push(`Codex Desktop unavailable: ${desktop.reason.message}`);
     issues.push({ source: 'desktop', reason: transportReason(desktop.reason) });
   }
+  let diagWarnings = warnings.length;
+  let diagIssues = issues.length;
   if (terminal.status === 'fulfilled') {
     // Source names describe discovery transports, not the thread's current client.
     // Retain the Desktop title and metadata when both transports list the same ID.
@@ -434,15 +451,25 @@ export async function list(args, context, config) {
     if (terminal.value.damaged) {
       warnings.push('Some Codex terminal sessions were omitted because the daemon returned entries without a usable ID or with an unsupported status.');
       issues.push({ source: 'terminal', reason: 'protocol_incompatible' });
+      diagWarnings++;
+      diagIssues++;
     }
   } else {
-    if (shouldReportTerminalUnavailable(terminal.reason, desktop.status === 'fulfilled')) warnings.push(`Codex terminal sessions unavailable: ${terminal.reason.message}`);
+    const reportWarning = shouldReportTerminalUnavailable(terminal.reason, desktop.status === 'fulfilled');
+    if (reportWarning) warnings.push(`Codex terminal sessions unavailable: ${terminal.reason.message}`);
     issues.push({ source: 'terminal', reason: terminal.reason.inconclusive ? 'route_unverified' : transportReason(terminal.reason) });
+    const expectedSkip = desktop.status === 'fulfilled' && isExpectedOptionalDaemonSkip(terminal.reason, config.env);
+    if (!expectedSkip) {
+      if (reportWarning) diagWarnings++;
+      diagIssues++;
+    }
   }
   if (desktop.status === 'rejected' && terminal.status === 'rejected') {
     throw failure(warnings.join(' '), issues[0]?.reason ?? transportReason(desktop.reason));
   }
-  return { app: 'codex', conversations: chats.map(publicThread), warnings, ...(issues.length ? { issues } : {}) };
+  const result = { app: 'codex', conversations: chats.map(publicThread), warnings, ...(issues.length ? { issues } : {}) };
+  Object.defineProperty(result, DIAG_LIST_COUNTS, { value: { warnings: diagWarnings, issues: diagIssues } });
+  return result;
 }
 
 export function validateSend(args, _context, config) {
@@ -618,7 +645,7 @@ export async function doctor(context, config, state = {}) {
   // and report them in the usual order (O03).
   const [daemon, versions, desktop] = await Promise.all([
     daemonInquiry(config, signal, (connection, attempt) =>
-      listTerminalThreads(connection, { limit: 50, signal: attempt.signal, timeoutMs: attempt.timeoutMs }), { budgetMs: DOCTOR_DAEMON_BUDGET_MS })
+      listTerminalThreads(connection, { limit: 50, signal: attempt.signal, timeoutMs: attempt.timeoutMs }), { budgetMs: DOCTOR_DAEMON_BUDGET_MS, optional: true })
       .then(threads => ({ threads }), error => ({ error })),
     readDaemonVersions({ env: config.env, signal, timeoutMs: 2000, ...(config.daemonVersion ?? {}) }),
     // A slower Desktop build needs seconds for one discovery; a shorter wait would report a healthy app as stalled.

@@ -11,6 +11,7 @@ import {
   STANDALONE_REPLY_HINT,
   validateOpenCodeSessionId,
 } from '../lib/providers/opencode/caller.mjs';
+import { opencodeProvider } from '../lib/providers/opencode/index.mjs';
 import { basicAuthHeader } from '../lib/providers/opencode/service.mjs';
 
 async function startSessionStub(t, { password = 'CALLER_PW', sessions = new Map() } = {}) {
@@ -320,4 +321,58 @@ test('security H4: resolveOpenCodeCaller fails closed on degraded live service (
     standalone: true,
     replyHint: STANDALONE_REPLY_HINT,
   });
+});
+
+test('OpenCode async discovery hot paths (isRelevant, listPanelCatalog, resolveOpenCodeCaller) respect abort signal without Atomics.wait blocking', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-async-disc-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const xdgState = path.join(root, 'xdg');
+  const ocDir = path.join(xdgState, 'opencode');
+  fs.mkdirSync(ocDir, { recursive: true });
+  const serviceFile = path.join(ocDir, 'service.json');
+
+  // 1. Pre-aborted signals reject immediately in all three async entry points.
+  const preAborted = new AbortController();
+  preAborted.abort();
+  await assert.rejects(
+    opencodeProvider.isRelevant({ env: { XDG_STATE_HOME: xdgState } }, { signal: preAborted.signal }),
+    { name: 'AbortError' },
+  );
+  await assert.rejects(
+    opencodeProvider.listPanelCatalog({ config: { env: { XDG_STATE_HOME: xdgState } }, signal: preAborted.signal }),
+    { name: 'AbortError' },
+  );
+  await assert.rejects(
+    resolveOpenCodeCaller({
+      metadata: { [OPENCODE_META_KEY]: 'ses_aborted_pre' },
+      env: { XDG_STATE_HOME: xdgState },
+      opencodeClient: true,
+      signal: preAborted.signal,
+    }),
+    { name: 'AbortError' },
+  );
+
+  // 2. Freshly written incomplete JSON triggers async retry (~250ms); verify event loop timers still fire AND abort interrupts cleanly!
+  const testAsyncAbort = async runWithSignal => {
+    fs.writeFileSync(serviceFile, '{');
+    const ac = new AbortController();
+    let timerFired = false;
+    const tick = setTimeout(() => {
+      timerFired = true;
+      ac.abort();
+    }, 35);
+    t.after(() => clearTimeout(tick));
+    await assert.rejects(runWithSignal(ac.signal), { name: 'AbortError' });
+    assert.equal(timerFired, true, 'event loop timer must fire during async service.json retry (no Atomics.wait stall)');
+  };
+
+  await testAsyncAbort(signal => opencodeProvider.isRelevant({ env: { XDG_STATE_HOME: xdgState } }, { signal }));
+  await testAsyncAbort(signal => opencodeProvider.listPanelCatalog({ config: { env: { XDG_STATE_HOME: xdgState } }, signal }));
+  await testAsyncAbort(signal => resolveOpenCodeCaller({
+    metadata: { [OPENCODE_META_KEY]: 'ses_aborted_mid' },
+    env: { XDG_STATE_HOME: xdgState },
+    opencodeClient: true,
+    signal,
+  }));
 });

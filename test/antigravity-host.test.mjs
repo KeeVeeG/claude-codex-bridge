@@ -19,8 +19,9 @@ import {
   sendToAntigravity,
   startAntigravityHostServer,
 } from '../lib/providers/antigravity/host.mjs';
+import { createAntigravityListState, probeAntigravityLsHealth } from '../lib/providers/antigravity/client.mjs';
 import { CallDeadlineError, startCall } from '../lib/call-time.mjs';
-import { currentTraceId, hashRef, readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
+import { currentTraceId, hashRef, readDiagnosticEvents, resetDiagnosticsCache, runWithDiagContext } from '../lib/diagnostics.mjs';
 import { runAntigravityHostSidecar } from '../scripts/antigravity-host.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
@@ -1712,4 +1713,209 @@ test('Wave 2B: slow/timed-out ListConversations correlates caller and ag_host sp
   assert.equal(livenessEvents[0].counts?.consecutive_failures, 1);
   assert.equal(livenessEvents[1].counts?.consecutive_failures, 2);
   assert.ok(afterStop.some(e => e.comp === 'ag_host' && e.op === 'host_stop' && e.ok === true && e.detail === 'ls_unreachable'));
+});
+
+test('expected not_found probes on NIL_UUID health check and disk-index scan write 0 diagnostic errors while real /get not_found still logs', async t => {
+  const fixture = await nativeFixture(t);
+  t.after(() => resetDiagnosticsCache());
+  fs.mkdirSync(fixture.stateDir, { recursive: true });
+
+  const csrfToken = `csrf-nf-${crypto.randomUUID()}`;
+  const appDataDir = path.join(fixture.root, 'ag-appdata');
+  const convDir = path.join(appDataDir, 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+
+  const liveId = crypto.randomUUID();
+  const conversations = new Map([
+    [liveId, { conversationId: liveId, annotations: { title: 'Live Root' }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-11T10:00:00Z' } }],
+  ]);
+
+  // Seed >30 UUID files (Rule A threshold) including stale/deleted UUIDs that return not_found.
+  const baseMs = Date.now() - 100_000;
+  for (let i = 0; i < 32; i++) {
+    const staleId = crypto.randomUUID();
+    const file = path.join(convDir, `${staleId}.pb`);
+    fs.writeFileSync(file, 'stale');
+    const ts = new Date(baseMs + i * 1000);
+    fs.utimesSync(file, ts, ts);
+  }
+  const liveFile = path.join(convDir, `${liveId}.pb`);
+  fs.writeFileSync(liveFile, 'live');
+  const newest = new Date(baseMs + 50_000);
+  fs.utimesSync(liveFile, newest, newest);
+
+  // Put one stale file even newer than liveId so ownership probing hits not_found BEFORE finding liveId!
+  const newerStaleId = crypto.randomUUID();
+  const newerStaleFile = path.join(convDir, `${newerStaleId}.pb`);
+  fs.writeFileSync(newerStaleFile, 'stale-head');
+  const headTs = new Date(baseMs + 60_000);
+  fs.utimesSync(newerStaleFile, headTs, headTs);
+
+  let notFoundResponses = 0;
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        const found = conversations.get(body.conversationId);
+        if (!found) {
+          notFoundResponses++;
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 'not_found' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversation: found }));
+        return;
+      }
+      if (req.url === '/product.v1.ConversationService/ListConversations') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversations: [...conversations.values()] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const lsAddress = `127.0.0.1:${server.address().port}`;
+
+  // 1. Direct NIL_UUID health probe (when preferDiskIndexUntil is active) hits 404 not_found -> returns true with 0 diagnostic bytes.
+  const listState = createAntigravityListState();
+  listState.preferDiskIndexUntil = performance.now() + 60_000;
+  const healthy = await runWithDiagContext(
+    { stateDir: fixture.stateDir, env: {}, comp: 'ag_host', op: 'host_request', quietSuccess: true },
+    () => probeAntigravityLsHealth({ lsAddress, csrfToken, listState }),
+  );
+  assert.equal(healthy, true);
+  assert.ok(notFoundResponses >= 1, 'NIL_UUID health probe should have observed not_found');
+  assert.equal(fs.existsSync(path.join(fixture.stateDir, 'diagnostics')), false, 'healthy NIL_UUID /health probe must write 0 diagnostic files');
+
+  // 2. Host /health and disk-index /list with stale not_found UUIDs write 0 diagnostic files.
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress,
+    csrfToken,
+    binary: { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] },
+    env: { ANTIGRAVITY_APP_DATA_DIR: appDataDir, ANTIGRAVITY_LS_ADDRESS: lsAddress },
+  });
+  t.after(() => host.close());
+
+  const beforeNotFound = notFoundResponses;
+  const listed = await runWithDiagContext(
+    { stateDir: fixture.stateDir, env: {}, comp: 'service', op: 'list_conversations', app: 'antigravity' },
+    () => listAntigravityConversations({ stateDir: fixture.stateDir, env: {}, limit: 10 }),
+  );
+  assert.equal(listed.conversations.length, 1);
+  assert.equal(listed.conversations[0].conversation_id, liveId);
+  assert.ok(notFoundResponses > beforeNotFound, 'disk-index scan must have probed stale not_found UUIDs');
+  assert.equal(fs.existsSync(path.join(fixture.stateDir, 'diagnostics')), false, 'healthy disk-index /list with expected not_found probes must write 0 diagnostic files');
+
+  // 3. Genuine /get for a missing conversation STILL throws target_unavailable (notFound: true) and logs diagnostics.
+  const missingId = crypto.randomUUID();
+  await assert.rejects(
+    runWithDiagContext(
+      { stateDir: fixture.stateDir, env: {}, comp: 'service', op: 'send', app: 'antigravity' },
+      () => getAntigravityConversation({ stateDir: fixture.stateDir, env: {}, conversationId: missingId }),
+    ),
+    err => err.reason === 'target_unavailable' && err.notFound === true,
+  );
+  const events = readDiagnosticEvents({ stateDir: fixture.stateDir, limit: 50 });
+  assert.ok(events.some(ev => ev.phase === 'ls_rpc' && ev.detail === 'ls_not_found' && ev.ok === false));
+});
+
+test('Antigravity host coalescedList does not join a shorter-budgetMs in-flight scan for a larger-budget caller', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = `csrf-budget-${crypto.randomUUID()}`;
+  const pendingLsResponses = [];
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      if (req.url === '/product.v1.ConversationService/ListConversations') {
+        pendingLsResponses.push(res);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversations: [] }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    for (const res of pendingLsResponses) {
+      if (!res.destroyed && !res.writableEnded) res.destroy();
+    }
+    return new Promise(resolve => server.close(resolve));
+  });
+  const lsAddress = `127.0.0.1:${server.address().port}`;
+
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress,
+    csrfToken,
+    binary: { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] },
+    env: {},
+  });
+  t.after(() => host.close());
+
+  const waitCount = async expected => {
+    const deadline = Date.now() + 3000;
+    while (pendingLsResponses.length < expected && Date.now() < deadline) await delay(15);
+    assert.equal(pendingLsResponses.length, expected);
+  };
+
+  // 1. Caller 1 starts a short-budget (~2s) /list scan via call deadline.
+  const shortDeadline = startCall({ deadlineMs: 3_000 });
+  const longDeadline = startCall({ deadlineMs: 12_000 });
+  const midDeadline = startCall({ deadlineMs: 6_000 });
+  t.after(() => {
+    shortDeadline.dispose();
+    longDeadline.dispose();
+    midDeadline.dispose();
+  });
+
+  const shortCall = listAntigravityConversations({
+    stateDir: fixture.stateDir,
+    env: {},
+    limit: 20,
+    signal: shortDeadline.signal,
+  });
+  await waitCount(1);
+
+  // 2. Caller 2 requests the same limit with a larger budget (~11s) -> must NOT join Caller 1's shorter scan!
+  const longCall = listAntigravityConversations({
+    stateDir: fixture.stateDir,
+    env: {},
+    limit: 20,
+    signal: longDeadline.signal,
+  });
+  await waitCount(2);
+
+  // 3. Caller 3 requests a smaller/equal budget (~5s) -> DOES coalesce onto Caller 2's larger-budget scan!
+  const midCall = listAntigravityConversations({
+    stateDir: fixture.stateDir,
+    env: {},
+    limit: 20,
+    signal: midDeadline.signal,
+  });
+  await delay(60);
+  assert.equal(pendingLsResponses.length, 2, 'smaller-budget caller must coalesce onto the larger-budget in-flight scan');
+
+  // Complete both LS calls (the second satisfies both Caller 2 and Caller 3).
+  for (const [idx, res] of pendingLsResponses.entries()) {
+    if (!res.destroyed && !res.writableEnded) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        conversations: [{ conversationId: `conv-budget-${idx + 1}`, annotations: { title: `Scan ${idx + 1}` }, state: { runState: 'RUN_STATE_IDLE' } }],
+      }));
+    }
+  }
+
+  const [r1, r2, r3] = await Promise.all([shortCall, longCall, midCall]);
+  assert.equal(r1.conversations[0].conversation_id, 'conv-budget-1');
+  assert.equal(r2.conversations[0].conversation_id, 'conv-budget-2');
+  assert.equal(r3.conversations[0].conversation_id, 'conv-budget-2');
 });

@@ -420,7 +420,9 @@ function isFatalLsError(error) {
   return typeof error?.reason === 'string' && FATAL_LS_REASONS.has(error.reason);
 }
 
-function connectRpc({ lsAddress, csrfToken, method, payload, signal, timeoutMs = DEFAULT_HTTP_TIMEOUT_MS }) {
+const NOT_FOUND_SENTINEL = Object.freeze({ __notFound: true });
+
+async function connectRpc({ lsAddress, csrfToken, method, payload, signal, timeoutMs = DEFAULT_HTTP_TIMEOUT_MS, expectNotFound = false }) {
   throwIfStopped(signal);
   if (hasUnsafeNodeDebug()) {
     throw failure(`Node debug tracing can expose Antigravity credentials and message text. ${UNSAFE_NODE_DEBUG_ADVICE}`, 'access_denied', { deliveryUnknown: false });
@@ -430,7 +432,7 @@ function connectRpc({ lsAddress, csrfToken, method, payload, signal, timeoutMs =
   const body = Buffer.from(JSON.stringify(payload ?? {}), 'utf8');
   const waitMs = Math.max(1, Math.min(timeoutMs, remainingMs(signal)));
 
-  return diagSpan({
+  const result = await diagSpan({
     comp: 'antigravity',
     phase: 'ls_rpc',
     transport: 'direct',
@@ -520,6 +522,10 @@ function connectRpc({ lsAddress, csrfToken, method, payload, signal, timeoutMs =
           return finish(failure('Antigravity Language Server does not implement the required ConversationService method.', 'protocol_incompatible'));
         }
         if (parsed.code === 'not_found') {
+          if (expectNotFound) {
+            span.annotate({ ok: true, lvl: 'debug', detail: 'ls_not_found' });
+            return finish(null, NOT_FOUND_SENTINEL);
+          }
           span.annotate({ detail: 'ls_not_found' });
           return finish(failure('The selected Antigravity conversation was not found.', 'target_unavailable', { notFound: true }));
         }
@@ -529,6 +535,10 @@ function connectRpc({ lsAddress, csrfToken, method, payload, signal, timeoutMs =
         }
         if (statusCode === 404) {
           if (method === 'GetConversation') {
+            if (expectNotFound) {
+              span.annotate({ ok: true, lvl: 'debug', detail: 'ls_not_found' });
+              return finish(null, NOT_FOUND_SENTINEL);
+            }
             span.annotate({ detail: 'ls_not_found' });
             return finish(failure('The selected Antigravity conversation was not found.', 'target_unavailable', { notFound: true }));
           }
@@ -571,6 +581,10 @@ function connectRpc({ lsAddress, csrfToken, method, payload, signal, timeoutMs =
     if (signal?.aborted) return onAbort();
     req.end(body);
   }));
+  if (result === NOT_FOUND_SENTINEL) {
+    throw failure('The selected Antigravity conversation was not found.', 'target_unavailable', { notFound: true });
+  }
+  return result;
 }
 
 async function listViaRpc({ lsAddress, csrfToken, limit, signal, timeoutMs, state, metrics }) {
@@ -704,6 +718,7 @@ async function scanDiskBackedConversations({
           signal,
           timeoutMs: Math.min(PER_ID_TIMEOUT_MS, remaining),
           allowArchived: true,
+          expectNotFound: true,
         });
         surfaceOwned = true;
         alreadyProbed.add(candidate.id);
@@ -865,6 +880,7 @@ async function scanDiskBackedConversations({
           signal: poolController.signal,
           timeoutMs: Math.min(PER_ID_TIMEOUT_MS, remaining),
           allowArchived: true,
+          expectNotFound: true,
         });
         if (record.isSubagent || record.archived) skippedCount++;
         applyScannedRecord({ record, mtimeMs: item.mtimeMs, state, roots, seenRoots, now: performance.now() });
@@ -1123,6 +1139,7 @@ export async function getAntigravityConversationRecord({
   signal,
   timeoutMs,
   allowArchived = false,
+  expectNotFound = false,
 } = {}) {
   const validId = validateConversationId(conversationId);
   const parsed = await connectRpc({
@@ -1132,6 +1149,7 @@ export async function getAntigravityConversationRecord({
     payload: { conversationId: validId },
     signal,
     timeoutMs,
+    expectNotFound,
   });
   let candidate;
   if (Object.hasOwn(parsed, 'conversation') && parsed.conversation !== undefined) {
@@ -1202,6 +1220,7 @@ async function probeViaGetConversation({ lsAddress, csrfToken, signal, timeoutMs
       signal,
       timeoutMs,
       allowArchived: true,
+      expectNotFound: true,
     });
     return true;
   } catch (error) {

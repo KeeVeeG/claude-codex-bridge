@@ -3,7 +3,7 @@ import { throwIfStopped } from '../../call-time.mjs';
 import { failure } from '../../outcome.mjs';
 import { readEnv } from './binary.mjs';
 import { getOpenCodeSession, OPENCODE_SESSION_ID_RE } from './client.mjs';
-import { discoverOpenCodeRegistrations, hasLiveOrDamagedRegistration } from './service.mjs';
+import { discoverOpenCodeRegistrationsAsync, hasLiveOrDamagedRegistration } from './service.mjs';
 
 export const OPENCODE_META_KEY = 'ai.opencode/sessionID';
 export const STANDALONE_REPLY_HINT = 'Return transport to the sender’s standalone OpenCode session is not verified.';
@@ -84,7 +84,7 @@ export async function resolveOpenCodeCaller({
   const explicitOverride = hasExplicitServiceOverride({ env, opencode, platform });
   const discovered = explicitOverride
     ? null
-    : discoverOpenCodeRegistrations({ env, platform, fallbackToOsHome: effectiveFallback });
+    : await discoverOpenCodeRegistrationsAsync({ env, platform, fallbackToOsHome: effectiveFallback, signal });
   const mustVerify = explicitOverride || hasLiveOrDamagedRegistration(discovered);
 
   if (!mustVerify) {

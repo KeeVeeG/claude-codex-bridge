@@ -11,8 +11,10 @@ import { withStateLockAsync } from '../lib/state-lock.mjs';
 import { runAntigravityCallerHook } from '../hooks/antigravity-caller.mjs';
 import { canonicalClaudeSocket, resolveClaudeCaller, resolveClaudeSession, sendToClaude, probeClaudeInbox } from '../lib/providers/claude/sessions.mjs';
 import { listCodexTools, sendToCodex } from '../lib/providers/codex/desktop.mjs';
+import { openDaemon } from '../lib/providers/codex/daemon.mjs';
 import { getMessages, getSession } from '../lib/store.mjs';
 import { getCodexHosts, publishCodexHost } from '../lib/providers/codex/host.mjs';
+import { fakeDaemon } from './codex-daemon-helpers.mjs';
 import { encodeFrame, mockPipe, nativeFixture, messageTool } from './native-helpers.mjs';
 
 const windowsOnly = { skip: process.platform !== 'win32' && 'Claude registry fixtures require Windows named pipes.' };
@@ -875,4 +877,111 @@ test('antigravity-caller hook emits fail-open diagnostic only when stateDir exis
   assert.equal(hookEvents[0].phase, 'record');
   assert.equal(hookEvents[0].ok, false);
   assert.equal(hookEvents[0].detail, 'json_parse');
+});
+
+test('Codex optional daemon unavailable and thread_not_found probes write 0 diagnostic files, while real Codex failures never log internal_error', async t => {
+  const fixture = await claudeFixture(t);
+  t.after(() => resetDiagnosticsCache());
+  fs.mkdirSync(fixture.stateDir, { recursive: true });
+
+  const desktopSent = [];
+  const desktop = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') {
+        answer(socket, message.id, { tools: [listTool, messageTool] });
+      } else if (message.method === 'tools/call' && message.params.tool === 'list_threads') {
+        answer(socket, message.id, {
+          success: true,
+          contentItems: [{
+            type: 'inputText',
+            text: JSON.stringify({
+              threads: [{ id: 'desk-chat-1', kind: 'codex', title: 'Desktop Chat', status: 'idle', cwd: fixture.cwd, hostId: 'local' }],
+            }),
+          }],
+        });
+      } else if (message.method === 'tools/call' && message.params.tool === 'send_message_to_thread') {
+        desktopSent.push(message.params.arguments);
+        answer(socket, message.id, { success: true, contentItems: [] });
+      }
+    },
+  });
+  await publishCodexHost({ stateDir: fixture.stateDir, pipePath: desktop.pipePath, threadId: 'desk-chat-1' });
+
+  const claudeCtx = {
+    stateDir: fixture.stateDir,
+    registryDir: fixture.registryDir,
+    parentPid: fixture.record.pid,
+    processProbe: fixture.processProbe,
+    env: { CLAUDE_CODE_MESSAGING_SOCKET: fixture.inbox.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  };
+
+  // 1. Healthy Desktop-only list_conversations & send with MULTI_AGENT_BRIDGE_DAEMON=off write 0 diagnostic files.
+  const listed = await executeBridgeTool('list_conversations', { app: 'codex' }, claudeCtx);
+  assert.equal(listed.conversations.length, 1);
+  assert.equal(listed.conversations[0].id, 'desk-chat-1');
+  const sent1 = await executeBridgeTool('send', {
+    app: 'codex',
+    target_id: 'desk-chat-1',
+    message: 'hello desktop only',
+    message_id: 'msg-desk-only-1',
+  }, claudeCtx);
+  assert.equal(sent1.delivery.status, 'submitted');
+  assert.equal(desktopSent.length, 1);
+  assert.equal(fs.existsSync(path.join(fixture.stateDir, 'diagnostics')), false, 'healthy Desktop-only list_conversations/send with DAEMON=off must write 0 diagnostic files');
+
+  // 2. Healthy auto send against a live daemon returning thread not found falls through to Desktop with 0 diagnostic files.
+  const liveDaemon = await fakeDaemon(t, { threads: [] });
+  const sent2 = await executeBridgeTool('send', {
+    app: 'codex',
+    target_id: 'desk-chat-1',
+    message: 'hello desktop via auto after daemon miss',
+    message_id: 'msg-desk-only-2',
+  }, {
+    ...claudeCtx,
+    env: { CLAUDE_CODE_MESSAGING_SOCKET: fixture.inbox.pipePath },
+    daemon: liveDaemon.daemon,
+  });
+  assert.equal(sent2.delivery.status, 'submitted');
+  assert.equal(desktopSent.length, 2);
+  assert.equal(fs.existsSync(path.join(fixture.stateDir, 'diagnostics')), false, 'expected daemon thread_not_found fallback must write 0 diagnostic files');
+
+  // 3. Real non-optional Codex daemon & Desktop failures log explicit reasons, NEVER internal_error.
+  const errStateDir = path.join(fixture.root, 'codex-errors-state');
+  fs.mkdirSync(errStateDir, { recursive: true });
+  const diagEnv = { MULTI_AGENT_BRIDGE_LOG: 'warn' };
+
+  await assert.rejects(
+    runWithDiagContext({ stateDir: errStateDir, env: diagEnv, comp: 'service', op: 'send', app: 'codex' }, () =>
+      openDaemon({ env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' }, optional: false })),
+  );
+  const hangDaemon = await fakeDaemon(t, { silent: 'initialize' });
+  await assert.rejects(
+    runWithDiagContext({ stateDir: errStateDir, env: diagEnv, comp: 'service', op: 'send', app: 'codex' }, async () => {
+      const conn = await openDaemon({ ...hangDaemon.daemon, timeoutMs: 300, optional: false });
+      conn.close();
+    }),
+    { code: 'DAEMON_TIMEOUT' },
+  );
+  const missingPipe = process.platform === 'win32'
+    ? `\\\\.\\pipe\\missing-codex-${randomUUID()}`
+    : path.join(fixture.root, 'missing-codex.sock');
+  await assert.rejects(
+    runWithDiagContext({ stateDir: errStateDir, env: diagEnv, comp: 'service', op: 'list_conversations', app: 'codex' }, () =>
+      listCodexTools(missingPipe, { timeoutMs: 500 })),
+    { code: 'ENDPOINT_GONE' },
+  );
+  const stalledDesktop = await mockPipe(t, { framed: true, onMessage() { /* intentionally silent */ } });
+  await assert.rejects(
+    runWithDiagContext({ stateDir: errStateDir, env: diagEnv, comp: 'service', op: 'list_conversations', app: 'codex' }, () =>
+      listCodexTools(stalledDesktop.pipePath, { timeoutMs: 120 })),
+    { code: 'DESKTOP_TIMEOUT' },
+  );
+
+  const codexEvents = readDiagnosticEvents({ stateDir: errStateDir, limit: 100 }).filter(ev => ev.comp === 'codex');
+  assert.equal(codexEvents.find(ev => ev.detail === 'daemon_disabled')?.reason, 'route_unavailable');
+  assert.equal(codexEvents.find(ev => ev.detail === 'daemon_open_timeout')?.reason, 'route_unverified');
+  assert.equal(codexEvents.find(ev => ev.detail === 'desktop_endpoint_gone')?.reason, 'route_unavailable');
+  assert.equal(codexEvents.find(ev => ev.detail === 'desktop_reply_timeout' || ev.detail === 'desktop_connect_timeout')?.reason, 'route_unverified');
+  assert.equal(codexEvents.some(ev => ev.reason === 'internal_error'), false, `real Codex failures must never log internal_error: ${JSON.stringify(codexEvents)}`);
 });
