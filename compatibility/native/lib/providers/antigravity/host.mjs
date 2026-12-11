@@ -7,6 +7,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { beforeWrite, remainingMs, stopError, throwIfStopped } from '../../call-time.mjs';
+import { annotateDiag, currentTraceId, diagSpan, hashRef, runWithDiagContext } from '../../diagnostics.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../../node-debug.mjs';
 import { REASONS, failure } from '../../outcome.mjs';
 import { ensureStateDirectory } from '../../state-directory.mjs';
@@ -15,8 +16,11 @@ import { processAlive, withStateLockAsync } from '../../state-lock.mjs';
 import { defaultStateDir } from '../../store.mjs';
 import { resolveAntigravityExecutable } from './binary.mjs';
 import {
+  createAntigravityListState,
   getAntigravityConversationDirect,
+  getAntigravityConversationRecord,
   listAntigravityConversationsDirect,
+  probeAntigravityLsHealth,
   sendAntigravityMessageDirect,
   validateLoopbackAddress,
 } from './client.mjs';
@@ -37,6 +41,20 @@ const TLS_TRANSPORT = {
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TOKEN_RE = /^[0-9a-f]{32}$/;
 const LS_KEY_RE = /^[0-9a-f]{16}$/;
+const TRACE_ID_RE = /^[0-9a-f]{16}$/;
+
+function readIncomingTrace(req) {
+  const raw = req?.headers?.['x-bridge-trace-id'];
+  return typeof raw === 'string' && TRACE_ID_RE.test(raw) ? raw : undefined;
+}
+
+function isTlsError(error) {
+  if (!error) return false;
+  const code = typeof error.code === 'string' ? error.code : '';
+  if (code.startsWith('ERR_SSL_') || code.startsWith('ERR_TLS_')) return true;
+  if (typeof error.library === 'string' && /ssl|tls/i.test(error.library)) return true;
+  return /\b(?:tls|ssl|psk|handshake|alert)\b/i.test(String(error.message ?? ''));
+}
 const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
 const NO_LIVE_HOST_MESSAGE = 'No live Antigravity host is registered in this bridge’s state directory. In Antigravity App, enable multi-agent-bridge-host under "sidecars" in ~/.gemini/config/config.json and restart; in Antigravity IDE, App, or CLI, start node ~/.gemini/config/plugins/multi-agent-bridge/scripts/antigravity-host.mjs as a background daemon from an Antigravity chat shell.';
 const hasReason = reason => typeof reason === 'string' && Object.hasOwn(REASONS, reason);
@@ -409,15 +427,18 @@ export async function startAntigravityHostServer({
 
   function validateRequestHeaders(req, res, { isCheckContinue = false } = {}) {
     if (req.method !== 'POST') {
+      annotateDiag({ ok: false, http_status: 405, reason: 'request_rejected' });
       sendJson(res, 405, { ok: false, reason: 'request_rejected', message: 'Method not allowed.', deliveryUnknown: false });
       return false;
     }
     if (req.headers['x-bridge-generation'] !== generation) {
+      annotateDiag({ ok: false, http_status: 403, reason: 'access_denied' });
       sendJson(res, 403, { ok: false, reason: 'access_denied', message: 'Invalid bridge host generation.', deliveryUnknown: false });
       return false;
     }
     const url = req.url;
     if (!['/health', '/list', '/get', '/send'].includes(url)) {
+      annotateDiag({ ok: false, http_status: 404, reason: 'request_rejected' });
       sendJson(res, 404, { ok: false, reason: 'request_rejected', message: 'Unknown Antigravity host endpoint.', deliveryUnknown: false });
       return false;
     }
@@ -425,6 +446,7 @@ export async function startAntigravityHostServer({
     if (rawContentLength !== undefined) {
       const declaredLength = Number(rawContentLength);
       if (Number.isFinite(declaredLength) && declaredLength > MAX_REQUEST_BYTES) {
+        annotateDiag({ ok: false, http_status: 413, reason: 'invalid_argument' });
         if (isCheckContinue) {
           sendJson(res, 413, {
             ok: false,
@@ -441,16 +463,81 @@ export async function startAntigravityHostServer({
     return true;
   }
 
+  const listState = createAntigravityListState();
   const activeListControllers = new Set();
+  let activeSends = 0;
+  const sendIdleWaiters = [];
+  let warmupController = null;
   let inFlightList = null;
   let closed = false;
 
-  function coalescedList(limit, callerSignal) {
+  function wakeSendIdleWaiters() {
+    if (activeSends > 0) return;
+    while (sendIdleWaiters.length > 0) {
+      const wake = sendIdleWaiters.shift();
+      wake();
+    }
+  }
+
+  function waitForSendIdle(callerSignal) {
+    throwIfStopped(callerSignal);
+    if (activeSends <= 0) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onWake = () => {
+        if (settled) return;
+        settled = true;
+        callerSignal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        const idx = sendIdleWaiters.indexOf(onWake);
+        if (idx >= 0) sendIdleWaiters.splice(idx, 1);
+        reject(stopError(callerSignal));
+      };
+      sendIdleWaiters.push(onWake);
+      callerSignal?.addEventListener('abort', onAbort, { once: true });
+      if (callerSignal?.aborted) onAbort();
+    });
+  }
+
+  const checkLsHealth = (probeSignal, timeoutMs = 3000) => probeAntigravityLsHealth({
+    lsAddress: parsedAddr.address,
+    csrfToken,
+    signal: probeSignal,
+    timeoutMs,
+    listState,
+  });
+
+  const warmList = () => {
+    if (closed || activeSends > 0 || warmupController || inFlightList) return Promise.resolve(null);
+    const controller = new AbortController();
+    warmupController = controller;
+    activeListControllers.add(controller);
+    return listAntigravityConversationsDirect({
+      lsAddress: parsedAddr.address,
+      csrfToken,
+      limit: 20,
+      signal: controller.signal,
+      timeoutMs: 20_000,
+      env,
+      listState,
+      waitForIdle: waitForSendIdle,
+    }).catch(() => null).finally(() => {
+      activeListControllers.delete(controller);
+      if (warmupController === controller) warmupController = null;
+    });
+  };
+
+  function coalescedList(limit, callerSignal, budgetMs) {
     throwIfStopped(callerSignal);
     if (closed) throw failure('Antigravity host is closing.', 'route_unavailable');
-    // Reuse an in-flight LS ListConversations RPC when it already covers `limit` so
+    // Reuse an in-flight LS list operation when it already covers `limit` so
     // overlapping panel polls and list_conversations calls do not queue up on the LS.
     let entry = inFlightList && inFlightList.limit >= limit ? inFlightList : null;
+    const coalesced = Boolean(entry);
     if (!entry) {
       const controller = new AbortController();
       const created = { limit, controller, waiters: 0, promise: null };
@@ -460,6 +547,10 @@ export async function startAntigravityHostServer({
         csrfToken,
         limit,
         signal: controller.signal,
+        ...(budgetMs !== undefined ? { timeoutMs: budgetMs } : {}),
+        env,
+        listState,
+        waitForIdle: waitForSendIdle,
       }).finally(() => {
         activeListControllers.delete(controller);
         if (inFlightList === created) inFlightList = null;
@@ -470,6 +561,7 @@ export async function startAntigravityHostServer({
       entry = created;
     }
     entry.waiters++;
+    annotateDiag({ counts: { coalesced, waiters: entry.waiters } });
     return new Promise((resolve, reject) => {
       let settled = false;
       const cleanup = () => {
@@ -508,7 +600,21 @@ export async function startAntigravityHostServer({
     });
   }
 
-  async function handleRequest(req, res, { validated = false } = {}) {
+  function handleRequest(req, res, { validated = false } = {}) {
+    const incomingTrace = readIncomingTrace(req);
+    const url = req.url;
+    return runWithDiagContext({
+      stateDir: directory,
+      env,
+      comp: 'ag_host',
+      op: 'host_request',
+      trace: incomingTrace,
+      app: 'antigravity',
+      quietSuccess: url === '/health',
+    }, () => handleRequestInner(req, res, { validated }));
+  }
+
+  async function handleRequestInner(req, res, { validated = false } = {}) {
     if (!validated && !validateRequestHeaders(req, res)) return;
     const url = req.url;
 
@@ -522,12 +628,14 @@ export async function startAntigravityHostServer({
       body = await readJsonBody(req);
     } catch (error) {
       const status = error.httpStatus ?? 400;
+      const reason = hasReason(error.reason) ? error.reason : 'invalid_argument';
+      annotateDiag({ ok: false, http_status: status, reason });
       if (status === 413) {
         return sendOversizedJson(req, res, error.message);
       }
       return sendJson(res, status, {
         ok: false,
-        reason: hasReason(error.reason) ? error.reason : 'invalid_argument',
+        reason,
         message: error.message,
         deliveryUnknown: false,
       });
@@ -538,72 +646,122 @@ export async function startAntigravityHostServer({
         const binaryAvailable = Boolean(resolveBinary());
         let lsReachable = false;
         try {
-          await listAntigravityConversationsDirect({
-            lsAddress: parsedAddr.address,
-            csrfToken,
-            limit: 1,
-            signal: reqController.signal,
-            timeoutMs: 3000,
-          });
+          await checkLsHealth(reqController.signal, 3000);
           lsReachable = true;
         } catch {
           lsReachable = false;
         }
+        annotateDiag({ http_status: 200, ok: true });
         return sendJson(res, 200, { ok: true, pid: process.pid, binaryAvailable, lsReachable });
       }
 
       if (url === '/list') {
         const limit = body.limit === undefined ? 20 : body.limit;
         if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+          annotateDiag({ ok: false, http_status: 400, reason: 'invalid_argument' });
           return sendJson(res, 400, { ok: false, reason: 'invalid_argument', message: 'limit must be an integer from 1 to 100.', deliveryUnknown: false });
         }
-        const result = await coalescedList(limit, reqController.signal);
+        let budgetMs;
+        if (body.budgetMs !== undefined) {
+          if (typeof body.budgetMs !== 'number' || !Number.isFinite(body.budgetMs)) {
+            annotateDiag({ ok: false, http_status: 400, reason: 'invalid_argument' });
+            return sendJson(res, 400, { ok: false, reason: 'invalid_argument', message: 'budgetMs must be a finite number.', deliveryUnknown: false });
+          }
+          budgetMs = Math.max(1_000, Math.min(50_000, Math.trunc(body.budgetMs)));
+        }
+        const result = await coalescedList(limit, reqController.signal, budgetMs);
+        annotateDiag({
+          http_status: 200,
+          ok: true,
+          counts: {
+            returned: result.conversations?.length ?? 0,
+            ...(result.warnings?.length ? { warnings: result.warnings.length } : {}),
+            ...(result.issues?.length ? { issues: result.issues.length } : {}),
+          },
+        });
         return sendJson(res, 200, { ok: true, result });
       }
 
       if (url === '/get') {
         if (typeof body.conversationId !== 'string' || !body.conversationId.trim()) {
+          annotateDiag({ ok: false, http_status: 400, reason: 'invalid_argument' });
           return sendJson(res, 400, { ok: false, reason: 'invalid_argument', message: 'conversationId is required.', deliveryUnknown: false });
         }
-        const result = await getAntigravityConversationDirect({
+        annotateDiag({ target_ref: hashRef('target', body.conversationId) });
+        const record = await getAntigravityConversationRecord({
           lsAddress: parsedAddr.address,
           csrfToken,
           conversationId: body.conversationId,
           signal: reqController.signal,
         });
-        return sendJson(res, 200, { ok: true, result });
+        if (!record.isSubagent) listState.recordKnownRoot(record.conversation_id);
+        const { isSubagent: _isSubagent, ...publicRecord } = record;
+        annotateDiag({ http_status: 200, ok: true });
+        return sendJson(res, 200, { ok: true, result: { ...publicRecord, archived: false } });
       }
 
       if (url === '/send') {
         if (typeof body.conversationId !== 'string' || !body.conversationId.trim() || typeof body.text !== 'string' || !body.text.trim()) {
+          annotateDiag({ ok: false, http_status: 400, reason: 'invalid_argument' });
           return sendJson(res, 400, { ok: false, reason: 'invalid_argument', message: 'conversationId and text are required.', deliveryUnknown: false });
         }
         if (body.title !== undefined && typeof body.title !== 'string') {
+          annotateDiag({ ok: false, http_status: 400, reason: 'invalid_argument' });
           return sendJson(res, 400, { ok: false, reason: 'invalid_argument', message: 'title must be a string.', deliveryUnknown: false });
         }
-        // Mandatory pre-write verification: agentapi exits 0 even for non-existent conversations.
-        const target = await getAntigravityConversationDirect({
-          lsAddress: parsedAddr.address,
-          csrfToken,
-          conversationId: body.conversationId,
-          signal: reqController.signal,
-        });
-        const sent = await sendAntigravityMessageDirect({
-          lsAddress: parsedAddr.address,
-          csrfToken,
-          conversationId: body.conversationId,
-          title: body.title,
-          text: body.text,
-          binary: resolveBinary(),
-          env,
-          signal: reqController.signal,
-          execFileImpl,
-        });
-        return sendJson(res, 200, { ok: true, result: { ...sent, targetStatus: target.status } });
+        const targetRef = hashRef('target', body.conversationId);
+        annotateDiag({ target_ref: targetRef });
+        activeSends++;
+        if (warmupController) {
+          try { warmupController.abort(new Error('Aborted warmup for incoming send.')); } catch { /* ignore */ }
+          warmupController = null;
+        }
+        try {
+          // Mandatory pre-write verification: agentapi exits 0 even for non-existent conversations.
+          const target = await diagSpan({
+            comp: 'ag_host',
+            phase: 'host_precheck',
+            target_ref: targetRef,
+          }, () => getAntigravityConversationRecord({
+            lsAddress: parsedAddr.address,
+            csrfToken,
+            conversationId: body.conversationId,
+            signal: reqController.signal,
+          }));
+          const sent = await diagSpan({
+            comp: 'ag_host',
+            phase: 'cli_exec',
+            target_ref: targetRef,
+          }, span => sendAntigravityMessageDirect({
+            lsAddress: parsedAddr.address,
+            csrfToken,
+            conversationId: body.conversationId,
+            title: body.title,
+            text: body.text,
+            binary: resolveBinary(),
+            env,
+            signal: reqController.signal,
+            execFileImpl,
+            diagSpan: span,
+          }));
+          if (!target.isSubagent) listState.recordKnownRoot(target.conversation_id);
+          annotateDiag({ http_status: 200, ok: true, delivered: true });
+          return sendJson(res, 200, { ok: true, result: { ...sent, targetStatus: target.status } });
+        } finally {
+          activeSends = Math.max(0, activeSends - 1);
+          wakeSendIdleWaiters();
+        }
       }
     } catch (error) {
       const reason = hasReason(error?.reason) ? error.reason : 'internal_error';
-      return sendJson(res, statusForReason(reason), {
+      const status = statusForReason(reason);
+      annotateDiag({
+        ok: false,
+        reason,
+        http_status: status,
+        delivered: error?.deliveryUnknown === true ? 'unknown' : false,
+      });
+      return sendJson(res, status, {
         ok: false,
         reason,
         message: error instanceof Error ? error.message : 'Antigravity host operation failed.',
@@ -667,6 +825,10 @@ export async function startAntigravityHostServer({
       closing = (async () => {
         closed = true;
         inFlightList = null;
+        if (warmupController) {
+          try { warmupController.abort(new Error('Antigravity host closing.')); } catch { /* ignore */ }
+          warmupController = null;
+        }
         for (const controller of activeListControllers) controller.abort(new Error('Antigravity host closing.'));
         activeListControllers.clear();
         for (const socket of sockets) socket.destroy();
@@ -691,7 +853,7 @@ export async function startAntigravityHostServer({
       return closing;
     };
 
-    return { port, pid: process.pid, generation, close };
+    return { port, pid: process.pid, generation, close, checkLsHealth, warmList };
   } catch (error) {
     for (const socket of sockets) socket.destroy();
     try { server.close(); } catch { /* ignore */ }
@@ -712,8 +874,15 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
   const useContinue = Buffer.byteLength(payload) > EXPECT_CONTINUE_BYTES;
   const pskKey = Buffer.from(host.token, 'hex');
   const waitMs = Math.max(1, Math.min(timeoutMs, remainingMs(signal)));
+  const trace = currentTraceId();
 
-  return new Promise((resolve, reject) => {
+  return diagSpan({
+    comp: 'antigravity',
+    phase: 'host_request',
+    transport: 'host',
+    host_pid: host.pid,
+    budget_ms: waitMs,
+  }, span => new Promise((resolve, reject) => {
     let settled = false;
     let wrote = false;
     let responseReceived = false;
@@ -722,6 +891,7 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      span.annotate({ wrote });
       if (error) {
         req.destroy();
         reject(error);
@@ -744,21 +914,28 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
         'Content-Type': 'application/json',
         'Content-Length': payload.length,
         'X-Bridge-Generation': host.generation,
+        ...(trace ? { 'X-Bridge-Trace-Id': trace } : {}),
         ...(useContinue ? { Expect: '100-continue' } : {}),
       },
     }, res => {
       responseReceived = true;
+      span.annotate({ http_status: res.statusCode ?? 0 });
       const chunks = [];
       let total = 0;
       res.on('data', chunk => {
         total += chunk.length;
         if (total > MAX_RESPONSE_BYTES) {
+          span.annotate({ detail: 'host_invalid_json' });
           finish(failure('Antigravity host response exceeded the size limit.', 'protocol_incompatible', { deliveryUnknown: wrote }));
           return;
         }
         chunks.push(chunk);
       });
-      res.on('error', () => {
+      res.on('error', err => {
+        span.annotate({
+          ...(typeof err?.code === 'string' ? { err_code: err.code } : {}),
+          detail: wrote ? 'host_dropped_after_write' : 'host_connect_error',
+        });
         finish(
           wrote
             ? failure('Antigravity host connection dropped after sending; delivery is unconfirmed.', 'delivery_unconfirmed', { deliveryUnknown: true })
@@ -767,6 +944,9 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
       });
       res.on('close', () => {
         if (settled || res.complete) return;
+        span.annotate({
+          detail: wrote ? 'host_dropped_after_write' : 'host_connect_error',
+        });
         finish(
           wrote
             ? failure('Antigravity host connection dropped after sending; delivery is unconfirmed.', 'delivery_unconfirmed', { deliveryUnknown: true })
@@ -780,6 +960,7 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
           const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, total));
           parsed = JSON.parse(text);
         } catch {
+          span.annotate({ detail: 'host_invalid_json' });
           return finish(
             wrote
               ? failure('Antigravity host returned an unreadable confirmation after sending.', 'delivery_unconfirmed', { deliveryUnknown: true })
@@ -787,6 +968,7 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
           );
         }
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          span.annotate({ detail: 'host_invalid_json' });
           return finish(
             wrote
               ? failure('Antigravity host returned an unexpected confirmation shape.', 'delivery_unconfirmed', { deliveryUnknown: true })
@@ -811,8 +993,9 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
     });
 
     const onAbort = () => {
+      const deadline = signal?.reason?.code === 'BRIDGE_DEADLINE';
+      if (deadline) span.annotate({ detail: 'host_http_timeout' });
       if (wrote) {
-        const deadline = signal?.reason?.code === 'BRIDGE_DEADLINE';
         finish(
           deadline
             ? failure('The Antigravity send reached its time limit after starting; delivery is unconfirmed.', 'deadline', { deliveryUnknown: true, code: 'BRIDGE_DEADLINE' })
@@ -824,6 +1007,7 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
     };
 
     const timer = setTimeout(() => {
+      span.annotate({ detail: 'host_http_timeout' });
       if (wrote) {
         finish(failure('Antigravity host did not confirm delivery in time.', 'delivery_unconfirmed', { deliveryUnknown: true }));
       } else {
@@ -836,9 +1020,15 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
       if (settled) return;
       if (responseReceived && (error?.code === 'EPIPE' || error?.code === 'ECONNRESET')) return;
       if (signal?.aborted) return onAbort();
+      const errCode = typeof error?.code === 'string' ? error.code : undefined;
       if (wrote) {
+        span.annotate({ ...(errCode ? { err_code: errCode } : {}), detail: 'host_dropped_after_write' });
         return finish(failure('Antigravity host disconnected after sending; delivery is unconfirmed.', 'delivery_unconfirmed', { deliveryUnknown: true }));
       }
+      span.annotate({
+        ...(errCode ? { err_code: errCode } : {}),
+        detail: isTlsError(error) ? 'host_tls_error' : 'host_connect_error',
+      });
       finish(failure('Antigravity host is not reachable.', 'route_unavailable', { unreachableHost: true }));
     });
 
@@ -870,41 +1060,76 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
     } else {
       req.end(payload);
     }
-  });
+  }));
 }
 
 function hasDirectEnv(env) {
   return Boolean(env?.ANTIGRAVITY_LS_ADDRESS && env?.ANTIGRAVITY_CSRF_TOKEN);
 }
 
+const directListStates = new Map();
+const MAX_DIRECT_LIST_STATES = 8;
+
+function getDirectListState(lsAddress, csrfToken) {
+  let key;
+  try {
+    key = computeLsKey(lsAddress, csrfToken);
+  } catch {
+    return undefined;
+  }
+  let state = directListStates.get(key);
+  if (!state) {
+    state = createAntigravityListState();
+    directListStates.set(key, state);
+    while (directListStates.size > MAX_DIRECT_LIST_STATES) {
+      const oldest = directListStates.keys().next().value;
+      directListStates.delete(oldest);
+    }
+  }
+  return state;
+}
+
+function listBudgetFromSignal(signal) {
+  const rem = remainingMs(signal);
+  if (!Number.isFinite(rem)) return undefined;
+  return Math.max(1_000, Math.min(Math.floor(rem - 1_000), 14_000));
+}
+
 async function listFromHostGroups(groups, { limit, signal, merged, warnings, issues }) {
-  let succeeded = 0;
-  let lastError;
-  for (const group of groups) {
-    let groupOk = false;
+  const budgetMs = listBudgetFromSignal(signal);
+  const body = budgetMs !== undefined ? { limit, budgetMs } : { limit };
+
+  const outcomes = await Promise.all(groups.map(async group => {
     let groupError;
     for (const host of group) {
       try {
-        const response = await requestAntigravityHost(host, '/list', { limit }, { signal });
-        const result = response.result ?? { conversations: [], warnings: [] };
-        groupOk = true;
-        succeeded++;
-        for (const conv of result.conversations ?? []) mergeConversation(merged, conv);
-        for (const warning of result.warnings ?? []) {
-          if (!warnings.includes(warning)) warnings.push(warning);
-        }
-        for (const issue of result.issues ?? []) {
-          if (issue?.reason) pushIssue(issues, issue.reason);
-        }
-        break;
+        const response = await requestAntigravityHost(host, '/list', body, { signal });
+        return { ok: true, result: response.result ?? { conversations: [], warnings: [] } };
       } catch (error) {
-        throwIfStopped(signal);
+        if (signal?.aborted) return { ok: false, aborted: true, error };
         groupError = error;
       }
     }
-    if (!groupOk && groupError) {
-      lastError = groupError;
-      pushIssue(issues, groupError.reason);
+    return { ok: false, error: groupError };
+  }));
+
+  throwIfStopped(signal);
+
+  let succeeded = 0;
+  let lastError;
+  for (const entry of outcomes) {
+    if (entry.ok) {
+      succeeded++;
+      for (const conv of entry.result.conversations ?? []) mergeConversation(merged, conv);
+      for (const warning of entry.result.warnings ?? []) {
+        if (!warnings.includes(warning)) warnings.push(warning);
+      }
+      for (const issue of entry.result.issues ?? []) {
+        if (issue?.reason) pushIssue(issues, issue.reason);
+      }
+    } else if (entry.error) {
+      lastError = entry.error;
+      pushIssue(issues, entry.error.reason);
     }
   }
   return { succeeded, lastError };
@@ -930,23 +1155,38 @@ export async function listAntigravityConversations({ stateDir, env = process.env
     return antigravity.list({ limit, signal });
   }
   if (hasDirectEnv(env)) {
+    annotateDiag({ transport: 'direct' });
     const otherGroups = await otherSurfaceHostGroups({
       stateDir,
       lsAddress: env.ANTIGRAVITY_LS_ADDRESS,
       csrfToken: env.ANTIGRAVITY_CSRF_TOKEN,
       signal,
     });
+    if (otherGroups.length > 0) {
+      annotateDiag({
+        counts: {
+          hosts: otherGroups.reduce((sum, group) => sum + group.length, 0),
+          groups: otherGroups.length,
+        },
+      });
+    }
     let direct;
     try {
+      const directState = getDirectListState(env.ANTIGRAVITY_LS_ADDRESS, env.ANTIGRAVITY_CSRF_TOKEN);
+      const directBudgetMs = listBudgetFromSignal(signal);
       direct = await listAntigravityConversationsDirect({
         lsAddress: env.ANTIGRAVITY_LS_ADDRESS,
         csrfToken: env.ANTIGRAVITY_CSRF_TOKEN,
         limit,
         signal,
+        ...(directBudgetMs !== undefined ? { timeoutMs: directBudgetMs } : {}),
+        env,
+        listState: directState,
       });
     } catch (directError) {
       throwIfStopped(signal);
       if ((directError.reason === 'route_unavailable' || directError.reason === 'access_denied') && otherGroups.length > 0) {
+        annotateDiag({ transport: 'host' });
         const merged = new Map();
         const warnings = [];
         const issues = [];
@@ -975,14 +1215,16 @@ export async function listAntigravityConversations({ stateDir, env = process.env
     }
     return { conversations: sortMergedConversations(merged, limit), warnings, ...(issues.length ? { issues } : {}) };
   }
+  annotateDiag({ transport: 'host' });
   const hosts = await getAntigravityHosts({ stateDir, signal });
+  const groups = groupHostsByLsKey(hosts);
+  annotateDiag({ counts: { hosts: hosts.length, groups: groups.length } });
   if (hosts.length === 0) {
     throw failure(NO_LIVE_HOST_MESSAGE, 'route_unavailable');
   }
   const merged = new Map();
   const warnings = [];
   const issues = [];
-  const groups = groupHostsByLsKey(hosts);
   const { succeeded, lastError } = await listFromHostGroups(groups, { limit, signal, merged, warnings, issues });
   if (succeeded === 0) {
     throw lastError ?? failure('No registered Antigravity host answered the listing request.', 'route_unavailable');
@@ -1022,19 +1264,24 @@ async function getFromHostGroups(groups, conversationId, signal) {
   return { host: null, result: null, archivedError, targetMissingError, lastError };
 }
 
-export async function getAntigravityConversation({ stateDir, env = process.env, conversationId, signal, antigravity } = {}) {
+export async function resolveAntigravityTarget({ stateDir, env = process.env, conversationId, signal, antigravity } = {}) {
   throwIfStopped(signal);
+  const targetRef = hashRef('target', conversationId);
+  if (targetRef) annotateDiag({ target_ref: targetRef });
   if (antigravity?.get) {
-    return antigravity.get({ conversationId, signal });
+    const target = await antigravity.get({ conversationId, signal });
+    return { target, host: null };
   }
   if (hasDirectEnv(env)) {
+    annotateDiag({ transport: 'direct' });
     try {
-      return await getAntigravityConversationDirect({
+      const target = await getAntigravityConversationDirect({
         lsAddress: env.ANTIGRAVITY_LS_ADDRESS,
         csrfToken: env.ANTIGRAVITY_CSRF_TOKEN,
         conversationId,
         signal,
       });
+      return { target, host: null };
     } catch (directError) {
       throwIfStopped(signal);
       const staleDirect = directError.reason === 'route_unavailable' || directError.reason === 'access_denied';
@@ -1046,22 +1293,37 @@ export async function getAntigravityConversation({ stateDir, env = process.env, 
         signal,
       });
       if (otherGroups.length === 0) throw directError;
+      annotateDiag({
+        transport: 'host',
+        counts: {
+          hosts: otherGroups.reduce((sum, group) => sum + group.length, 0),
+          groups: otherGroups.length,
+        },
+      });
       const found = await getFromHostGroups(otherGroups, conversationId, signal);
-      if (found.result) return found.result;
+      if (found.result) return { target: found.result, host: found.host };
       if (found.archivedError) throw found.archivedError;
       if (staleDirect && found.targetMissingError) found.targetMissingError.viaSharedHost = true;
       throw found.lastError ?? found.targetMissingError ?? directError;
     }
   }
+  annotateDiag({ transport: 'host' });
   const hosts = await getAntigravityHosts({ stateDir, signal });
+  const groups = groupHostsByLsKey(hosts);
+  annotateDiag({ counts: { hosts: hosts.length, groups: groups.length } });
   if (hosts.length === 0) {
     throw failure(NO_LIVE_HOST_MESSAGE, 'route_unavailable');
   }
-  const found = await getFromHostGroups(groupHostsByLsKey(hosts), conversationId, signal);
-  if (found.result) return found.result;
+  const found = await getFromHostGroups(groups, conversationId, signal);
+  if (found.result) return { target: found.result, host: found.host };
   if (found.archivedError) throw found.archivedError;
   if (found.targetMissingError) found.targetMissingError.viaSharedHost = true;
   throw found.lastError ?? found.targetMissingError ?? failure('No registered Antigravity host answered the lookup request.', 'route_unavailable');
+}
+
+export async function getAntigravityConversation(options = {}) {
+  const { target } = await resolveAntigravityTarget(options);
+  return target;
 }
 
 export async function sendToAntigravity({
@@ -1074,12 +1336,35 @@ export async function sendToAntigravity({
   antigravity,
   binary,
   execFileImpl,
+  preferredHost,
 } = {}) {
   throwIfStopped(signal);
+  const targetRef = hashRef('target', conversationId);
+  if (targetRef) annotateDiag({ target_ref: targetRef });
   if (antigravity?.send) {
     return antigravity.send({ conversationId, title, text, signal });
   }
+  let failedPreferredError = null;
+  if (preferredHost) {
+    annotateDiag({ transport: 'host' });
+    try {
+      const response = await requestAntigravityHost(
+        preferredHost,
+        '/send',
+        { conversationId, title, text },
+        { signal, timeoutMs: 45_000, mutating: true },
+      );
+      return response.result;
+    } catch (error) {
+      throwIfStopped(signal);
+      if (!(error?.unreachableHost === true && error?.deliveryUnknown !== true)) {
+        throw error;
+      }
+      failedPreferredError = error;
+    }
+  }
   if (hasDirectEnv(env)) {
+    annotateDiag({ transport: 'direct' });
     // Mandatory pre-write verification immediately before invoking agentapi send-message.
     let target;
     try {
@@ -1100,6 +1385,13 @@ export async function sendToAntigravity({
         signal,
       });
       if (otherGroups.length === 0) throw directError;
+      annotateDiag({
+        transport: 'host',
+        counts: {
+          hosts: otherGroups.reduce((sum, group) => sum + group.length, 0),
+          groups: otherGroups.length,
+        },
+      });
       const found = await getFromHostGroups(otherGroups, conversationId, signal);
       if (!found.host) {
         throw found.archivedError ?? found.lastError ?? found.targetMissingError ?? directError;
@@ -1125,15 +1417,24 @@ export async function sendToAntigravity({
     });
     return { ...sent, targetStatus: target.status };
   }
+  annotateDiag({ transport: 'host' });
   const hosts = await getAntigravityHosts({ stateDir, signal });
+  const groups = groupHostsByLsKey(hosts);
+  annotateDiag({ counts: { hosts: hosts.length, groups: groups.length } });
   if (hosts.length === 0) {
-    throw failure(NO_LIVE_HOST_MESSAGE, 'route_unavailable');
+    throw failedPreferredError ?? failure(NO_LIVE_HOST_MESSAGE, 'route_unavailable');
   }
-  let chosen = hosts[0];
-  if (hosts.length > 1) {
-    const found = await getFromHostGroups(groupHostsByLsKey(hosts), conversationId, signal);
+  const candidates = failedPreferredError
+    ? hosts.filter(host => host.generation !== preferredHost.generation)
+    : hosts;
+  if (candidates.length === 0) {
+    throw failedPreferredError;
+  }
+  let chosen = candidates[0];
+  if (candidates.length > 1 || failedPreferredError) {
+    const found = await getFromHostGroups(groupHostsByLsKey(candidates), conversationId, signal);
     if (!found.host) {
-      throw found.archivedError ?? found.lastError ?? found.targetMissingError ?? failure('No registered Antigravity host could verify the selected conversation.', 'route_unavailable');
+      throw found.archivedError ?? found.lastError ?? found.targetMissingError ?? failedPreferredError ?? failure('No registered Antigravity host could verify the selected conversation.', 'route_unavailable');
     }
     chosen = found.host;
   }
@@ -1153,13 +1454,14 @@ export async function probeAntigravityHost({ stateDir, env = process.env, signal
   }
   if (hasDirectEnv(env)) {
     const binaryAvailable = Boolean(binary ?? resolveAntigravityExecutable({ env }));
+    const directState = getDirectListState(env.ANTIGRAVITY_LS_ADDRESS, env.ANTIGRAVITY_CSRF_TOKEN);
     try {
-      await listAntigravityConversationsDirect({
+      await probeAntigravityLsHealth({
         lsAddress: env.ANTIGRAVITY_LS_ADDRESS,
         csrfToken: env.ANTIGRAVITY_CSRF_TOKEN,
-        limit: 1,
         signal,
         timeoutMs: 4000,
+        listState: directState,
       });
       return {
         configured: true,

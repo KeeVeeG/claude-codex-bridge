@@ -4,12 +4,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { beforeWrite, remainingMs, startCall, throwIfStopped } from '../../call-time.mjs';
+import { diagSpan, hashRef } from '../../diagnostics.mjs';
 import { failure } from '../../outcome.mjs';
 import { codexPeerContent, formatSenderLabel, quoted, sanitizeSingleLine } from '../../peer-framing.mjs';
 import { ownerId } from '../../store.mjs';
 import { validateAntigravityMessageArgs } from './binary.mjs';
 import { hasFreshAntigravityCaller } from './caller.mjs';
-import { getAntigravityConversation, getAntigravityHosts, listAntigravityConversations, probeAntigravityHost, sendToAntigravity } from './host.mjs';
+import { ANTIGRAVITY_PARTIAL_LIST_WARNING, ANTIGRAVITY_STALE_LIST_WARNING } from './client.mjs';
+import { getAntigravityHosts, listAntigravityConversations, probeAntigravityHost, resolveAntigravityTarget, sendToAntigravity } from './host.mjs';
 
 // Provider metadata
 export const id = 'antigravity';
@@ -35,6 +37,8 @@ export const panel = Object.freeze({
 const PANEL_LIST_BUDGET_MS = 12_000;
 const SAFE_ANTIGRAVITY_CATALOG_WARNINGS = new Set([
   'Some registered Antigravity hosts did not answer; the conversation list may be incomplete.',
+  ANTIGRAVITY_PARTIAL_LIST_WARNING,
+  ANTIGRAVITY_STALE_LIST_WARNING,
 ]);
 
 // Identity & formatting helpers
@@ -236,21 +240,18 @@ export async function deliver({ route, messageId, message, who, context, config,
   });
   // Refuse overlong or NUL-containing bodies before recordMessage reserves the ID.
   validateAntigravityMessageArgs(antigravityText, { platform: config.platform });
-  await getAntigravityConversation({
+  const resolved = await diagSpan({
+    comp: 'antigravity',
+    phase: 'precheck',
+    target_ref: hashRef('target', route.to.id),
+  }, () => resolveAntigravityTarget({
     stateDir: config.stateDir,
     env: config.env,
     conversationId: route.to.id,
     signal,
     antigravity: config.antigravity,
-  });
+  }));
   return commit(async () => {
-    const target = await getAntigravityConversation({
-      stateDir: config.stateDir,
-      env: config.env,
-      conversationId: route.to.id,
-      signal,
-      antigravity: config.antigravity,
-    });
     beforeWrite(signal);
     const sent = await sendToAntigravity({
       stateDir: config.stateDir,
@@ -260,8 +261,9 @@ export async function deliver({ route, messageId, message, who, context, config,
       text: antigravityText,
       signal,
       antigravity: config.antigravity,
+      preferredHost: resolved.host,
     });
-    const targetStatus = sent?.targetStatus ?? target?.status ?? 'unknown';
+    const targetStatus = sent?.targetStatus ?? resolved.target?.status ?? 'unknown';
     return {
       ...sent,
       status: targetStatus === 'running' ? 'queued' : 'submitted',

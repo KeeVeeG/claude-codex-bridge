@@ -7,6 +7,7 @@ import { appServerError, markDeliveryUnknown, normalizeCodexThreadId, rpcReplyKi
   submitAppServerInput, unconfirmedReply } from './daemon.mjs';
 import { beforeWrite, cancelledError, throwIfAborted } from '../../call-time.mjs';
 import { sshChildEnv } from '../../child-env.mjs';
+import { classifyStderr, diagSpan, hashRef } from '../../diagnostics.mjs';
 import { failure } from '../../outcome.mjs';
 import { sanitizeSingleLine } from '../../peer-framing.mjs';
 
@@ -49,6 +50,7 @@ class SshRpc {
     this.pending = Buffer.alloc(0); this.calls = new Map(); this.id = 0;
     this.fragments = []; this.fragmentBytes = 0; this.fragmenting = false;
     this.closed = false; this.upgraded = false; this.signal = signal;
+    this.openDetail = undefined; this.exitCode = undefined; this.stderrClass = undefined;
     this.ready = new Promise((resolve, reject) => { this.resolveReady = resolve; this.rejectReady = reject; });
     // Attach rejection handling immediately, including a synchronous spawn failure.
     this.ready.catch(() => {});
@@ -56,24 +58,38 @@ class SshRpc {
     this.accept = accept;
     this.abort = () => this.fail(cancelledError());
     signal?.addEventListener('abort', this.abort, { once: true });
-    this.timer = setTimeout(() => this.fail(failure('Codex SSH request timeout; the route could not be verified in time.', 'route_unverified')), timeoutMs);
+    this.timer = setTimeout(() => {
+      if (!this.upgraded) this.openDetail = 'ssh_timeout';
+      this.fail(failure('Codex SSH request timeout; the route could not be verified in time.', 'route_unverified'));
+    }, timeoutMs);
     try {
       this.child = spawnImpl('/usr/bin/ssh', ['-T', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes',
         '-oControlMaster=no', '-oControlPath=none', '-oConnectTimeout=5', '--', alias, 'exec "$SHELL" -lc \'exec codex app-server proxy\''],
       { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: sshChildEnv(process.env) });
-      if (!this.child.stdin || !this.child.stdout || !this.child.stderr) throw new Error('SSH proxy streams are unavailable.');
-      this.child.on('error', () => this.fail(new Error('Could not start the configured SSH proxy.')));
+      if (!this.child.stdin || !this.child.stdout || !this.child.stderr) {
+        this.openDetail = 'ssh_spawn_error';
+        throw new Error('SSH proxy streams are unavailable.');
+      }
+      this.child.on('error', () => {
+        if (!this.upgraded) this.openDetail = 'ssh_spawn_error';
+        this.fail(new Error('Could not start the configured SSH proxy.'));
+      });
       let diagnostic = '';
       this.child.stderr.setEncoding('utf8');
       this.child.stderr.on('data', chunk => { diagnostic = (diagnostic + chunk).slice(-4096); });
       this.child.on('close', code => {
         // Fixed operator actions only; never carry remote stderr into a result.
+        if (typeof code === 'number' && Number.isSafeInteger(code)) this.exitCode = code;
+        this.stderrClass = classifyStderr(diagnostic);
         const problem = !this.upgraded && /host key verification failed|remote host identification has changed/i.test(diagnostic)
           ? ['SSH host-key verification failed.', 'Verify the configured host key with its operator.', 'ssh_host_key']
           : !this.upgraded && code === 127 && /codex.*(?:not found|command not found)|command not found.*codex/i.test(diagnostic)
           ? ['The remote login shell could not find Codex.', 'Configure its login PATH to include Codex.', 'ssh_executable_missing']
           : !this.upgraded && /permission denied/i.test(diagnostic) ? ['SSH authentication was denied.', 'Check authorized noninteractive authentication for the selected alias.', 'ssh_auth_denied']
           : null;
+        if (!this.upgraded && !this.openDetail) {
+          this.openDetail = problem ? problem[2] : 'ssh_closed_early';
+        }
         this.fail(problem ? failure(`${problem[0]} ${problem[1]}`, problem[2], { nextAction: problem[1] })
           : failure('The configured SSH proxy closed before replying. Check connectivity to the configured host.', 'route_unavailable'));
       });
@@ -99,20 +115,24 @@ class SshRpc {
       if (end > MAX_HEADER) throw new Error('Codex SSH handshake exceeds the transport limit.');
       const head = this.pending.subarray(0, end).toString('ascii');
       // A login-shell banner ends its lines with LF or CRLF before the proxy's status line (W08).
-      if (!head.startsWith('HTTP/') && /\nHTTP\/1\.1 /.test(head)) throw failure('The remote shell printed output before the proxy handshake. Configure silent noninteractive shell startup.', 'protocol_incompatible');
+      if (!head.startsWith('HTTP/') && /\nHTTP\/1\.1 /.test(head)) {
+        this.openDetail = 'ssh_banner_before_handshake';
+        throw failure('The remote shell printed output before the proxy handshake. Configure silent noninteractive shell startup.', 'protocol_incompatible');
+      }
       const lines = head.split('\r\n');
       const headers = new Map();
       for (const line of lines.slice(1)) {
         const colon = line.indexOf(':');
-        if (colon < 1) throw new Error('Invalid Codex SSH WebSocket handshake.');
+        if (colon < 1) { this.openDetail = 'ssh_handshake_error'; throw new Error('Invalid Codex SSH WebSocket handshake.'); }
         const key = line.slice(0, colon).toLowerCase();
-        if (headers.has(key)) throw new Error('Duplicate Codex SSH handshake header.');
+        if (headers.has(key)) { this.openDetail = 'ssh_handshake_error'; throw new Error('Duplicate Codex SSH handshake header.'); }
         headers.set(key, line.slice(colon + 1).trim());
       }
       if (!/^HTTP\/1\.1 101(?: |$)/.test(lines[0]) || headers.get('sec-websocket-accept') !== this.accept ||
           headers.get('upgrade')?.toLowerCase() !== 'websocket' ||
           !headers.get('connection')?.toLowerCase().split(/\s*,\s*/).includes('upgrade') ||
           headers.has('sec-websocket-extensions') || headers.has('sec-websocket-protocol')) {
+        this.openDetail = 'ssh_handshake_error';
         throw new Error('Invalid Codex SSH WebSocket handshake.');
       }
       this.pending = this.pending.subarray(end + 4); this.upgraded = true; this.resolveReady();
@@ -162,15 +182,47 @@ class SshRpc {
   }
 
   request(method, params, { mutating = false } = {}) {
-    throwIfAborted(this.signal);
-    if (this.closed) return Promise.reject(this.closeCause ?? failure('The configured SSH route is closed. Check connectivity to the configured host.', 'route_unavailable'));
-    const id = ++this.id;
-    const bytes = clientFrame(Buffer.from(JSON.stringify({ id, method, params })));
-    return new Promise((resolve, reject) => {
-      const call = { resolve, reject, mutating, written: false };
-      this.calls.set(id, call);
-      try { throwIfAborted(this.signal); if (mutating) beforeWrite(this.signal); call.written = true; this.child.stdin.write(bytes); }
-      catch (error) { this.fail(error); }
+    const detailMethod = method === 'initialize' ? 'ssh_initialize'
+      : method === 'thread/loaded/list' ? 'ssh_loaded_list'
+      : method === 'thread/read' ? 'ssh_thread_read'
+      : method === 'turn/start' ? 'ssh_turn_start'
+      : method === 'thread/queue/add' ? 'ssh_queue_add'
+      : 'ssh_rpc';
+    const targetRef = typeof params?.threadId === 'string' ? hashRef('target', params.threadId) : undefined;
+    return diagSpan({
+      comp: 'codex',
+      phase: 'ssh_rpc',
+      transport: 'ssh',
+      detail: detailMethod,
+      ...(targetRef ? { target_ref: targetRef } : {}),
+    }, span => {
+      throwIfAborted(this.signal);
+      if (this.closed) {
+        span.annotate({ wrote: false, detail: 'ssh_closed' });
+        return Promise.reject(this.closeCause ?? failure('The configured SSH route is closed. Check connectivity to the configured host.', 'route_unavailable'));
+      }
+      const id = ++this.id;
+      const bytes = clientFrame(Buffer.from(JSON.stringify({ id, method, params })));
+      return new Promise((resolve, reject) => {
+        const call = {
+          resolve: value => {
+            span.annotate({ wrote: call.written });
+            resolve(value);
+          },
+          reject: error => {
+            span.annotate({
+              wrote: call.written,
+              ...(typeof error?.rpcCode === 'number' ? { rpc_code: error.rpcCode, detail: 'ssh_rpc_error' } : {}),
+            });
+            reject(error);
+          },
+          mutating,
+          written: false,
+        };
+        this.calls.set(id, call);
+        try { throwIfAborted(this.signal); if (mutating) beforeWrite(this.signal); call.written = true; this.child.stdin.write(bytes); }
+        catch (error) { this.fail(error); }
+      });
     });
   }
 
@@ -199,16 +251,41 @@ class SshRpc {
 }
 
 async function connected(options) {
-  const rpc = new SshRpc(options);
-  try {
-    await rpc.ready;
-    const result = await rpc.request('initialize', { clientInfo: { name: 'multi-agent-bridge',
-      title: 'Multi-Agent Bridge', version: runtimeVersion }, capabilities: { experimentalApi: true } });
-    if (typeof result.userAgent !== 'string' || !result.userAgent) {
-      throw failure('Codex SSH returned an unsupported initialize result.', 'protocol_incompatible');
+  return diagSpan({
+    comp: 'codex',
+    phase: 'ssh_open',
+    transport: 'ssh',
+    cli_kind: 'ssh',
+    ...(Number.isInteger(options?.timeoutMs) ? { budget_ms: options.timeoutMs } : {}),
+  }, async span => {
+    const rpc = new SshRpc(options);
+    try {
+      await rpc.ready;
+      const result = await rpc.request('initialize', { clientInfo: { name: 'multi-agent-bridge',
+        title: 'Multi-Agent Bridge', version: runtimeVersion }, capabilities: { experimentalApi: true } });
+      if (typeof result.userAgent !== 'string' || !result.userAgent) {
+        span.annotate({ detail: 'ssh_invalid_initialize' });
+        throw failure('Codex SSH returned an unsupported initialize result.', 'protocol_incompatible');
+      }
+      rpc.notify('initialized');
+      return rpc;
+    } catch (error) {
+      const detail = rpc.openDetail
+        ?? (error?.reason === 'ssh_host_key' ? 'ssh_host_key'
+          : error?.reason === 'ssh_executable_missing' ? 'ssh_executable_missing'
+          : error?.reason === 'ssh_auth_denied' ? 'ssh_auth_denied'
+          : error?.reason === 'route_unverified' ? 'ssh_timeout'
+          : error?.reason === 'protocol_incompatible' ? 'ssh_handshake_error'
+          : 'ssh_connect_error');
+      span.annotate({
+        detail,
+        ...(typeof rpc.exitCode === 'number' ? { exit_code: rpc.exitCode } : {}),
+        ...(rpc.stderrClass ? { stderr_class: rpc.stderrClass } : {}),
+      });
+      rpc.close();
+      throw error;
     }
-    rpc.notify('initialized'); return rpc;
-  } catch (error) { rpc.close(); throw error; }
+  });
 }
 
 function target(result, threadId) {
@@ -242,7 +319,14 @@ export async function listSshCodexChats(options = {}) {
     const chats = [];
     for (const id of ids.slice(0, 200)) {
       if (chats.length >= limit) break;
-      const thread = target(await rpc.request('thread/read', { threadId: id, includeTurns: false }), id);
+      let read;
+      try {
+        read = await rpc.request('thread/read', { threadId: id, includeTurns: false });
+      } catch (error) {
+        if (error?.reason === 'target_unavailable') continue;
+        throw error;
+      }
+      const thread = target(read, id);
       if (thread.status.type !== 'idle' && thread.status.type !== 'active') continue;
       chats.push(summary(thread, id, options.sshHostAlias));
     }

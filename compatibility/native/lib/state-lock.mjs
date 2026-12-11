@@ -11,7 +11,18 @@ import { inquire, remainingMs, throwIfStopped } from './call-time.mjs';
 import { ensureStateDirectory } from './state-directory.mjs';
 import { readBoundedJson } from './state-files.mjs';
 import { pinnedPowerShellPath, scrubChildEnv } from './child-env.mjs';
+import { currentTraceId, diagEvent } from './diagnostics.mjs';
 import { failure } from './outcome.mjs';
+
+function emitLockDiag(fields, stateDir) {
+  if (currentTraceId()) {
+    diagEvent(fields, stateDir ? { stateDir } : undefined);
+  } else if (stateDir) {
+    diagEvent(fields, { stateDir });
+  } else if (process.env.MULTI_AGENT_BRIDGE_STATE_DIR) {
+    diagEvent(fields, { env: process.env });
+  }
+}
 
 const sleep = new Int32Array(new SharedArrayBuffer(4));
 const sharing = e => process.platform === 'win32' && ['EPERM', 'EBUSY', 'EACCES'].includes(e?.code);
@@ -165,8 +176,19 @@ function publisherIdentity(platform, start) {
   return platform === 'win32' && isFt(start) ? { procStartFt: start, procStartMs: winMs(start) } : {};
 }
 function* transaction(directory, callback, io) {
+  const startedAt = io.now();
+  const elapsedFrom = origin => Math.max(0, Math.round(io.now() - origin));
   const busy = () => failure('Bridge state is busy. Wait for the current operation to finish, then retry.', 'state_busy');
-  const check = () => { throwIfStopped(io.signal); if (io.now() >= io.until) throw busy(); };
+  const check = () => {
+    throwIfStopped(io.signal);
+    if (io.now() >= io.until) {
+      emitLockDiag({
+        comp: 'store', lvl: 'error', op: 'rpc', phase: 'lock', ok: false,
+        ms: elapsedFrom(startedAt), reason: 'state_busy', detail: 'lock_busy',
+      }, io.stateDir);
+      throw busy();
+    }
+  };
   // Early route-compatible writers created an empty exclusive file, then wrote its PID.
   // Give the publisher a bounded chance to finish; never unlink an incomplete owner.
   let incompleteUntil;
@@ -186,9 +208,12 @@ function* transaction(directory, callback, io) {
   if (start) ownStart = start; // Only this same process's own immutable creation token is cached.
   const owner = { pid: process.pid, token, createdAt: Date.now(), ...publisherIdentity(process.platform, start) };
   let observedOwner;
+  let contended = false;
+  let tookOverStale = false;
+  const acquireStartedAt = io.now();
   for (;;) {
     check();
-    try { publish(lock, owner); break; } catch (e) { if (e.code !== 'EEXIST') { yield* retry(e); continue; } }
+    try { publish(lock, owner); break; } catch (e) { contended = true; if (e.code !== 'EEXIST') { yield* retry(e); continue; } }
     let other;
     try { other = readOwner(lock); } catch (e) { if (e.code !== 'ENOENT') yield* retry(e); continue; }
     // Most foreign writers finish inside one retry interval. Wait once before starting an OS
@@ -202,7 +227,14 @@ function* transaction(directory, callback, io) {
       if (e.code !== 'EEXIST') { yield* retry(e); continue; }
       let guardian;
       try { guardian = readOwner(guard); } catch (e) { if (e.code !== 'ENOENT') yield* retry(e); continue; }
-      if (!(yield* alive(guardian, io))) throw failure('Bridge lock recovery was interrupted. Quit all apps, stop all bridge servers and installers, back up the complete state and follow the offline lock recovery steps in docs/REFERENCE.md.', 'state_unavailable', { code: 'LOCK_RECOVERY_INTERRUPTED' });
+      if (!(yield* alive(guardian, io))) {
+        emitLockDiag({
+          comp: 'store', lvl: 'error', op: 'rpc', phase: 'lock', ok: false,
+          ms: elapsedFrom(startedAt), reason: 'state_unavailable',
+          err_code: 'LOCK_RECOVERY_INTERRUPTED', detail: 'lock_recovery_interrupted',
+        }, io.stateDir);
+        throw failure('Bridge lock recovery was interrupted. Quit all apps, stop all bridge servers and installers, back up the complete state and follow the offline lock recovery steps in docs/REFERENCE.md.', 'state_unavailable', { code: 'LOCK_RECOVERY_INTERRUPTED' });
+      }
       yield io.pause(15, true); continue;
     }
     try {
@@ -212,20 +244,36 @@ function* transaction(directory, callback, io) {
           if (!(yield* alive(current, io))) {
             // The async proof yielded; check that it still names this complete lock immediately
             // before unlinking. The recovery guard excludes simultaneous stale-owner reapers.
-            if (JSON.stringify(readOwner(lock)) === JSON.stringify(current)) fs.unlinkSync(lock);
+            if (JSON.stringify(readOwner(lock)) === JSON.stringify(current)) {
+              fs.unlinkSync(lock);
+              tookOverStale = true;
+              emitLockDiag({
+                comp: 'store', lvl: 'warn', op: 'rpc', phase: 'lock', ok: true,
+                ms: elapsedFrom(startedAt), detail: 'stale_lock_takeover',
+              }, io.stateDir);
+            }
           }
           break;
         } catch (e) { if (e.code === 'ENOENT') break; yield* retry(e); }
       }
     } finally { yield* release(guard, token, io); }
   }
+  if (contended && !tookOverStale) {
+    const acquireMs = elapsedFrom(acquireStartedAt);
+    if (acquireMs >= 500) {
+      emitLockDiag({
+        comp: 'store', lvl: 'warn', op: 'rpc', phase: 'lock', ok: true,
+        ms: acquireMs, detail: 'lock_contended',
+      }, io.stateDir);
+    }
+  }
   try { throwIfStopped(io.signal); return yield callback(); } finally { yield* release(lock, token, io); }
 }
 
 const mono = () => performance.now();
-function policy(async, { signal, now = mono, waitMs = 5000, probe } = {}) {
+function policy(async, { signal, now = mono, waitMs = 5000, probe, stateDir } = {}) {
   const until = now() + Math.min(waitMs, remainingMs(signal));
-  return { signal, now, until, start: probe ?? (async ? (pid, maxMs = Infinity) => asyncStart(pid, { signal, until: mono() + Math.max(0, Math.min(maxMs, until - now())) }) : syncStart),
+  return { signal, now, until, stateDir, start: probe ?? (async ? (pid, maxMs = Infinity) => asyncStart(pid, { signal, until: mono() + Math.max(0, Math.min(maxMs, until - now())) }) : syncStart),
     pause: async ? (ms, cancellable) => delay(ms, undefined, { signal: cancellable ? signal : undefined }).catch(error => { if (cancellable) throwIfStopped(signal); throw error; })
       : ms => Atomics.wait(sleep, 0, 0, ms) };
 }

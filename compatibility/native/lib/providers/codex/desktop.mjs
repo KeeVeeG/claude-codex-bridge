@@ -4,6 +4,7 @@ import net from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { listSshCodexChats, sendSshCodex } from './ssh.mjs';
 import { beforeWrite, cancelledError, throwIfAborted } from '../../call-time.mjs';
+import { diagSpan, hashRef } from '../../diagnostics.mjs';
 import { markDeliveryUnknown, rpcReplyKind, unconfirmedReply } from './daemon.mjs';
 import { failure } from '../../outcome.mjs';
 import { sanitizeSingleLine } from '../../peer-framing.mjs';
@@ -32,14 +33,37 @@ function request(pipePath, method, params, { timeoutMs = 30000, mutating = false
   requiredText(pipePath, 'Codex Desktop pipe path');
   const id = 1;
   const frame = encodeFrame({ id, jsonrpc: '2.0', method, params });
-  return new Promise((resolve, reject) => {
+  const detailMethod = method === 'tools/list' ? 'desktop_tools_list'
+    : method === 'tools/call'
+      ? (params?.tool === 'list_threads' ? 'desktop_list_threads'
+        : params?.tool === 'send_message_to_thread' ? 'desktop_send_message'
+        : 'desktop_tools_call')
+      : undefined;
+  const targetRef = params?.tool === 'send_message_to_thread' && typeof params?.arguments?.threadId === 'string'
+    ? hashRef('target', params.arguments.threadId)
+    : undefined;
+  return diagSpan({
+    comp: 'codex',
+    phase: 'pipe_rpc',
+    transport: 'desktop',
+    budget_ms: timeoutMs,
+    ...(detailMethod ? { detail: detailMethod } : {}),
+    ...(targetRef ? { target_ref: targetRef } : {}),
+  }, span => new Promise((resolve, reject) => {
     const socket = net.createConnection(pipePath);
     let pending = Buffer.alloc(0);
     let finished = false;
     let submitted = false;
-    const timer = setTimeout(() => fail(Object.assign(new Error(submitted
-      ? 'Codex Desktop did not answer before the local request timeout.'
-      : 'Codex Desktop did not accept the connection before the local request timeout.'), { code: 'DESKTOP_TIMEOUT' })), timeoutMs);
+    const timer = setTimeout(() => {
+      span.annotate({
+        wrote: submitted,
+        err_code: 'DESKTOP_TIMEOUT',
+        detail: submitted ? 'desktop_reply_timeout' : 'desktop_connect_timeout',
+      });
+      fail(Object.assign(new Error(submitted
+        ? 'Codex Desktop did not answer before the local request timeout.'
+        : 'Codex Desktop did not accept the connection before the local request timeout.'), { code: 'DESKTOP_TIMEOUT' }));
+    }, timeoutMs);
 
     function finish(error, result) {
       if (finished) return;
@@ -47,6 +71,7 @@ function request(pipePath, method, params, { timeoutMs = 30000, mutating = false
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       socket.destroy();
+      span.annotate({ wrote: submitted });
       if (error) reject(error);
       else resolve(result);
     }
@@ -56,6 +81,7 @@ function request(pipePath, method, params, { timeoutMs = 30000, mutating = false
     }
 
     function malformedReply(detail) {
+      span.annotate({ wrote: submitted, detail: 'desktop_malformed_reply' });
       finish(mutating && submitted ? unconfirmedReply('Codex Desktop', detail)
         : failure(`Codex Desktop returned ${detail}.`, 'protocol_incompatible'));
     }
@@ -74,17 +100,30 @@ function request(pipePath, method, params, { timeoutMs = 30000, mutating = false
       socket.write(frame);
     });
     socket.on('error', error => {
-      if (['EACCES', 'EPERM'].includes(error.code)) { fail(failure('Access to the selected Codex Desktop endpoint was denied. Check authorization before retrying.', 'access_denied')); return; }
+      if (['EACCES', 'EPERM'].includes(error.code)) {
+        span.annotate({ wrote: submitted, err_code: error.code, detail: 'desktop_access_denied' });
+        fail(failure('Access to the selected Codex Desktop endpoint was denied. Check authorization before retrying.', 'access_denied'));
+        return;
+      }
       if (error.code === 'ENOENT') {
+        span.annotate({ wrote: submitted, err_code: 'ENDPOINT_GONE', detail: 'desktop_endpoint_gone' });
         fail(Object.assign(new Error('This Codex Desktop endpoint belongs to an earlier Codex Desktop launch and no longer exists.'),
           { code: 'ENDPOINT_GONE' }));
         return;
       }
+      span.annotate({
+        wrote: submitted,
+        ...(typeof error.code === 'string' ? { err_code: error.code } : {}),
+        detail: 'desktop_socket_error',
+      });
       const code = error.code ? ` (${error.code})` : '';
       fail(new Error(`Could not communicate with Codex Desktop${code}.`));
     });
     socket.on('close', () => {
-      if (!finished) fail(new Error('Codex Desktop closed its local connection before replying.'));
+      if (!finished) {
+        span.annotate({ wrote: submitted, detail: 'desktop_closed_early' });
+        fail(new Error('Codex Desktop closed its local connection before replying.'));
+      }
     });
     socket.on('data', chunk => {
       if (finished) return;
@@ -114,6 +153,7 @@ function request(pipePath, method, params, { timeoutMs = 30000, mutating = false
         const kind = rpcReplyKind(response, true);
         if (kind === 'error') {
           const { code, message } = response.error;
+          span.annotate({ wrote: submitted, rpc_code: code, detail: 'desktop_rpc_error' });
           const reason = code === -32602 && message === 'Invalid app tool request' ? 'request_rejected'
             : code === -32601 ? 'protocol_incompatible' : 'internal_error';
           finish(mutating && submitted && reason === 'internal_error' ? unconfirmedReply('Codex Desktop')
@@ -127,7 +167,7 @@ function request(pipePath, method, params, { timeoutMs = 30000, mutating = false
         }
       }
     });
-  });
+  }));
 }
 
 export async function listCodexTools(pipePath, { signal, timeoutMs = 10000 } = {}) {

@@ -6,9 +6,10 @@ import { readBoundedJson } from '../../state-files.mjs';
 import { processAlive } from '../../state-lock.mjs';
 import { homedir } from 'node:os';
 import { canonicalLocalSocket } from '../../local-socket.mjs';
-import { verifyClaudeProcess } from './process.mjs';
+import { readProcessStart, verifyClaudeProcess } from './process.mjs';
 import { sendToClaudeMod } from './mod-inbox.mjs';
 import { beforeWrite, remainingMs, startCall, stopError, throwIfStopped } from '../../call-time.mjs';
+import { currentTraceId, diagEvent, diagSpan, hashRef } from '../../diagnostics.mjs';
 import { failure } from '../../outcome.mjs';
 import { attribute, neutralizeTags, sanitizeSingleLine, truncateEscaped } from '../../peer-framing.mjs';
 
@@ -199,11 +200,36 @@ const PROOF_FAILURES = {
 /** Prove that the registered PID still belongs to the registered process, fresh on every call:
  * a PID or a remembered earlier proof does not show that the same process is still alive. */
 async function proveProcess(record, role, { signal, probe }) {
-  try { await verifyClaudeProcess(record, { signal, ...(probe ? { probe } : {}) }); } catch (error) {
-    const known = PROOF_FAILURES[role][error.kind];
-    if (!known) throw error;
-    throw failure(known[0] ?? error.message, known[1], { kind: error.kind });
-  }
+  const targetRef = role === 'target' ? hashRef('target', record?.sessionId) : undefined;
+  const cliKind = process.platform === 'win32' ? 'powershell' : (process.platform === 'darwin' ? 'ps' : undefined);
+  let attempts = 0;
+  const baseProbe = probe ?? readProcessStart;
+  const wrappedProbe = (...args) => {
+    attempts++;
+    return baseProbe(...args);
+  };
+  return diagSpan({
+    comp: 'claude',
+    phase: 'process_probe',
+    ...(cliKind ? { cli_kind: cliKind } : {}),
+    ...(targetRef ? { target_ref: targetRef } : {}),
+  }, async span => {
+    try {
+      await verifyClaudeProcess(record, { signal, probe: wrappedProbe });
+      if (attempts > 1) {
+        span.annotate({ attempt: Math.min(10, attempts), lvl: 'warn', detail: 'process_probe_retried' });
+      }
+    } catch (error) {
+      if (attempts >= 1) span.annotate({ attempt: Math.min(10, attempts) });
+      const known = PROOF_FAILURES[role][error.kind];
+      if (!known) {
+        span.annotate({ detail: 'process_probe_failed' });
+        throw error;
+      }
+      span.annotate({ detail: `process_probe_${error.kind}` });
+      throw failure(known[0] ?? error.message, known[1], { kind: error.kind });
+    }
+  });
 }
 
 /** Read the inbox key and confirm the registration did not change meanwhile. Synchronous and
@@ -303,9 +329,11 @@ export async function verifiedClaudeSessions({ registryDir, signal, probe, skipP
     if (!groups.has(r.sessionId)) groups.set(r.sessionId, []); groups.get(r.sessionId).push(r); return groups;
   }, new Map());
   candidates = groups.size;
+  const groupLastActive = group => group.reduce((max, record) => Math.max(max, lastActive(record)), 0);
+  const orderedGroups = [...groups.values()].sort((left, right) => groupLastActive(right) - groupLastActive(left));
   const budget = startCall({ cancelSignal: signal, deadlineMs: Math.min(remainingMs(signal), budgetMs) });
   try {
-    for (const group of groups.values()) {
+    for (const group of orderedGroups) {
       try {
         if (group.every(r => r.pid === skipPid)) continue;
         const endpoint = await selectEndpoint(directory, group, { signal: budget.signal, probe, connect: true, skipPid, known });
@@ -365,19 +393,33 @@ function callerDirectory(registryDir) {
  */
 export async function resolveClaudeCaller({ registryDir, parentPid = process.ppid,
   socketPath = process.env.CLAUDE_CODE_MESSAGING_SOCKET, signal, probe } = {}) {
+  const emitCallerProbeFail = (reason, detail) => {
+    if (currentTraceId()) {
+      diagEvent({ comp: 'claude', phase: 'process_probe', ok: false, reason, detail });
+    }
+  };
   const directory = callerDirectory(registryDir);
   // The Claude launcher passes an unset optional socket as `${CLAUDE_CODE_MESSAGING_SOCKET:-}`:
   // exactly "" is absence. Any other value is an assertion that must name the parent's own socket.
   const declared = socketPath === '' ? undefined : socketPath;
   const ownSocket = declared === undefined ? null : canonicalLocalSocket(declared);
-  if (declared !== undefined && !ownSocket) throw failure('Claude caller exported an invalid messaging socket. Reload the bridge in that Claude Code session.', 'caller_invalid');
+  if (declared !== undefined && !ownSocket) {
+    emitCallerProbeFail('caller_invalid', 'caller_invalid_socket');
+    throw failure('Claude caller exported an invalid messaging socket. Reload the bridge in that Claude Code session.', 'caller_invalid');
+  }
   if (!Number.isSafeInteger(parentPid) || parentPid <= 0) {
+    emitCallerProbeFail('caller_invalid', 'caller_invalid_pid');
     throw failure('Claude caller has no valid direct parent process. Reload the bridge from the intended Claude Code session.', 'caller_invalid');
   }
   // The caller is its own parent process, even when its conversation is also open in another window.
   const { record, problem } = knownRecord(directory, parentPid);
-  if (!record) throw failure(CALLER_PROBLEMS[problem] ?? CALLER_PROBLEMS.missing, 'caller_invalid');
+  if (!record) {
+    const safeProblem = typeof problem === 'string' && Object.hasOwn(CALLER_PROBLEMS, problem) ? problem : 'missing';
+    emitCallerProbeFail('caller_invalid', `caller_${safeProblem}`);
+    throw failure(CALLER_PROBLEMS[problem] ?? CALLER_PROBLEMS.missing, 'caller_invalid');
+  }
   if (ownSocket && canonicalLocalSocket(record.messagingSocketPath) !== ownSocket) {
+    emitCallerProbeFail('caller_invalid', 'caller_socket_mismatch');
     throw failure('The messaging socket exported to this bridge does not match the Claude Code conversation that started it. Reload the bridge MCP server in this conversation.', 'caller_invalid');
   }
   await proveProcess(record, 'caller', { signal, probe });
@@ -463,12 +505,38 @@ export async function sendToClaude({ socketPath, token, message, senderName = 'M
       if (remainingMs(signal) <= 0 || signal?.reason?.code === 'BRIDGE_DEADLINE') throw failure(...PROOF_FAILURES.target.unverified);
     }
   }
+  const targetRef = hashRef('target', sessionId ?? resolved?.endpoint?.sessionId);
   if (stateDir && resolved && resolved.endpoint.entrypoint !== 'sdk-cli') {
-    const receipt = await sendToClaudeMod({ stateDir, endpoint: resolved.endpoint, message, from: senderName, signal, verify: verifyTarget });
+    const receipt = await diagSpan({
+      comp: 'claude',
+      phase: 'inbox_write',
+      transport: 'claude_mod',
+      ...(targetRef ? { target_ref: targetRef } : {}),
+    }, async span => {
+      try {
+        const modReceipt = await sendToClaudeMod({ stateDir, endpoint: resolved.endpoint, message, from: senderName, signal, verify: verifyTarget });
+        if (modReceipt) span.annotate({ wrote: true });
+        else span.annotate({ wrote: false, detail: 'claude_mod_fallback' });
+        return modReceipt;
+      } catch (error) {
+        span.annotate({
+          wrote: Boolean(error?.deliveryUnknown),
+          ...(typeof error?.code === 'string' ? { err_code: error.code } : {}),
+        });
+        throw error;
+      }
+    });
     if (receipt) return receipt;
   }
   const payload = `${authLine}\n${messageLine}\n`;
-  return await new Promise((resolveSend, rejectSend) => {
+  const connectBudgetMs = Math.max(1, Math.min(MAX_CONNECT_MS, remainingMs(signal)));
+  return await diagSpan({
+    comp: 'claude',
+    phase: 'inbox_write',
+    transport: 'native',
+    budget_ms: connectBudgetMs,
+    ...(targetRef ? { target_ref: targetRef } : {}),
+  }, span => new Promise((resolveSend, rejectSend) => {
     let finished = false;
     let proving = false;
     let writeFinished = false;
@@ -476,8 +544,10 @@ export async function sendToClaude({ socketPath, token, message, senderName = 'M
     let remoteEnded = false;
     const socket = connect({ path: socketPath, allowHalfOpen: true });
     // A slow accept under load proves nothing about the session: it is busy, not gone.
-    let timer = setTimeout(() => finish(failure('The selected Claude Code session did not accept the connection in time. Retry the same call.', 'target_busy')),
-      Math.max(1, Math.min(MAX_CONNECT_MS, remainingMs(signal))));
+    let timer = setTimeout(() => {
+      span.annotate({ wrote: false, detail: 'claude_connect_timeout' });
+      finish(failure('The selected Claude Code session did not accept the connection in time. Retry the same call.', 'target_busy'));
+    }, connectBudgetMs);
 
     function finish(error) {
       if (finished) return;
@@ -485,6 +555,7 @@ export async function sendToClaude({ socketPath, token, message, senderName = 'M
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       socket.destroy();
+      span.annotate({ wrote: writeAttempted });
       if (error) {
         error.deliveryUnknown = writeAttempted;
         rejectSend(error);
@@ -494,6 +565,9 @@ export async function sendToClaude({ socketPath, token, message, senderName = 'M
 
     function onAbort() {
       const error = stopError(signal);
+      if (error.code === 'BRIDGE_DEADLINE') {
+        span.annotate({ detail: writeAttempted ? 'claude_write_timeout' : 'claude_connect_timeout' });
+      }
       finish(proving && error.code === 'BRIDGE_DEADLINE' ? failure(...PROOF_FAILURES.target.unverified) : error);
     }
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -502,6 +576,7 @@ export async function sendToClaude({ socketPath, token, message, senderName = 'M
     socket.on('error', error => {
       // Do not include the endpoint, token, payload, or OS error text in logs.
       const code = typeof error.code === 'string' ? error.code : 'CONNECTION_ERROR';
+      span.annotate({ wrote: writeAttempted, err_code: code, detail: 'claude_socket_error' });
       finish(writeAttempted ? new Error(`The connection to the selected Claude Code session failed during the write (${code}).`)
         : ['EACCES', 'EPERM'].includes(code) ? failure('Access to this inbox was denied. Check authorization before retrying.', 'access_denied')
         : BUSY_CODES.has(code) ? failure(`The selected Claude Code session is busy and did not take the connection (${code}). Retry the same call.`, 'target_busy')
@@ -525,7 +600,10 @@ export async function sendToClaude({ socketPath, token, message, senderName = 'M
       } catch (error) { finish(error); return; }
       if (finished) return;
       writeAttempted = true;
-      timer = setTimeout(() => finish(new Error('The selected Claude Code session did not finish receiving the message in time.')), MAX_WRITE_MS);
+      timer = setTimeout(() => {
+        span.annotate({ wrote: true, detail: 'claude_write_timeout' });
+        finish(new Error('The selected Claude Code session did not finish receiving the message in time.'));
+      }, MAX_WRITE_MS);
       socket.end(payload);
     });
     socket.once('finish', () => {
@@ -537,14 +615,23 @@ export async function sendToClaude({ socketPath, token, message, senderName = 'M
     });
     socket.once('end', () => {
       remoteEnded = true;
-      if (!writeAttempted) { finish(failure('The selected Claude inbox closed before any message was written.', 'target_unavailable')); return; }
+      if (!writeAttempted) {
+        span.annotate({ wrote: false, detail: 'claude_closed_early' });
+        finish(failure('The selected Claude inbox closed before any message was written.', 'target_unavailable'));
+        return;
+      }
       if (writeFinished) finish();
     });
     socket.once('close', hadError => {
       if (finished) return;
       if (!hadError && writeFinished && remoteEnded) finish();
-      else if (writeAttempted) finish(new Error('Claude inbox closed before the transport write completed.'));
-      else finish(failure('The selected Claude Code session closed the connection before the message was written.', 'target_unavailable'));
+      else if (writeAttempted) {
+        span.annotate({ wrote: true, detail: 'claude_closed_early' });
+        finish(new Error('Claude inbox closed before the transport write completed.'));
+      } else {
+        span.annotate({ wrote: false, detail: 'claude_closed_early' });
+        finish(failure('The selected Claude Code session closed the connection before the message was written.', 'target_unavailable'));
+      }
     });
-  });
+  }));
 }

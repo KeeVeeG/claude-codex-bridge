@@ -7,8 +7,10 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
 import { CallDeadlineError, remainingMs, stopError, throwIfStopped } from '../../call-time.mjs';
 import { isLocalAbsolutePath } from '../../child-env.mjs';
+import { diagSpan } from '../../diagnostics.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../../node-debug.mjs';
 import { failure } from '../../outcome.mjs';
 import { sanitizeSingleLine } from '../../peer-framing.mjs';
@@ -19,9 +21,18 @@ export const MAX_SERVICE_FILE_BYTES = 64 * 1024;
 export const MAX_INFO_RESPONSE_BYTES = 64 * 1024;
 const DEFAULT_PROBE_TIMEOUT_MS = 4_000;
 const SERVICE_FILE_RETRY_MS = 1_000;
+const SERVICE_JSON_RETRY_MS = 250;
+const SERVICE_JSON_STALE_MTIME_MS = 2_000;
 const CHANNEL_FILE_RE = /^service-[A-Za-z0-9._-]{1,64}\.json$/;
 const LOOPBACK_URL_RE = /^http:\/\/(127\.0\.0\.1|\[::1\]|localhost):([1-9]\d{0,4})\/?$/i;
 const ALLOWED_LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]', '::1', 'localhost']);
+const PRE_CONNECT_UNREACHABLE_CODES = new Set([
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EADDRNOTAVAIL',
+  'ENOTFOUND',
+]);
 const PROBE_TIMEOUT_SENTINEL = Object.freeze({ code: 'OPENCODE_TIMEOUT' });
 const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
 
@@ -120,11 +131,11 @@ export function basicAuthHeader(username = 'opencode', password = '') {
 /**
  * True when discovery saw a damaged registration or any registration backed by a live PID (or non-disk override).
  */
-export function hasLiveOrDamagedRegistration(discovered) {
+export function hasLiveOrDamagedRegistration(discovered, { isAlive = processAlive } = {}) {
   if (!discovered) return false;
   if (Array.isArray(discovered.issues) && discovered.issues.length > 0) return true;
   return (discovered.registrations ?? []).some(
-    reg => !reg.fromDisk || (Number.isInteger(reg.pid) && reg.pid > 0 && processAlive(reg.pid)),
+    reg => !reg.fromDisk || (Number.isInteger(reg.pid) && reg.pid > 0 && isAlive(reg.pid)),
   );
 }
 
@@ -153,8 +164,58 @@ function isTransientServiceReadError(error, platform) {
 function waitForServiceRetry(until, now = () => performance.now()) {
   const remaining = until - now();
   if (remaining <= 0) return false;
-  Atomics.wait(sleepBuf, 0, 0, Math.min(20, remaining));
+  Atomics.wait(sleepBuf, 0, 0, Math.min(10, remaining));
   return true;
+}
+
+async function waitForServiceRetryAsync(until, signal, now = () => performance.now()) {
+  throwIfStopped(signal);
+  const remaining = Math.min(until - now(), remainingMs(signal));
+  if (remaining <= 0) {
+    throwIfStopped(signal);
+    return false;
+  }
+  const waitMs = Math.max(1, Math.min(10, Math.ceil(remaining)));
+  try {
+    await delay(waitMs, undefined, { signal });
+  } catch {
+    throwIfStopped(signal);
+  }
+  throwIfStopped(signal);
+  return true;
+}
+
+function sameJsonSnapshot(a, b) {
+  return Boolean(
+    a && b &&
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mtimeMs === b.mtimeMs &&
+    a.text === b.text,
+  );
+}
+
+function nextJsonRetryUntil(snapshot, state, hardUntil, nowMs) {
+  if (!sameJsonSnapshot(state.lastSnapshot, snapshot)) {
+    state.lastSnapshot = snapshot;
+    state.stableSince = nowMs;
+    const target = Math.min(hardUntil, nowMs + SERVICE_JSON_RETRY_MS);
+    return target > nowMs ? target : null;
+  }
+  if (snapshot.mtimeMs !== null && (Date.now() - snapshot.mtimeMs) > SERVICE_JSON_STALE_MTIME_MS) {
+    return null;
+  }
+  const stableDeadline = Math.min(hardUntil, state.stableSince + SERVICE_JSON_RETRY_MS);
+  return stableDeadline > nowMs ? stableDeadline : null;
+}
+
+function isPreConnectUnreachableError(error) {
+  if (PRE_CONNECT_UNREACHABLE_CODES.has(error?.code)) return true;
+  if (Array.isArray(error?.errors) && error.errors.length > 0) {
+    return error.errors.every(item => PRE_CONNECT_UNREACHABLE_CODES.has(item?.code));
+  }
+  return false;
 }
 
 function decodeStrictUtf8(bytes) {
@@ -264,7 +325,16 @@ function readServiceRegistrationOnce(filePath, { source = 'disk', channel = 'def
     try {
       value = JSON.parse(text);
     } catch {
-      throw failure('OpenCode service registration file is malformed or unreadable.', 'state_unavailable');
+      const incomplete = new Error('OpenCode service registration file is malformed or unreadable.');
+      incomplete.code = 'SERVICE_JSON_INCOMPLETE';
+      incomplete.snapshot = {
+        dev: after.dev,
+        ino: after.ino,
+        size: after.size,
+        mtimeMs: typeof after.mtimeMs === 'number' && Number.isFinite(after.mtimeMs) ? after.mtimeMs : null,
+        text,
+      };
+      throw incomplete;
     }
   } finally {
     fsImpl.closeSync(fd);
@@ -303,10 +373,18 @@ function readServiceRegistrationFile(filePath, { source = 'disk', channel = 'def
     throw failure('OpenCode service registration file path must be a local absolute path.', 'state_unavailable');
   }
   const until = performance.now() + SERVICE_FILE_RETRY_MS;
+  const jsonState = { lastSnapshot: null, stableSince: 0 };
   for (;;) {
     try {
       return readServiceRegistrationOnce(filePath, { source, channel, platform, fsImpl });
     } catch (error) {
+      if (error?.code === 'SERVICE_JSON_INCOMPLETE') {
+        const jsonUntil = nextJsonRetryUntil(error.snapshot, jsonState, until, performance.now());
+        if (jsonUntil !== null && waitForServiceRetry(jsonUntil)) {
+          continue;
+        }
+        throw failure('OpenCode service registration file is malformed or unreadable.', 'state_unavailable');
+      }
       if (isTransientServiceReadError(error, platform) && waitForServiceRetry(until)) {
         continue;
       }
@@ -318,47 +396,86 @@ function readServiceRegistrationFile(filePath, { source = 'disk', channel = 'def
   }
 }
 
-function discoverFromStateDir(stateDir, { platform = process.platform, fsImpl = fs } = {}) {
+async function readServiceRegistrationFileAsync(filePath, { source = 'disk', channel = 'default', platform = process.platform, fsImpl = fs, signal } = {}) {
+  throwIfStopped(signal);
+  if (!isLocalAbsolutePath(filePath, platform)) {
+    throw failure('OpenCode service registration file path must be a local absolute path.', 'state_unavailable');
+  }
+  const until = performance.now() + SERVICE_FILE_RETRY_MS;
+  const jsonState = { lastSnapshot: null, stableSince: 0 };
+  for (;;) {
+    throwIfStopped(signal);
+    try {
+      return readServiceRegistrationOnce(filePath, { source, channel, platform, fsImpl });
+    } catch (error) {
+      throwIfStopped(signal);
+      if (error?.code === 'SERVICE_JSON_INCOMPLETE') {
+        const jsonUntil = nextJsonRetryUntil(error.snapshot, jsonState, until, performance.now());
+        if (jsonUntil !== null && await waitForServiceRetryAsync(jsonUntil, signal)) {
+          continue;
+        }
+        throw failure('OpenCode service registration file is malformed or unreadable.', 'state_unavailable');
+      }
+      if (isTransientServiceReadError(error, platform) && await waitForServiceRetryAsync(until, signal)) {
+        continue;
+      }
+      if (error?.code === 'SERVICE_FILE_CHANGED') {
+        throw failure('OpenCode service registration file changed while reading.', 'state_unavailable');
+      }
+      throw error;
+    }
+  }
+}
+
+function listStateDirEntries(stateDir, { platform = process.platform, fsImpl = fs } = {}) {
   if (!isLocalAbsolutePath(stateDir, platform)) {
     return {
-      configured: true,
-      registrations: [],
-      issues: [failure('OpenCode state directory path must be a local absolute path.', 'state_unavailable')],
+      early: {
+        configured: true,
+        registrations: [],
+        issues: [failure('OpenCode state directory path must be a local absolute path.', 'state_unavailable')],
+      },
     };
   }
   let dirStat;
   try {
     dirStat = fsImpl.lstatSync(stateDir);
   } catch (error) {
-    if (error?.code === 'ENOENT') return { configured: false, registrations: [], issues: [] };
+    if (error?.code === 'ENOENT') return { early: { configured: false, registrations: [], issues: [] } };
     return {
-      configured: true,
-      registrations: [],
-      issues: [failure('OpenCode state directory could not be read.', 'state_unavailable')],
+      early: {
+        configured: true,
+        registrations: [],
+        issues: [failure('OpenCode state directory could not be read.', 'state_unavailable')],
+      },
     };
   }
   if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
     return {
-      configured: true,
-      registrations: [],
-      issues: [failure('OpenCode state directory must be a real directory.', 'state_unavailable')],
+      early: {
+        configured: true,
+        registrations: [],
+        issues: [failure('OpenCode state directory must be a real directory.', 'state_unavailable')],
+      },
     };
   }
   try {
     checkPosixSafety(dirStat, 'OpenCode state directory', platform);
   } catch (error) {
-    return { configured: true, registrations: [], issues: [error] };
+    return { early: { configured: true, registrations: [], issues: [error] } };
   }
 
   let names;
   try {
     names = fsImpl.readdirSync(stateDir);
   } catch (error) {
-    if (error?.code === 'ENOENT') return { configured: false, registrations: [], issues: [] };
+    if (error?.code === 'ENOENT') return { early: { configured: false, registrations: [], issues: [] } };
     return {
-      configured: true,
-      registrations: [],
-      issues: [failure('OpenCode state directory could not be listed.', 'state_unavailable')],
+      early: {
+        configured: true,
+        registrations: [],
+        issues: [failure('OpenCode state directory could not be listed.', 'state_unavailable')],
+      },
     };
   }
 
@@ -368,6 +485,12 @@ function discoverFromStateDir(stateDir, { platform = process.platform, fsImpl = 
   for (const name of siblings) {
     ordered.push({ name, channel: name.slice('service-'.length, -'.json'.length) });
   }
+  return { ordered };
+}
+
+function discoverFromStateDir(stateDir, { platform = process.platform, fsImpl = fs } = {}) {
+  const { early, ordered } = listStateDirEntries(stateDir, { platform, fsImpl });
+  if (early) return early;
 
   const pathMod = platform === 'win32' ? path.win32 : path.posix;
   const registrations = [];
@@ -392,6 +515,37 @@ function discoverFromStateDir(stateDir, { platform = process.platform, fsImpl = 
   };
 }
 
+async function discoverFromStateDirAsync(stateDir, { platform = process.platform, fsImpl = fs, signal } = {}) {
+  throwIfStopped(signal);
+  const { early, ordered } = listStateDirEntries(stateDir, { platform, fsImpl });
+  if (early) return early;
+
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  const registrations = [];
+  const issues = [];
+  for (const entry of ordered) {
+    throwIfStopped(signal);
+    try {
+      registrations.push(await readServiceRegistrationFileAsync(pathMod.join(stateDir, entry.name), {
+        source: 'disk',
+        channel: entry.channel,
+        platform,
+        fsImpl,
+        signal,
+      }));
+    } catch (error) {
+      throwIfStopped(signal);
+      if (error?.code === 'ENOENT') continue;
+      issues.push(error?.reason ? error : failure('OpenCode service registration file is malformed or unreadable.', 'state_unavailable'));
+    }
+  }
+  return {
+    configured: registrations.length > 0 || issues.length > 0,
+    registrations,
+    issues,
+  };
+}
+
 function discoverFromServiceFile(filePath, source = 'file', { platform = process.platform, fsImpl = fs } = {}) {
   if (!isLocalAbsolutePath(filePath, platform)) {
     return {
@@ -404,6 +558,31 @@ function discoverFromServiceFile(filePath, source = 'file', { platform = process
     const reg = readServiceRegistrationFile(filePath, { source, channel: 'override', platform, fsImpl });
     return { configured: true, registrations: [reg], issues: [] };
   } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return { configured: true, registrations: [], issues: [] };
+    }
+    return {
+      configured: true,
+      registrations: [],
+      issues: [error?.reason ? error : failure('OpenCode service registration file could not be read.', 'state_unavailable')],
+    };
+  }
+}
+
+async function discoverFromServiceFileAsync(filePath, source = 'file', { platform = process.platform, fsImpl = fs, signal } = {}) {
+  throwIfStopped(signal);
+  if (!isLocalAbsolutePath(filePath, platform)) {
+    return {
+      configured: true,
+      registrations: [],
+      issues: [failure('OpenCode service registration file path must be a local absolute path.', 'state_unavailable')],
+    };
+  }
+  try {
+    const reg = await readServiceRegistrationFileAsync(filePath, { source, channel: 'override', platform, fsImpl, signal });
+    return { configured: true, registrations: [reg], issues: [] };
+  } catch (error) {
+    throwIfStopped(signal);
     if (error?.code === 'ENOENT') {
       return { configured: true, registrations: [], issues: [] };
     }
@@ -499,6 +678,49 @@ export function discoverOpenCodeRegistrations({
   const stateDir = resolveOpenCodeStateDir(env, { homeDir, platform, fallbackToOsHome: allowOsFallback });
   if (!stateDir) return { configured: false, registrations: [], issues: [] };
   return discoverFromStateDir(stateDir, { platform, fsImpl: effectiveFs });
+}
+
+/**
+ * Non-blocking async variant of discoverOpenCodeRegistrations.
+ * Uses timer-based retries instead of Atomics.wait so sharing violations or
+ * concurrent service.json rewrites never block the MCP server event loop.
+ */
+export async function discoverOpenCodeRegistrationsAsync({
+  env = process.env,
+  homeDir,
+  platform = process.platform,
+  opencode,
+  fallbackToOsHome,
+  fsImpl,
+  signal,
+} = {}) {
+  throwIfStopped(signal);
+  const effectiveFs = fsImpl ?? opencode?.fs ?? fs;
+
+  if (opencode && typeof opencode.url === 'string' && opencode.url.length > 0) {
+    return discoverOpenCodeRegistrations({ env, homeDir, platform, opencode, fallbackToOsHome, fsImpl: effectiveFs });
+  }
+  if (opencode && typeof opencode.serviceFile === 'string' && opencode.serviceFile.trim()) {
+    return discoverFromServiceFileAsync(opencode.serviceFile.trim(), 'seam', { platform, fsImpl: effectiveFs, signal });
+  }
+  if (opencode && typeof opencode.stateDir === 'string' && opencode.stateDir.trim()) {
+    return discoverFromStateDirAsync(opencode.stateDir.trim(), { platform, fsImpl: effectiveFs, signal });
+  }
+
+  const envUrl = readEnv(env, 'MULTI_AGENT_BRIDGE_OPENCODE_URL', platform);
+  if (envUrl) {
+    return discoverOpenCodeRegistrations({ env, homeDir, platform, opencode, fallbackToOsHome, fsImpl: effectiveFs });
+  }
+
+  const explicitFile = readEnv(env, 'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE', platform).trim();
+  if (explicitFile) {
+    return discoverFromServiceFileAsync(explicitFile, 'file', { platform, fsImpl: effectiveFs, signal });
+  }
+
+  const allowOsFallback = fallbackToOsHome ?? (env === process.env);
+  const stateDir = resolveOpenCodeStateDir(env, { homeDir, platform, fallbackToOsHome: allowOsFallback });
+  if (!stateDir) return { configured: false, registrations: [], issues: [] };
+  return discoverFromStateDirAsync(stateDir, { platform, fsImpl: effectiveFs, signal });
 }
 
 function raceWithSignal(promise, signal, onAbort) {
@@ -646,190 +868,283 @@ export async function requestBounded(url, {
   if (!(budget >= 1)) {
     throw signal?.aborted ? stopError(signal) : new CallDeadlineError();
   }
+  const waitMs = Math.max(1, Math.trunc(budget));
+  const isMutating = method.toUpperCase() !== 'GET' && method.toUpperCase() !== 'HEAD';
 
-  // Test seam path: injected fetchImpl still shares one unified timeout/abort across headers + body read.
-  if (typeof fetchImpl === 'function') {
-    const controller = new AbortController();
-    const onParentAbort = () => controller.abort(signal.reason);
-    signal?.addEventListener('abort', onParentAbort, { once: true });
-    if (signal?.aborted) onParentAbort();
-    const timer = setTimeout(() => controller.abort(PROBE_TIMEOUT_SENTINEL), budget);
-    timer.unref?.();
-    try {
-      const response = await fetchImpl(url, {
-        method,
-        headers,
-        ...(body !== undefined ? { body } : {}),
-        redirect: 'error',
-        signal: controller.signal,
-      });
-      const status = response.status;
-      if (status >= 300 && status < 400) {
-        await response.body?.cancel?.().catch(() => {});
-        const redirectError = new Error('OpenCode HTTP redirect refused.');
-        redirectError.code = 'OPENCODE_REDIRECT';
-        redirectError.deliveryUnknown = false;
-        throw redirectError;
-      }
-      if (!shouldReadBody(status)) {
-        await response.body?.cancel?.().catch(() => {});
-        return { status, text: '' };
-      }
-      const text = await readBoundedText(response, maxBytes, controller.signal);
-      return { status, text };
-    } catch (error) {
-      if (signal?.aborted) throw stopError(signal);
-      if (controller.signal.aborted && controller.signal.reason === PROBE_TIMEOUT_SENTINEL) {
-        const timeoutError = new Error('OpenCode request timed out.');
-        timeoutError.code = 'OPENCODE_TIMEOUT';
-        throw timeoutError;
-      }
-      if (error?.code === 'OPENCODE_REDIRECT' || isRedirectFetchError(error)) {
-        const redirectError = new Error('OpenCode HTTP redirect refused.');
-        redirectError.code = 'OPENCODE_REDIRECT';
-        redirectError.deliveryUnknown = false;
-        throw redirectError;
-      }
-      throw error;
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onParentAbort);
-    }
-  }
-
-  // Default production path: direct node:http transport bypassing all environment proxies and redirects.
-  const bodyBuf = body !== undefined
-    ? (Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8'))
-    : undefined;
-  const reqHeaders = { ...headers, Connection: 'close' };
-  if (bodyBuf !== undefined && !Object.keys(reqHeaders).some(k => k.toLowerCase() === 'content-length')) {
-    reqHeaders['Content-Length'] = bodyBuf.byteLength;
-  }
-
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let activeRes = null;
-    let req = null;
-
-    const cleanup = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-    };
-
-    const finish = (error, value) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      if (error) {
-        try { activeRes?.destroy(); } catch {}
-        try { req?.destroy(); } catch {}
-        reject(error);
-      } else {
-        resolve(value);
-      }
-    };
-
-    const onAbort = () => finish(stopError(signal));
-    const timer = setTimeout(() => {
-      if (signal?.aborted) return finish(stopError(signal));
-      const timeoutError = new Error('OpenCode request timed out.');
-      timeoutError.code = 'OPENCODE_TIMEOUT';
-      finish(timeoutError);
-    }, budget);
-    timer.unref?.();
-
-    signal?.addEventListener('abort', onAbort, { once: true });
-    if (signal?.aborted) return onAbort();
-
-    try {
-      req = http.request({
-        agent: false,
-        host,
-        port,
-        method,
-        path: reqPath,
-        headers: reqHeaders,
-        lookup: verifiedLoopbackLookup(lookupImpl),
-      }, res => {
-        activeRes = res;
-        res.on('error', err => {
-          if (settled) return;
-          if (signal?.aborted) return finish(stopError(signal));
-          finish(err);
+  return diagSpan({
+    comp: 'opencode',
+    phase: 'http_req',
+    transport: 'http',
+    budget_ms: waitMs,
+  }, async span => {
+    // Test seam path: injected fetchImpl still shares one unified timeout/abort across headers + body read.
+    if (typeof fetchImpl === 'function') {
+      const controller = new AbortController();
+      const onParentAbort = () => controller.abort(signal.reason);
+      signal?.addEventListener('abort', onParentAbort, { once: true });
+      if (signal?.aborted) onParentAbort();
+      const timer = setTimeout(() => controller.abort(PROBE_TIMEOUT_SENTINEL), budget);
+      timer.unref?.();
+      try {
+        const response = await fetchImpl(url, {
+          method,
+          headers,
+          ...(body !== undefined ? { body } : {}),
+          redirect: 'error',
+          signal: controller.signal,
         });
-        if (settled) {
-          res.destroy();
-          return;
-        }
-        const status = res.statusCode ?? 0;
+        const status = response.status;
         if (status >= 300 && status < 400) {
+          await response.body?.cancel?.().catch(() => {});
+          span.annotate({ http_status: status, wrote: false, err_code: 'OPENCODE_REDIRECT', detail: 'opencode_redirect' });
           const redirectError = new Error('OpenCode HTTP redirect refused.');
           redirectError.code = 'OPENCODE_REDIRECT';
           redirectError.deliveryUnknown = false;
-          finish(redirectError);
-          return;
+          throw redirectError;
         }
         if (!shouldReadBody(status)) {
-          res.destroy();
-          req.destroy();
-          finish(null, { status, text: '' });
-          return;
+          await response.body?.cancel?.().catch(() => {});
+          span.annotate({
+            http_status: status,
+            wrote: isMutating,
+            ...(status >= 400 ? { ok: false, lvl: status >= 500 ? 'error' : 'warn', detail: 'opencode_http_error' } : {}),
+          });
+          return { status, text: '' };
         }
-        const chunks = [];
-        let total = 0;
-        res.on('data', chunk => {
-          if (settled) return;
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          total += buf.byteLength;
-          if (total > maxBytes) {
-            const err = new Error('OpenCode response exceeded size limit.');
-            err.code = 'RESPONSE_TOO_LARGE';
-            finish(err);
-            return;
-          }
-          chunks.push(buf);
+        const text = await readBoundedText(response, maxBytes, controller.signal);
+        span.annotate({
+          http_status: status,
+          wrote: isMutating,
+          ...(status >= 400 ? { ok: false, lvl: status >= 500 ? 'error' : 'warn', detail: 'opencode_http_error' } : {}),
         });
-        res.on('close', () => {
-          if (settled || res.complete) return;
-          if (signal?.aborted) return finish(stopError(signal));
-          const err = new Error('OpenCode response stream closed unexpectedly.');
-          err.code = 'OPENCODE_STREAM_CLOSED';
-          finish(err);
-        });
-        res.on('end', () => {
-          if (settled) return;
-          try {
-            const text = decodeStrictUtf8(Buffer.concat(chunks, total));
-            finish(null, { status, text });
-          } catch (err) {
-            finish(err);
-          }
-        });
-      });
-    } catch (error) {
-      return finish(error);
+        return { status, text };
+      } catch (error) {
+        if (signal?.aborted) {
+          span.annotate({
+            wrote: isMutating,
+            ...(signal.reason?.code === 'BRIDGE_DEADLINE' ? { detail: 'opencode_http_timeout' } : {}),
+          });
+          throw stopError(signal);
+        }
+        if (controller.signal.aborted && controller.signal.reason === PROBE_TIMEOUT_SENTINEL) {
+          span.annotate({ wrote: isMutating, err_code: 'OPENCODE_TIMEOUT', detail: 'opencode_http_timeout' });
+          const timeoutError = new Error('OpenCode request timed out.');
+          timeoutError.code = 'OPENCODE_TIMEOUT';
+          throw timeoutError;
+        }
+        if (error?.code === 'OPENCODE_REDIRECT' || isRedirectFetchError(error)) {
+          span.annotate({ wrote: false, err_code: 'OPENCODE_REDIRECT', detail: 'opencode_redirect' });
+          const redirectError = new Error('OpenCode HTTP redirect refused.');
+          redirectError.code = 'OPENCODE_REDIRECT';
+          redirectError.deliveryUnknown = false;
+          throw redirectError;
+        }
+        if (error?.code === 'OPENCODE_NON_LOOPBACK') {
+          span.annotate({ wrote: false, err_code: 'OPENCODE_NON_LOOPBACK', detail: 'opencode_non_loopback' });
+        } else if (error?.code === 'RESPONSE_TOO_LARGE' || error?.code === 'INVALID_UTF8') {
+          span.annotate({ wrote: isMutating, err_code: error.code, detail: 'opencode_http_error' });
+        } else {
+          span.annotate({
+            wrote: isMutating && error?.deliveryUnknown !== false,
+            ...(typeof error?.code === 'string' ? { err_code: error.code } : {}),
+            detail: 'opencode_connect_error',
+          });
+        }
+        throw error;
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onParentAbort);
+      }
     }
 
-    req.on('socket', socket => {
-      const verifySocket = () => {
+    // Default production path: direct node:http transport bypassing all environment proxies and redirects.
+    const bodyBuf = body !== undefined
+      ? (Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8'))
+      : undefined;
+    const reqHeaders = { ...headers, Connection: 'close' };
+    if (bodyBuf !== undefined && !Object.keys(reqHeaders).some(k => k.toLowerCase() === 'content-length')) {
+      reqHeaders['Content-Length'] = bodyBuf.byteLength;
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let connected = false;
+      let activeRes = null;
+      let req = null;
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+      };
+
+      const finish = (error, value) => {
         if (settled) return;
-        if (socket.remoteAddress && !isStrictLoopbackIp(socket.remoteAddress)) {
-          const nonLoopback = failure('OpenCode connection resolved to a non-loopback address.', 'route_unverified', { deliveryUnknown: false });
-          nonLoopback.code = 'OPENCODE_NON_LOOPBACK';
-          finish(nonLoopback);
+        settled = true;
+        cleanup();
+        if (error) {
+          try { activeRes?.destroy(); } catch {}
+          try { req?.destroy(); } catch {}
+          reject(error);
+        } else {
+          resolve(value);
         }
       };
-      if (socket.remoteAddress) verifySocket();
-      else socket.once('connect', verifySocket);
-    });
 
-    req.on('error', error => {
-      if (signal?.aborted) return finish(stopError(signal));
-      finish(error);
-    });
+      const onAbort = () => {
+        span.annotate({
+          wrote: isMutating && connected,
+          ...(signal?.reason?.code === 'BRIDGE_DEADLINE' ? { detail: 'opencode_http_timeout' } : {}),
+        });
+        finish(stopError(signal));
+      };
+      const timer = setTimeout(() => {
+        if (signal?.aborted) return finish(stopError(signal));
+        span.annotate({ wrote: isMutating && connected, err_code: 'OPENCODE_TIMEOUT', detail: 'opencode_http_timeout' });
+        const timeoutError = new Error('OpenCode request timed out.');
+        timeoutError.code = 'OPENCODE_TIMEOUT';
+        finish(timeoutError);
+      }, budget);
+      timer.unref?.();
 
-    if (bodyBuf !== undefined) req.end(bodyBuf);
-    else req.end();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) return onAbort();
+
+      try {
+        req = http.request({
+          agent: false,
+          host,
+          port,
+          method,
+          path: reqPath,
+          headers: reqHeaders,
+          lookup: verifiedLoopbackLookup(lookupImpl),
+        }, res => {
+          connected = true;
+          activeRes = res;
+          const status = res.statusCode ?? 0;
+          span.annotate({ http_status: status });
+          res.on('error', err => {
+            if (settled) return;
+            if (signal?.aborted) return finish(stopError(signal));
+            span.annotate({
+              wrote: isMutating,
+              ...(typeof err?.code === 'string' ? { err_code: err.code } : {}),
+              detail: 'opencode_connect_error',
+            });
+            finish(err);
+          });
+          if (settled) {
+            res.destroy();
+            return;
+          }
+          if (status >= 300 && status < 400) {
+            span.annotate({ wrote: false, err_code: 'OPENCODE_REDIRECT', detail: 'opencode_redirect' });
+            const redirectError = new Error('OpenCode HTTP redirect refused.');
+            redirectError.code = 'OPENCODE_REDIRECT';
+            redirectError.deliveryUnknown = false;
+            finish(redirectError);
+            return;
+          }
+          if (!shouldReadBody(status)) {
+            res.destroy();
+            req.destroy();
+            span.annotate({
+              wrote: isMutating,
+              ...(status >= 400 ? { ok: false, lvl: status >= 500 ? 'error' : 'warn', detail: 'opencode_http_error' } : {}),
+            });
+            finish(null, { status, text: '' });
+            return;
+          }
+          const chunks = [];
+          let total = 0;
+          res.on('data', chunk => {
+            if (settled) return;
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            total += buf.byteLength;
+            if (total > maxBytes) {
+              span.annotate({ wrote: isMutating, err_code: 'RESPONSE_TOO_LARGE', detail: 'opencode_http_error' });
+              const err = new Error('OpenCode response exceeded size limit.');
+              err.code = 'RESPONSE_TOO_LARGE';
+              finish(err);
+              return;
+            }
+            chunks.push(buf);
+          });
+          res.on('close', () => {
+            if (settled || res.complete) return;
+            if (signal?.aborted) return finish(stopError(signal));
+            span.annotate({ wrote: isMutating, err_code: 'OPENCODE_STREAM_CLOSED', detail: 'opencode_connect_error' });
+            const err = new Error('OpenCode response stream closed unexpectedly.');
+            err.code = 'OPENCODE_STREAM_CLOSED';
+            finish(err);
+          });
+          res.on('end', () => {
+            if (settled) return;
+            try {
+              const text = decodeStrictUtf8(Buffer.concat(chunks, total));
+              span.annotate({
+                wrote: isMutating,
+                ...(status >= 400 ? { ok: false, lvl: status >= 500 ? 'error' : 'warn', detail: 'opencode_http_error' } : {}),
+              });
+              finish(null, { status, text });
+            } catch (err) {
+              span.annotate({
+                wrote: isMutating,
+                ...(typeof err?.code === 'string' ? { err_code: err.code } : {}),
+                detail: 'opencode_http_error',
+              });
+              finish(err);
+            }
+          });
+        });
+      } catch (error) {
+        span.annotate({
+          wrote: false,
+          ...(typeof error?.code === 'string' ? { err_code: error.code } : {}),
+          detail: 'opencode_connect_error',
+        });
+        return finish(error);
+      }
+
+      req.on('socket', socket => {
+        const verifySocket = () => {
+          if (settled) return;
+          if (socket.remoteAddress && !isStrictLoopbackIp(socket.remoteAddress)) {
+            span.annotate({ wrote: false, err_code: 'OPENCODE_NON_LOOPBACK', detail: 'opencode_non_loopback' });
+            const nonLoopback = failure('OpenCode connection resolved to a non-loopback address.', 'route_unverified', { deliveryUnknown: false });
+            nonLoopback.code = 'OPENCODE_NON_LOOPBACK';
+            finish(nonLoopback);
+          }
+        };
+        if (socket.remoteAddress) {
+          connected = true;
+          verifySocket();
+        } else {
+          socket.once('connect', () => {
+            connected = true;
+            verifySocket();
+          });
+        }
+      });
+
+      req.on('error', error => {
+        if (signal?.aborted) return finish(stopError(signal));
+        const errCode = typeof error?.code === 'string' ? error.code : undefined;
+        if (errCode === 'OPENCODE_NON_LOOPBACK') {
+          span.annotate({ wrote: false, err_code: 'OPENCODE_NON_LOOPBACK', detail: 'opencode_non_loopback' });
+          return finish(error);
+        }
+        if (!connected && isPreConnectUnreachableError(error)) {
+          span.annotate({ wrote: false, ...(errCode ? { err_code: errCode } : {}), detail: 'opencode_connect_error' });
+          return finish(failure('OpenCode local service is unreachable.', 'route_unavailable', { deliveryUnknown: false }));
+        }
+        span.annotate({ wrote: isMutating && connected, ...(errCode ? { err_code: errCode } : {}), detail: 'opencode_connect_error' });
+        finish(error);
+      });
+
+      if (bodyBuf !== undefined) req.end(bodyBuf);
+      else req.end();
+    });
   });
 }
 
@@ -873,8 +1188,17 @@ async function probeOneRegistration(reg, {
   env = process.env,
   fetchImpl = null,
   lookupImpl = dns.lookup,
+  isAlive = processAlive,
 } = {}) {
   throwIfStopped(signal);
+  if ((reg.fromDisk || reg.pid !== undefined) && (!Number.isInteger(reg.pid) || reg.pid <= 0 || !isAlive(reg.pid))) {
+    return {
+      reachable: false,
+      reason: 'route_unavailable',
+      detail: 'OpenCode local service registration refers to a process that is no longer running.',
+      deliveryUnknown: false,
+    };
+  }
   const headers = { Accept: 'application/json' };
   if (reg.authHeader) headers.Authorization = reg.authHeader;
   let response;
@@ -972,6 +1296,7 @@ async function probeOneRegistration(reg, {
       reachable: false,
       reason: 'route_unverified',
       detail: 'OpenCode service PID did not match its registration file.',
+      diagDetail: 'opencode_info_mismatch',
       liveServiceError: true,
     };
   }
@@ -980,6 +1305,7 @@ async function probeOneRegistration(reg, {
       reachable: false,
       reason: 'route_unverified',
       detail: 'OpenCode service version did not match its registration file.',
+      diagDetail: 'opencode_info_mismatch',
       liveServiceError: true,
     };
   }
@@ -1026,6 +1352,7 @@ export async function probeOpenCodeService({
   fetchImpl,
   lookupImpl,
   fsImpl,
+  isAlive,
   timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
   fallbackToOsHome,
 } = {}) {
@@ -1045,7 +1372,16 @@ export async function probeOpenCodeService({
   }
   const effectiveFetch = fetchImpl ?? opencode?.fetch ?? null;
   const effectiveLookup = lookupImpl ?? opencode?.lookup ?? dns.lookup;
-  const discovered = discoverOpenCodeRegistrations({ env, homeDir, platform, opencode, fallbackToOsHome, fsImpl });
+  const effectiveIsAlive = isAlive ?? opencode?.isAlive ?? processAlive;
+  const discovered = await discoverOpenCodeRegistrationsAsync({
+    env,
+    homeDir,
+    platform,
+    opencode,
+    fallbackToOsHome,
+    fsImpl,
+    signal,
+  });
 
   const failures = discovered.issues.map(err => ({
     reason: err?.reason ?? 'state_unavailable',
@@ -1059,6 +1395,7 @@ export async function probeOpenCodeService({
       env,
       fetchImpl: effectiveFetch,
       lookupImpl: effectiveLookup,
+      isAlive: effectiveIsAlive,
     });
     if (result.reachable) {
       return {
@@ -1109,6 +1446,7 @@ export async function resolveLiveOpenCodeService({
   fetchImpl,
   lookupImpl,
   fsImpl,
+  isAlive,
   timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
   fallbackToOsHome,
 } = {}) {
@@ -1116,51 +1454,71 @@ export async function resolveLiveOpenCodeService({
   assertSafeNodeDebug(env);
   const effectiveFetch = fetchImpl ?? opencode?.fetch ?? null;
   const effectiveLookup = lookupImpl ?? opencode?.lookup ?? dns.lookup;
-  const discovered = discoverOpenCodeRegistrations({ env, homeDir, platform, opencode, fallbackToOsHome, fsImpl });
+  const effectiveIsAlive = isAlive ?? opencode?.isAlive ?? processAlive;
 
-  const failures = discovered.issues.map(err => ({
-    reason: err?.reason ?? 'state_unavailable',
-    detail: err?.message ?? 'OpenCode service registration file is invalid.',
-  }));
-
-  for (const reg of discovered.registrations) {
-    const result = await probeOneRegistration(reg, {
-      signal,
-      timeoutMs,
+  return diagSpan({
+    comp: 'opencode',
+    phase: 'service_discover',
+  }, async span => {
+    const discovered = await discoverOpenCodeRegistrationsAsync({
       env,
-      fetchImpl: effectiveFetch,
-      lookupImpl: effectiveLookup,
+      homeDir,
+      platform,
+      opencode,
+      fallbackToOsHome,
+      fsImpl,
+      signal,
     });
-    if (result.reachable) {
-      return {
-        origin: reg.origin,
-        authHeader: reg.authHeader,
-        version: result.version,
-        pid: result.pid,
-        source: result.source,
-        channel: result.channel,
+
+    const failures = discovered.issues.map(err => ({
+      reason: err?.reason ?? 'state_unavailable',
+      detail: err?.message ?? 'OpenCode service registration file is invalid.',
+    }));
+
+    for (const reg of discovered.registrations) {
+      const result = await probeOneRegistration(reg, {
+        signal,
+        timeoutMs,
+        env,
         fetchImpl: effectiveFetch,
         lookupImpl: effectiveLookup,
-      };
+        isAlive: effectiveIsAlive,
+      });
+      if (result.reachable) {
+        return {
+          origin: reg.origin,
+          authHeader: reg.authHeader,
+          version: result.version,
+          pid: result.pid,
+          source: result.source,
+          channel: result.channel,
+          fetchImpl: effectiveFetch,
+          lookupImpl: effectiveLookup,
+        };
+      }
+      failures.push({
+        reason: result.reason,
+        detail: result.detail,
+        ...(result.diagDetail ? { diagDetail: result.diagDetail } : {}),
+        ...(result.deliveryUnknown !== undefined ? { deliveryUnknown: result.deliveryUnknown } : {}),
+        ...(result.liveServiceError ? { liveServiceError: true } : {}),
+      });
     }
-    failures.push({
-      reason: result.reason,
-      detail: result.detail,
-      ...(result.deliveryUnknown !== undefined ? { deliveryUnknown: result.deliveryUnknown } : {}),
-      ...(result.liveServiceError ? { liveServiceError: true } : {}),
-    });
-  }
 
-  if (failures.length > 0) {
-    const worst = selectWorstFailure(failures);
-    throw failure(worst.detail, worst.reason, {
-      ...(worst.deliveryUnknown !== undefined ? { deliveryUnknown: worst.deliveryUnknown } : {}),
-      ...(worst.liveServiceError ? { liveServiceError: true } : {}),
-    });
-  }
+    if (failures.length > 0) {
+      const worst = selectWorstFailure(failures);
+      if (worst.diagDetail) span.annotate({ detail: worst.diagDetail });
+      else if (worst.reason === 'route_unavailable' && !worst.liveServiceError) span.annotate({ detail: 'opencode_service_missing' });
+      throw failure(worst.detail, worst.reason, {
+        ...(worst.deliveryUnknown !== undefined ? { deliveryUnknown: worst.deliveryUnknown } : {}),
+        ...(worst.liveServiceError ? { liveServiceError: true } : {}),
+      });
+    }
 
-  throw failure(
-    'No OpenCode v2 local service registration was found. Start OpenCode v2 (without --standalone).',
-    'route_unavailable',
-  );
+    span.annotate({ detail: 'opencode_service_missing' });
+    throw failure(
+      'No OpenCode v2 local service registration was found. Start OpenCode v2 (without --standalone).',
+      'route_unavailable',
+    );
+  });
 }

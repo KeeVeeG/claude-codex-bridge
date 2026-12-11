@@ -1,6 +1,7 @@
 // Pure Node.js HTTP+JSON client for OpenCode v2 local service endpoints (anomalyco/opencode@v2.5.0).
 import crypto from 'node:crypto';
 import { beforeWrite, throwIfStopped } from '../../call-time.mjs';
+import { annotateDiag, hashRef } from '../../diagnostics.mjs';
 import { failure } from '../../outcome.mjs';
 import { sanitizeSingleLine } from '../../peer-framing.mjs';
 import {
@@ -149,6 +150,7 @@ export async function listOpenCodeSessions({
   fetchImpl,
   lookupImpl,
   fsImpl,
+  isAlive,
   platform = process.platform,
   timeoutMs,
   fallbackToOsHome,
@@ -173,6 +175,7 @@ export async function listOpenCodeSessions({
     }
     const rawNext = res?.nextCursor ?? res?.next_cursor ?? res?.cursor?.next ?? null;
     const nextCursor = typeof rawNext === 'string' && rawNext.trim() ? rawNext.trim() : null;
+    annotateDiag({ counts: { returned: conversations.length } });
     return {
       conversations,
       nextCursor,
@@ -189,6 +192,7 @@ export async function listOpenCodeSessions({
     fetchImpl,
     lookupImpl,
     fsImpl,
+    isAlive,
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     fallbackToOsHome,
   });
@@ -277,6 +281,7 @@ export async function listOpenCodeSessions({
     : null;
   const nextCursor = typeof rawNext === 'string' && rawNext.trim() ? rawNext.trim() : null;
 
+  annotateDiag({ counts: { returned: conversations.length } });
   return { conversations, nextCursor, warnings: [] };
 }
 
@@ -291,6 +296,7 @@ export async function getOpenCodeSession({
   fetchImpl,
   lookupImpl,
   fsImpl,
+  isAlive,
   platform = process.platform,
   timeoutMs,
   fallbackToOsHome,
@@ -299,6 +305,7 @@ export async function getOpenCodeSession({
   if (typeof sessionId !== 'string' || !OPENCODE_SESSION_ID_RE.test(sessionId)) {
     throw failure('Invalid OpenCode session ID.', 'invalid_argument');
   }
+  annotateDiag({ target_ref: hashRef('target', sessionId) });
 
   if (opencode?.get) {
     const raw = await opencode.get({ sessionId, signal });
@@ -329,6 +336,7 @@ export async function getOpenCodeSession({
     fetchImpl,
     lookupImpl,
     fsImpl,
+    isAlive,
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     fallbackToOsHome,
   });
@@ -394,10 +402,24 @@ function classifyConflictError(body, rawText) {
   }
   if (typeof rawText === 'string' && rawText) parts.push(rawText.slice(0, 512));
   const combined = parts.join(' ');
-  if (/\b(?:archived|closed|deleted|inactive|ended)\b/i.test(combined)) {
-    return failure('The selected OpenCode session is closed or archived.', 'target_unavailable');
+  const normalized = combined.replace(/[_-]+/g, ' ');
+  if (/\b(?:archived|closed|deleted|inactive|ended)\b/i.test(normalized)) {
+    annotateDiag({ detail: 'opencode_conflict_archived' });
+    return failure('The selected OpenCode session is closed or archived.', 'target_unavailable', { deliveryUnknown: false });
   }
-  return failure('OpenCode rejected this message due to a conflicting message ID.', 'id_conflict');
+  const hasEnoent = /\benoent\b|no such file or directory/i.test(normalized);
+  const hasPathFailure = /\b(?:directory|worktree|workspace|path|cwd|folder|repo(?:sitory)?)\b/i.test(normalized) &&
+    /\b(?:enoent|not\s+found|missing|absent|unavailable|removed|gone|does not exist|no longer exists)\b/i.test(normalized);
+  if (hasEnoent || hasPathFailure) {
+    annotateDiag({ detail: 'opencode_conflict_archived' });
+    return failure('The selected OpenCode session directory or worktree is unavailable.', 'target_unavailable', { deliveryUnknown: false });
+  }
+  if (/\b(?:busy|compacting|locked|in\s+progress|inprogress|queue\s+(?:is\s+)?full|queuefull|already\s+running|rate\s+limit(?:ed)?|ratelimit(?:ed)?)\b/i.test(normalized)) {
+    annotateDiag({ detail: 'opencode_conflict_busy' });
+    return failure('OpenCode session is currently busy. Retry with the same message ID.', 'target_busy', { deliveryUnknown: false });
+  }
+  annotateDiag({ detail: 'opencode_conflict_id' });
+  return failure('OpenCode rejected this message due to a conflicting message ID.', 'id_conflict', { deliveryUnknown: false });
 }
 
 /**
@@ -416,6 +438,7 @@ export async function sendOpenCodePrompt({
   fetchImpl,
   lookupImpl,
   fsImpl,
+  isAlive,
   platform = process.platform,
   timeoutMs,
   fallbackToOsHome,
@@ -424,6 +447,7 @@ export async function sendOpenCodePrompt({
   if (typeof sessionId !== 'string' || !OPENCODE_SESSION_ID_RE.test(sessionId)) {
     throw failure('Invalid OpenCode session ID.', 'invalid_argument');
   }
+  annotateDiag({ target_ref: hashRef('target', sessionId) });
   if (typeof text !== 'string' || !text.trim() || !text.isWellFormed()) {
     throw failure('Message text must be valid non-empty Unicode.', 'invalid_argument');
   }
@@ -458,6 +482,7 @@ export async function sendOpenCodePrompt({
     fetchImpl,
     lookupImpl,
     fsImpl,
+    isAlive,
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     fallbackToOsHome,
   });
@@ -516,6 +541,7 @@ export async function sendOpenCodePrompt({
     const queueId = typeof body?.data?.id === 'string' && body.data.id.trim() ? body.data.id.trim()
       : typeof body?.id === 'string' && body.id.trim() ? body.id.trim() : null;
     if (!queueId) {
+      annotateDiag({ detail: 'opencode_missing_queue_id', delivered: 'unknown' });
       throw failure(
         'OpenCode accepted the prompt request without confirming a queued message ID.',
         'delivery_unconfirmed',
@@ -540,6 +566,13 @@ export async function sendOpenCodePrompt({
       body = parseJsonBody(response.text);
     } catch { /* fall back to default conflict classification */ }
     throw classifyConflictError(body, response.text);
+  }
+  if (response.status === 429) {
+    throw failure(
+      'OpenCode session is temporarily busy or rate-limited. Retry with the same message ID.',
+      'target_busy',
+      { deliveryUnknown: false },
+    );
   }
   if (response.status >= 500) {
     throw failure(

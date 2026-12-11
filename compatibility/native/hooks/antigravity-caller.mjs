@@ -7,8 +7,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isLocalAbsolutePath } from '../lib/child-env.mjs';
+import { diagEvent } from '../lib/diagnostics.mjs';
 import { isMainModule } from '../lib/entry-point.mjs';
 import { hasUnsafeNodeDebug } from '../lib/node-debug.mjs';
+import { reasonOf } from '../lib/outcome.mjs';
 import { readBoundedJson } from '../lib/state-files.mjs';
 import { defaultStateDir } from '../lib/store.mjs';
 import {
@@ -100,10 +102,13 @@ export async function runAntigravityCallerHook({
   configUrl = STAGED_MCP_CONFIG_URL,
 } = {}) {
   let isPreToolUse = Array.isArray(argv) && argv.includes('--event=PreToolUse');
+  let hookStateDir;
+  let stage = 'stdin_read';
   try {
     if (!hasUnsafeNodeDebug(env)) {
       const raw = await readBoundedStream(stdin, MAX_STDIN_BYTES);
       if (raw.trim()) {
+        stage = 'json_parse';
         const payload = JSON.parse(raw);
         if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
           const fallbackEvent = isPreToolUse ? 'PreToolUse' : 'PreInvocation';
@@ -162,9 +167,11 @@ export async function runAntigravityCallerHook({
                   ? hashAntigravityArgs(parsedArgs)
                   : (isEmptyRawArgs ? hashAntigravityArgs({}) : undefined))
                 : undefined;
-              const stateDir = resolveHookStateDir(env, configUrl);
+              stage = 'state_dir';
+              hookStateDir = resolveHookStateDir(env, configUrl);
+              stage = 'record_failed';
               recordAntigravityCaller({
-                stateDir,
+                stateDir: hookStateDir,
                 conversationId,
                 toolCallId: typeof toolCallId === 'string' ? toolCallId : undefined,
                 toolName: event === 'PreToolUse' ? toolName : undefined,
@@ -178,8 +185,31 @@ export async function runAntigravityCallerHook({
         }
       }
     }
-  } catch {
-    // Fail open silently: never interfere with Antigravity sessions or permission policies.
+  } catch (error) {
+    // Fail open: emit one redacted diagnostic event only if stateDir already exists and NODE_DEBUG is safe.
+    try {
+      if (!hasUnsafeNodeDebug(env)) {
+        const diagStateDir = hookStateDir ?? resolveHookStateDir(env, configUrl);
+        if (diagStateDir) {
+          const stat = fs.lstatSync(diagStateDir);
+          if (stat.isDirectory() && !stat.isSymbolicLink()) {
+            diagEvent({
+              comp: 'ag_hook',
+              lvl: 'error',
+              op: 'hook',
+              phase: 'record',
+              app: 'antigravity',
+              ok: false,
+              reason: reasonOf(error),
+              ...(typeof error?.code === 'string' ? { err_code: error.code } : {}),
+              detail: stage,
+            }, { stateDir: diagStateDir, env });
+          }
+        }
+      }
+    } catch {
+      // Fail open silently: never interfere with Antigravity sessions or permission policies.
+    }
   }
   if (!isPreToolUse) {
     try {
