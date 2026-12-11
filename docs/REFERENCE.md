@@ -185,3 +185,15 @@ If inbound policy (`crossSessionInbound`) switches to `hold`/`refuse`, or the mo
 Never delete a lock from a running installation. If `bridge_doctor` reports an unverifiable or interrupted lock after normal operations finish, quit all bridge apps, stop every bridge server, sidecar, and installer, back up the state tree, and make a separate private copy on a hard-link-capable volume omitting only `state.lock` and `state.lock.recovery` (keep all ledgers and clock files). Pin all apps to that copy before restarting, then inspect `list_deliveries` and recipients.
 
 Installer lock folders are separate from bridge state: `.multi-agent-bridge-install-lock` (`~/plugins`, `~/.gemini/config`, `<opencodeConfigDir>`), `.multi-agent-bridge-marketplace-lock` (`~/.agents/plugins`), and `.multi-agent-bridge-permissions-lock` (Claude config dir). Stop all installers, inspect the named files, and remove only the reported lock folder before rerunning.
+
+### Diagnostic logging
+
+The bridge writes privacy-preserving operational diagnostics under `<stateDir>/diagnostics/` (`bridge-YYYYMMDD-NN.jsonl`, rolling UTC JSONL segments capped at `4 × 512 KiB = 2 MiB` with 14-day retention; created only inside an existing state directory). Events use an allowlist-only redacted metadata schema with 12-hex SHA-256 correlation refs (`target_ref`, `msg_ref`) and never include message text, conversation titles, file paths, raw stderr, or credentials. Logging is disabled automatically when unsafe `NODE_DEBUG` or `NODE_DEBUG_NATIVE` is active.
+
+- **Log level (`MULTI_AGENT_BRIDGE_LOG`):** `off`, `error`, `warn` *(default)*, `info`, or `debug`; append `,stderr` (for example `MULTI_AGENT_BRIDGE_LOG=debug,stderr`) to mirror JSONL events to stderr. At the default `warn` level, fast healthy calls perform zero disk writes; errors, warnings, degraded responses, or slow calls flush their buffered phase spans together under one trace ID.
+- **CLI viewer:** inspect local logs read-only without creating state directories:
+  ```powershell
+  node scripts/diagnostics.mjs --tail 50 --errors --app antigravity --op send --since 30m
+  ```
+  Supports `--tail <N>`, `--errors`, `--trace <16hex>`, `--app <app>`, `--op <op>`, `--since <duration>`, `--json`, and `--state-dir <path>`.
+- **`bridge_doctor` integration:** when recent non-doctor warnings, errors, or slow spans exist in an existing state directory, `bridge_doctor` includes an optional redacted `recent_diagnostics` array (stripped of PIDs and correlation refs, zero paths/secrets, omitted when empty).

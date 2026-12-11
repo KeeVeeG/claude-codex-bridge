@@ -10,7 +10,22 @@ import { claudeModReceiver } from '../lib/providers/claude/mod-receiver.mjs';
 import { stopProcessProbe } from '../lib/providers/claude/process.mjs';
 import { CALL_DEADLINE_MS, WRITE_RESERVE_MS, startCall, throwIfStopped } from '../lib/call-time.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../lib/node-debug.mjs';
-import { OUTCOME_SCHEMA, REASONS, errorOutcome, outcome, sendErrorText, tagged } from '../lib/outcome.mjs';
+import { OUTCOME_SCHEMA, REASONS, errorOutcome, outcome, reasonOf, sendErrorText, tagged } from '../lib/outcome.mjs';
+import {
+  ALLOWED_APPS,
+  ALLOWED_CLIENTS,
+  ALLOWED_CLI_KINDS,
+  ALLOWED_COMPONENTS,
+  ALLOWED_COUNT_KEYS,
+  ALLOWED_LEVELS,
+  ALLOWED_OPS,
+  ALLOWED_RETRIES,
+  ALLOWED_STDERR_CLASSES,
+  ALLOWED_TRANSPORTS,
+  annotateDiag,
+  diagEvent,
+  runWithDiagContext,
+} from '../lib/diagnostics.mjs';
 import { MAX_CODEX_CHAT_LIMIT } from '../lib/providers/codex/desktop.mjs';
 // Load tool modules at startup: late imports could mix versions after an in-place update.
 import { warmLedgerWorker } from '../lib/call-store.mjs';
@@ -73,6 +88,42 @@ const listedConversation = schema({
 }, ['id', 'app', 'title', 'status', 'cwd']);
 const outcomeProperty = { ...OUTCOME_SCHEMA, description: 'retry: same_id = repeat unchanged; after_fix = fix the cause first; new_id = use a fresh ID; inspect = check the recipient and list_deliveries; no = done.' };
 const issues = (key, keyProperty) => ({ type: 'array', items: schema({ [key]: keyProperty, ...(key === 'check' ? { status: { type: 'string', enum: ['fail', 'warning'] } } : {}), reason: { type: 'string', enum: Object.keys(REASONS) } }, key === 'check' ? [key, 'status', 'reason'] : [key, 'reason']) });
+const DIAGNOSTIC_COUNT_BOOL_KEYS = new Set(['cache_hit', 'coalesced', 'partial']);
+const diagnosticCounts = schema(Object.fromEntries(
+  ALLOWED_COUNT_KEYS.map(key => [key, { type: DIAGNOSTIC_COUNT_BOOL_KEYS.has(key) ? 'boolean' : 'integer' }]),
+));
+const recentDiagnosticEvent = schema({
+  ts: outputText,
+  comp: { type: 'string', enum: [...ALLOWED_COMPONENTS] },
+  lvl: { type: 'string', enum: [...ALLOWED_LEVELS] },
+  trace: outputText,
+  op: { type: 'string', enum: [...ALLOWED_OPS] },
+  phase: outputText,
+  app: { type: 'string', enum: [...ALLOWED_APPS] },
+  from: { type: 'string', enum: [...ALLOWED_APPS] },
+  client: { type: 'string', enum: [...ALLOWED_CLIENTS] },
+  transport: { type: 'string', enum: [...ALLOWED_TRANSPORTS] },
+  ok: { type: 'boolean' },
+  ms: { type: 'integer' },
+  budget_ms: { type: 'integer' },
+  attempt: { type: 'integer' },
+  reason: { type: 'string', enum: Object.keys(REASONS) },
+  delivered: { enum: [true, false, 'unknown'] },
+  retry: { type: 'string', enum: [...ALLOWED_RETRIES] },
+  detail: outputText,
+  err_code: outputText,
+  http_status: { type: 'integer' },
+  rpc_code: { type: 'integer' },
+  exit_code: { type: 'integer' },
+  signal: outputText,
+  killed: { type: 'boolean' },
+  wrote: { type: 'boolean' },
+  cli_kind: { type: 'string', enum: [...ALLOWED_CLI_KINDS] },
+  stdout_bytes: { type: 'integer' },
+  stderr_bytes: { type: 'integer' },
+  stderr_class: { type: 'string', enum: [...ALLOWED_STDERR_CLASSES] },
+  counts: diagnosticCounts,
+}, ['ts', 'lvl']);
 // Only the public send echo is optional. A ledger row and a panel receipt still require the text.
 const sendDelivery = { ...delivery, required: delivery.required.filter(key => key !== 'message') };
 const sendOutput = schema({ delivery: sendDelivery, outcome: outcomeProperty, summary: outputText }, ['delivery']);
@@ -181,7 +232,8 @@ export const TOOLS = [
       ready: { type: 'boolean' }, checks: { type: 'array', items: schema({ name: outputText,
         status: { type: 'string', enum: ['pass', 'fail', 'warning'] }, detail: outputText }, ['name', 'status', 'detail']) },
       diagnosis: schema({ reason: { type: 'string', enum: Object.keys(REASONS) }, next_action: outputText }, ['reason', 'next_action']),
-      issues: issues('check', outputText), client: outputText, plugin_version: outputText }, ['application', 'ready', 'checks', 'plugin_version']),
+      issues: issues('check', outputText), client: outputText, plugin_version: outputText,
+      recent_diagnostics: { type: 'array', items: recentDiagnosticEvent } }, ['application', 'ready', 'checks', 'plugin_version']),
   },
   {
     name: 'bridge_panel',
@@ -412,6 +464,14 @@ function publishHostOnInitialize(env, { claudeClient = false, antigravityClient 
   } catch { /* Registration is best effort here; bridge_doctor verifies and reports it. */ }
 }
 
+function safeStateDir(env) {
+  try {
+    return defaultStateDir({ env });
+  } catch {
+    return undefined;
+  }
+}
+
 function startAntigravityHostOnInitialize(env, { claudeClient = false, antigravityClient = false, opencodeClient = false } = {}) {
   try {
     if (!env.ANTIGRAVITY_LS_ADDRESS || !env.ANTIGRAVITY_CSRF_TOKEN ||
@@ -432,8 +492,34 @@ function startAntigravityHostOnInitialize(env, { claudeClient = false, antigravi
       csrfToken: env.ANTIGRAVITY_CSRF_TOKEN,
       env,
       signal,
-    }).catch(() => null);
-  } catch { return null; }
+    }).catch(error => {
+      diagEvent({
+        comp: 'mcp',
+        lvl: 'warn',
+        op: 'host_start',
+        phase: 'initialize',
+        app: 'antigravity',
+        ok: false,
+        reason: reasonOf(error),
+        ...(typeof error?.code === 'string' ? { err_code: error.code } : {}),
+        detail: 'ag_host_init_failed',
+      }, { stateDir, env });
+      return null;
+    });
+  } catch (error) {
+    diagEvent({
+      comp: 'mcp',
+      lvl: 'warn',
+      op: 'host_start',
+      phase: 'initialize',
+      app: 'antigravity',
+      ok: false,
+      reason: reasonOf(error),
+      ...(typeof error?.code === 'string' ? { err_code: error.code } : {}),
+      detail: 'ag_host_init_failed',
+    }, { stateDir: safeStateDir(env), env });
+    return null;
+  }
 }
 
 /** Standard MCP stdio only: no channel capability, HTTP listener, or shell tool. */
@@ -550,6 +636,18 @@ export async function runMcpServer({ input = process.stdin, output = process.std
         });
       }
       protocolVersion = versions.includes(params.protocolVersion) ? params.protocolVersion : versions[0];
+      const initClient = claudeClient ? 'claude-code'
+        : antigravityClient ? 'antigravity'
+        : opencodeClient ? 'opencode'
+        : undefined;
+      diagEvent({
+        comp: 'mcp',
+        lvl: 'info',
+        op: 'initialize',
+        phase: 'finish',
+        ok: true,
+        ...(initClient ? { client: initClient } : {}),
+      }, { stateDir: safeStateDir(env), env });
       const reply = respond({
         protocolVersion,
         capabilities: { tools: {}, resources: {} },
@@ -595,31 +693,57 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     const tool = claudeClient && params.name === modInboxTool.name ? modInboxTool : TOOLS.find(item => item.name === params.name);
     if (!tool) return rpcError(id, -32602, 'Unknown bridge tool.', 'invalid_argument');
     const args = Object.hasOwn(params, 'arguments') ? params.arguments : {};
-    try {
-      throwIfStopped(request.call.signal);
-      try { validateArguments(args, tool); } catch (error) { throw tagged(error, 'invalid_argument'); }
-      const context = { metadata: params._meta ?? {}, env, signal: request.call.signal, callerSessionId: request.callerSessionId, claudeClient, antigravityClient, opencodeClient };
-      if (tool === modInboxTool) {
-        if (hasCodexCallerMetadata(context.metadata)) {
-          throw tagged(new Error('Codex callers cannot claim a Claude receiver.'), 'access_denied');
+    const resolvedStateDir = safeStateDir(env);
+    return runWithDiagContext({
+      stateDir: resolvedStateDir,
+      env,
+      comp: 'mcp',
+      op: tool.name,
+      quietSuccess: tool.name === 'claude_mod_inbox' || tool.name === 'bridge_doctor' || tool.name === 'list_deliveries',
+    }, async () => {
+      try {
+        throwIfStopped(request.call.signal);
+        try { validateArguments(args, tool); } catch (error) { throw tagged(error, 'invalid_argument'); }
+        const context = {
+          metadata: params._meta ?? {},
+          env,
+          signal: request.call.signal,
+          callerSessionId: request.callerSessionId,
+          receivedAt: request.receivedAt,
+          claudeClient,
+          antigravityClient,
+          opencodeClient,
+        };
+        if (tool === modInboxTool) {
+          if (hasCodexCallerMetadata(context.metadata)) {
+            throw tagged(new Error('Codex callers cannot claim a Claude receiver.'), 'access_denied');
+          }
+          let agMeta = false;
+          try { agMeta = hasAntigravityCallerMetadata(context.metadata); } catch { agMeta = true; }
+          if (agMeta || antigravityClient || env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity') {
+            throw tagged(new Error('Antigravity callers cannot claim a Claude receiver.'), 'access_denied');
+          }
+          let ocMeta = false;
+          try { ocMeta = hasOpenCodeCallerMetadata(context.metadata); } catch { ocMeta = true; }
+          if (ocMeta || opencodeClient || env.MULTI_AGENT_BRIDGE_CLIENT === 'opencode') {
+            throw tagged(new Error('OpenCode callers cannot claim a Claude receiver.'), 'access_denied');
+          }
         }
-        let agMeta = false;
-        try { agMeta = hasAntigravityCallerMetadata(context.metadata); } catch { agMeta = true; }
-        if (agMeta || antigravityClient || env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity') {
-          throw tagged(new Error('Antigravity callers cannot claim a Claude receiver.'), 'access_denied');
-        }
-        let ocMeta = false;
-        try { ocMeta = hasOpenCodeCallerMetadata(context.metadata); } catch { ocMeta = true; }
-        if (ocMeta || opencodeClient || env.MULTI_AGENT_BRIDGE_CLIENT === 'opencode') {
-          throw tagged(new Error('OpenCode callers cannot claim a Claude receiver.'), 'access_denied');
-        }
+        const value = tool === modInboxTool ? await receiver.call(args, context) : await executor(tool.name, args, context);
+        return rpcResult(id, toolResult(value, tool.name));
+      } catch (error) {
+        const out = errorOutcome(error);
+        annotateDiag({
+          ok: false,
+          reason: out.reason,
+          delivered: out.delivered,
+          retry: out.retry,
+          ...(typeof error?.code === 'string' ? { err_code: error.code } : {}),
+        });
+        // Tool errors are data; do not write arguments, credentials, or stacks to stderr.
+        return rpcResult(id, errorResult(error, tool.name));
       }
-      const value = tool === modInboxTool ? await receiver.call(args, context) : await executor(tool.name, args, context);
-      return rpcResult(id, toolResult(value, tool.name));
-    } catch (error) {
-      // Tool errors are data; do not write arguments, credentials, or stacks to stderr.
-      return rpcResult(id, errorResult(error, tool.name));
-    }
+    });
   }
 
   function run(request) {
@@ -682,7 +806,8 @@ export async function runMcpServer({ input = process.stdin, output = process.std
       scheduleSend();
     } };
     if (method === 'tools/call') {
-      // Capture the call deadline and Claude conversation at receipt, not dispatch (D02, A201).
+      // Capture the call deadline, receipt timestamp, and Claude conversation at receipt, not dispatch (D02, A201).
+      request.receivedAt = Date.now();
       request.call = startCall({ cancelSignal: controller.signal, deadlineMs });
       let hasAgMeta = false;
       try { hasAgMeta = hasAntigravityCallerMetadata(params?._meta); } catch { hasAgMeta = true; }
@@ -698,7 +823,22 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     requests.set(id, request);
     ids.push(id);
     if (initialized && method === 'tools/call' && SENDING.includes(params?.name)) {
-      request.abortQueued = () => request.finish(rpcResult(id, errorResult(request.call.signal.reason, params.name)));
+      request.abortQueued = () => {
+        const err = request.call.signal.reason;
+        const out = errorOutcome(err);
+        diagEvent({
+          comp: 'mcp',
+          lvl: 'error',
+          op: params.name,
+          phase: 'queue',
+          ok: false,
+          reason: out.reason,
+          delivered: out.delivered,
+          retry: out.retry,
+          detail: 'queued_send_aborted',
+        }, { stateDir: safeStateDir(env), env });
+        request.finish(rpcResult(id, errorResult(err, params.name)));
+      };
       request.call.signal.addEventListener('abort', request.abortQueued, { once: true });
       sends.add(request);
       scheduleSend();
@@ -708,8 +848,22 @@ export async function runMcpServer({ input = process.stdin, output = process.std
   // If backpressure hides control input, never let a pending mutation cross its write gate. While
   // one is active, consume control lines but at most one other line (then pause until drain).
   function suspendMutation() {
-    if (blocked && activeSend) activeSend.call.cancel(Object.assign(new Error('The reply stream is busy. Retry the same call.'),
-      { reason: 'server_busy', code: 'BRIDGE_OUTPUT_BUSY' }));
+    if (blocked && activeSend) {
+      if (!activeSend.call.signal.aborted) {
+        diagEvent({
+          comp: 'mcp',
+          lvl: 'warn',
+          op: 'rpc',
+          phase: 'overload',
+          ok: false,
+          reason: 'server_busy',
+          err_code: 'BRIDGE_OUTPUT_BUSY',
+          detail: 'suspend_mutation',
+        }, { stateDir: safeStateDir(env), env });
+      }
+      activeSend.call.cancel(Object.assign(new Error('The reply stream is busy. Retry the same call.'),
+        { reason: 'server_busy', code: 'BRIDGE_OUTPUT_BUSY' }));
+    }
   }
   function enqueue(line, bytes) {
     if (!line.trim()) return;
@@ -733,6 +887,15 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     }
     const count = batch ? message.length : 1;
     if (outstanding + count > maxOutstanding || queuedBytes + bytes > maxQueuedBytes) {
+      diagEvent({
+        comp: 'mcp',
+        lvl: 'warn',
+        op: 'rpc',
+        phase: 'overload',
+        ok: false,
+        reason: 'server_busy',
+        detail: batch ? 'batch_queue_full' : 'queue_full',
+      }, { stateDir: safeStateDir(env), env });
       // Admit a batch as a unit: overload replies can go out now, rather than
       // waiting for some accepted members to finish before sending the array.
       send(batch ? batchLine(rejectBatch(message)) : jsonLine(busy(message.id)));
