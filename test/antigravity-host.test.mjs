@@ -1718,7 +1718,7 @@ test('Wave 2B: slow/timed-out ListConversations correlates caller and ag_host sp
 test('expected not_found probes on NIL_UUID health check and disk-index scan write 0 diagnostic errors while real /get not_found still logs', async t => {
   const fixture = await nativeFixture(t);
   t.after(() => resetDiagnosticsCache());
-  fs.mkdirSync(fixture.stateDir, { recursive: true });
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
 
   const csrfToken = `csrf-nf-${crypto.randomUUID()}`;
   const appDataDir = path.join(fixture.root, 'ag-appdata');

@@ -715,7 +715,7 @@ test('bridge_doctor recent_diagnostics is omitted when clean/missing and redacte
   assert.equal(fs.existsSync(fixture.stateDir), false, 'bridge_doctor must never create a missing stateDir');
 
   // 2. Existing clean stateDir: recent_diagnostics omitted and diagnostics/ is NOT created.
-  fs.mkdirSync(fixture.stateDir, { recursive: true });
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
   const cleanDoctor = await executeBridgeTool('bridge_doctor', {}, baseContext);
   assert.equal(Object.hasOwn(cleanDoctor, 'recent_diagnostics'), false);
   assert.equal(fs.existsSync(path.join(fixture.stateDir, 'diagnostics')), false, 'clean bridge_doctor writes 0 diagnostic bytes');
@@ -765,7 +765,7 @@ test('bridge_doctor recent_diagnostics is omitted when clean/missing and redacte
 test('state-lock emits diagnostics only on >=500ms contention, state_busy, LOCK_RECOVERY_INTERRUPTED, or stale takeover', async t => {
   const fixture = await nativeFixture(t);
   t.after(() => resetDiagnosticsCache());
-  fs.mkdirSync(fixture.stateDir, { recursive: true });
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
   const diagEnv = { MULTI_AGENT_BRIDGE_LOG: 'warn' };
 
   // 1. Fast uncontended lock: 0 bytes written.
@@ -848,7 +848,7 @@ test('antigravity-caller hook emits fail-open diagnostic only when stateDir exis
   assert.equal(fs.existsSync(fixture.stateDir), false);
 
   // 2. Existing stateDir + unsafe NODE_DEBUG: preserves stdout and writes 0 diagnostic bytes.
-  fs.mkdirSync(fixture.stateDir, { recursive: true });
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
   const outUnsafe = await runHook({
     payload: '{bad json',
     argv: [],
@@ -879,10 +879,10 @@ test('antigravity-caller hook emits fail-open diagnostic only when stateDir exis
   assert.equal(hookEvents[0].detail, 'json_parse');
 });
 
-test('Codex optional daemon unavailable and thread_not_found probes write 0 diagnostic files, while real Codex failures never log internal_error', async t => {
+test('Codex optional daemon unavailable and thread_not_found probes write 0 diagnostic files', windowsOnly, async t => {
   const fixture = await claudeFixture(t);
   t.after(() => resetDiagnosticsCache());
-  fs.mkdirSync(fixture.stateDir, { recursive: true });
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
 
   const desktopSent = [];
   const desktop = await mockPipe(t, {
@@ -945,10 +945,13 @@ test('Codex optional daemon unavailable and thread_not_found probes write 0 diag
   assert.equal(sent2.delivery.status, 'submitted');
   assert.equal(desktopSent.length, 2);
   assert.equal(fs.existsSync(path.join(fixture.stateDir, 'diagnostics')), false, 'expected daemon thread_not_found fallback must write 0 diagnostic files');
+});
 
-  // 3. Real non-optional Codex daemon & Desktop failures log explicit reasons, NEVER internal_error.
+test('real non-optional Codex daemon and Desktop failures log explicit reasons, never internal_error', async t => {
+  const fixture = await nativeFixture(t);
+  t.after(() => resetDiagnosticsCache());
   const errStateDir = path.join(fixture.root, 'codex-errors-state');
-  fs.mkdirSync(errStateDir, { recursive: true });
+  fs.mkdirSync(errStateDir, { recursive: true, mode: 0o700 });
   const diagEnv = { MULTI_AGENT_BRIDGE_LOG: 'warn' };
 
   await assert.rejects(

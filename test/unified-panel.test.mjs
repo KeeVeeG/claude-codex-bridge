@@ -793,7 +793,7 @@ test('Wave 2 pending_cursor_apps tracks exact providers with remaining pages acr
 test('runCoalescedPanelScan isolates differing env/adapters and isolates Caller 1 abort diagnostics from Caller 2 healthy shared scan', async t => {
   const fixture = await nativeFixture(t);
   t.after(() => resetDiagnosticsCache());
-  fs.mkdirSync(fixture.stateDir, { recursive: true });
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
   const owner = `codex-panel-iso-${crypto.randomUUID()}`;
   const regA = path.join(fixture.root, 'reg-a');
   const regB = path.join(fixture.root, 'reg-b');
@@ -909,7 +909,7 @@ test('runCoalescedPanelScan isolates differing env/adapters and isolates Caller 
 
   // 3. Caller 1 aborting a coalesced scan must NOT flush Caller 2's healthy shared scan spans to disk under Caller 1's trace!
   const isoStateDir = path.join(fixture.root, 'diag-iso-state');
-  fs.mkdirSync(isoStateDir, { recursive: true });
+  fs.mkdirSync(isoStateDir, { recursive: true, mode: 0o700 });
   let releaseShared;
   let sharedStartedResolve;
   const sharedStarted = new Promise(resolve => { sharedStartedResolve = resolve; });
