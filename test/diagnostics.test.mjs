@@ -968,7 +968,7 @@ test('real non-optional Codex daemon and Desktop failures log explicit reasons, 
   );
   const missingPipe = process.platform === 'win32'
     ? `\\\\.\\pipe\\missing-codex-${randomUUID()}`
-    : path.join(fixture.root, 'missing-codex.sock');
+    : path.join('/tmp', `mb-${randomUUID().slice(0, 8)}.sock`);
   await assert.rejects(
     runWithDiagContext({ stateDir: errStateDir, env: diagEnv, comp: 'service', op: 'list_conversations', app: 'codex' }, () =>
       listCodexTools(missingPipe, { timeoutMs: 500 })),
