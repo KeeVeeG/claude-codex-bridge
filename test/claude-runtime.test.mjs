@@ -11,9 +11,10 @@ import { EventEmitter } from 'node:events';
 import { performance } from 'node:perf_hooks';
 import { readProcessStart, stopProcessProbe, testing, verifyClaudeProcess } from '../lib/providers/claude/process.mjs';
 import { listClaudeConversations } from '../lib/providers/claude/history.mjs';
-import { canonicalClaudeSocket, verifiedClaudeSessions } from '../lib/providers/claude/sessions.mjs';
+import { canonicalClaudeSocket, resolveClaudeCaller, sendToClaude, verifiedClaudeSessions } from '../lib/providers/claude/sessions.mjs';
 import { pinnedPowerShellPath } from '../lib/child-env.mjs';
 import { inquire, startCall } from '../lib/call-time.mjs';
+import { currentTraceId, hashRef, readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
 import { mockPipe, nativeFixture } from './native-helpers.mjs';
 
 test('Unix endpoint byte boundaries preserve exact addresses on each supported OS', () => {
@@ -373,4 +374,87 @@ test('Wave 1C: verifiedClaudeSessions probes most-recently-active session groups
   const firstOnlyRes = await verifiedClaudeSessions({ registryDir, probe, firstOnly: true, budgetMs: 2000 });
   assert.deepEqual(probedPids, [highPid]);
   assert.deepEqual(firstOnlyRes.sessions.map(s => s.sessionId), [activeSessionId]);
+});
+
+test('Wave 2B: Claude inbox_write and process_probe spans record failures/retries without leaking tokens, paths, or message text', {
+  skip: !['win32', 'darwin'].includes(process.platform) && 'Native Claude process identity supports Windows and macOS.',
+}, async t => {
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+  const registryDir = path.join(fixture.root, 'sessions');
+  fs.mkdirSync(registryDir, { recursive: true });
+
+  const procStart = process.platform === 'win32' ? '133700000000000000' : 'Thu Oct  8 02:03:04 2026';
+  const pidDomain = process.platform === 'win32' ? `win32:${os.hostname().toLowerCase()}` : 'darwin';
+  const secretToken = 'abcdef0123456789abcdef0123456789';
+  const secretMsg = 'CLAUDE_SECRET_MESSAGE_DO_NOT_LOG_12345';
+  const sessionId = randomUUID();
+  const pipe = await mockPipe(t);
+  await pipe.close();
+
+  fs.writeFileSync(path.join(registryDir, `${process.pid}.json`), JSON.stringify({
+    pid: process.pid,
+    sessionId,
+    entrypoint: 'cli',
+    procStart,
+    pidDomain,
+    messagingSocketPath: pipe.pipePath,
+    cwd: fixture.cwd,
+    name: 'Diag Claude Session',
+  }));
+  const keyHash = createHash('sha256').update(canonicalClaudeSocket(pipe.pipePath)).digest('hex');
+  fs.writeFileSync(path.join(registryDir, `${process.pid}.${keyHash}.key`), JSON.stringify({
+    peerToken: secretToken,
+    [process.platform === 'win32' ? 'procStartFt' : 'procStart']: procStart,
+    pidDomain,
+  }));
+
+  // 1. sendToClaude socket error -> inbox_write span with transport: 'native', target_ref, wrote: false, detail: 'claude_socket_error'
+  let writeTrace;
+  await assert.rejects(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: {}, comp: 'service', op: 'send', app: 'claude' }, () => {
+      writeTrace = currentTraceId();
+      return sendToClaude({ socketPath: pipe.pipePath, token: secretToken, message: secretMsg, sessionId });
+    }),
+    err => err.reason === 'target_unavailable',
+  );
+  const writeEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: writeTrace, limit: 50 });
+  const writeSpan = writeEvents.find(e => e.comp === 'claude' && e.phase === 'inbox_write');
+  assert.ok(writeSpan, `expected claude inbox_write span; got ${JSON.stringify(writeEvents)}`);
+  assert.equal(writeSpan.transport, 'native');
+  assert.equal(writeSpan.target_ref, hashRef('target', sessionId));
+  assert.equal(writeSpan.wrote, false);
+  assert.equal(writeSpan.detail, 'claude_socket_error');
+  assert.equal(typeof writeSpan.err_code, 'string');
+
+  // 2. resolveClaudeCaller process_probe retry + success emits warn process_probe span!
+  let probeCalls = 0;
+  let retryTrace;
+  await runWithDiagContext({ stateDir: fixture.stateDir, env: {}, comp: 'service', op: 'list_deliveries', app: 'claude' }, async () => {
+    retryTrace = currentTraceId();
+    const caller = await resolveClaudeCaller({
+      registryDir,
+      parentPid: process.pid,
+      socketPath: pipe.pipePath,
+      probe: async () => {
+        probeCalls++;
+        if (probeCalls === 1) throw Object.assign(new Error('transient timeout'), { transient: true });
+        return { start: procStart };
+      },
+    });
+    assert.equal(caller.sessionId, sessionId);
+  });
+  const retryEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: retryTrace, limit: 50 });
+  const probeSpan = retryEvents.find(e => e.comp === 'claude' && e.phase === 'process_probe');
+  assert.ok(probeSpan, `expected claude process_probe span on retry; got ${JSON.stringify(retryEvents)}`);
+  assert.equal(probeSpan.attempt, 2);
+  assert.equal(probeSpan.detail, 'process_probe_retried');
+  assert.equal(probeSpan.lvl, 'warn');
+
+  // 3. Zero secrets/paths/tokens leaked into diagnostics!
+  const diagDir = path.join(fixture.stateDir, 'diagnostics');
+  const rawDiag = fs.readdirSync(diagDir).map(n => fs.readFileSync(path.join(diagDir, n), 'utf8')).join('\n');
+  for (const forbidden of [secretToken, secretMsg, pipe.pipePath, sessionId]) {
+    assert.equal(rawDiag.includes(forbidden), false, `Claude diagnostics must never leak ${forbidden}`);
+  }
 });

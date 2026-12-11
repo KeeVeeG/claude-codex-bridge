@@ -3,6 +3,7 @@ import test from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { DaemonUnavailableError, TerminalNotLoadedError, openDaemon, queueTargetRefusal, queueToTerminalThread, readDaemonVersions } from '../lib/providers/codex/daemon.mjs';
 import { codexProvider } from '../lib/providers/codex/index.mjs';
+import { currentTraceId, hashRef, readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
 import { fakeDaemon, fakeQueue } from './codex-daemon-helpers.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -489,4 +490,75 @@ test('Wave 1C: readDaemonVersions honors AbortSignal and codexProvider.doctor fo
     clearTimeout(docTimer);
   }
   assert.ok(Date.now() - tDoc < 2000, `cancelled codexProvider.doctor must abort readDaemonVersions promptly (took ${Date.now() - tDoc}ms)`);
+});
+
+test('Wave 2B: Codex daemon_open, daemon_rpc, and queue cli_exec spans capture structured diagnostics without leaking secrets', async t => {
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+  const secretMessage = 'CODEX_SECRET_QUEUE_BODY_776655';
+  const secretPathStderr = 'C:\\Users\\PrivateUser\\secret\\codex.sock failed to connect: connection refused\n';
+
+  // 1. daemon_open failure captures stderr_class without raw stderr!
+  const down = await fakeDaemon(t, { unreachable: true, unreachableStderr: secretPathStderr });
+  let openTrace;
+  await assert.rejects(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: {}, comp: 'service', op: 'list_conversations', app: 'codex' }, () => {
+      openTrace = currentTraceId();
+      return openDaemon({ ...down.daemon });
+    }),
+    err => err instanceof DaemonUnavailableError,
+  );
+  const openEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: openTrace, limit: 50 });
+  const openSpan = openEvents.find(e => e.comp === 'codex' && e.phase === 'daemon_open');
+  assert.ok(openSpan, `expected codex daemon_open span; got ${JSON.stringify(openEvents)}`);
+  assert.equal(openSpan.transport, 'daemon');
+  assert.equal(openSpan.cli_kind, 'codex');
+  assert.equal(openSpan.ok, false);
+  assert.equal(openSpan.detail, 'daemon_not_running');
+  assert.ok(openSpan.stderr_bytes > 0);
+
+  // 2. daemon_rpc JSON-RPC error captures rpc_code + target_ref!
+  const live = await fakeDaemon(t, { threads: [] });
+  const conn = await openDaemon({ ...live.daemon });
+  t.after(() => conn.close());
+  let rpcTrace;
+  await assert.rejects(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: {}, comp: 'service', op: 'send', app: 'codex' }, () => {
+      rpcTrace = currentTraceId();
+      return conn.request('thread/read', { threadId: QUEUE_TARGET_ID });
+    }),
+    err => err.rpcCode === -32600,
+  );
+  const rpcEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: rpcTrace, limit: 50 });
+  const rpcSpan = rpcEvents.find(e => e.comp === 'codex' && e.phase === 'daemon_rpc');
+  assert.ok(rpcSpan, `expected codex daemon_rpc span; got ${JSON.stringify(rpcEvents)}`);
+  assert.equal(rpcSpan.rpc_code, -32600);
+  assert.equal(rpcSpan.target_ref, hashRef('target', QUEUE_TARGET_ID));
+  assert.equal(rpcSpan.detail, 'daemon_rpc_error');
+
+  // 3. queueToTerminalThread failure captures phase: 'cli_exec', transport: 'queue', cli_kind: 'codex', exit_code, wrote, stderr_class!
+  const failingQueue = await fakeQueue(t, { mode: 'fail' });
+  let queueTrace;
+  await assert.rejects(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: {}, comp: 'service', op: 'send', app: 'codex' }, () => {
+      queueTrace = currentTraceId();
+      return queueToTerminalThread({ threadId: QUEUE_TARGET_ID, text: secretMessage, ...failingQueue.queue });
+    }),
+    err => err.deliveryUnknown === true,
+  );
+  const queueEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: queueTrace, limit: 50 });
+  const queueSpan = queueEvents.find(e => e.comp === 'codex' && e.phase === 'cli_exec');
+  assert.ok(queueSpan, `expected codex queue cli_exec span; got ${JSON.stringify(queueEvents)}`);
+  assert.equal(queueSpan.transport, 'queue');
+  assert.equal(queueSpan.cli_kind, 'codex');
+  assert.equal(queueSpan.wrote, true);
+  assert.equal(queueSpan.target_ref, hashRef('target', QUEUE_TARGET_ID));
+  assert.equal(typeof queueSpan.stderr_class, 'string');
+
+  // 4. Zero secrets or raw stderr leaked on disk!
+  const diagDir = path.join(fixture.stateDir, 'diagnostics');
+  const rawDiag = fs.readdirSync(diagDir).map(n => fs.readFileSync(path.join(diagDir, n), 'utf8')).join('\n');
+  for (const forbidden of [secretMessage, 'PrivateUser', 'codex.sock', QUEUE_TARGET_ID]) {
+    assert.equal(rawDiag.includes(forbidden), false, `Codex diagnostics must never leak ${forbidden}`);
+  }
 });

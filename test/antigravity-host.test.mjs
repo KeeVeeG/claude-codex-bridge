@@ -19,7 +19,8 @@ import {
   sendToAntigravity,
   startAntigravityHostServer,
 } from '../lib/providers/antigravity/host.mjs';
-import { startCall } from '../lib/call-time.mjs';
+import { CallDeadlineError, startCall } from '../lib/call-time.mjs';
+import { currentTraceId, hashRef, readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
 import { runAntigravityHostSidecar } from '../scripts/antigravity-host.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
@@ -1363,4 +1364,352 @@ test('Wave 1B: host /health, probeAntigravityHost direct, warmList abort on /sen
   assert.equal(exitCode, 0);
   assert.match(errText, /no longer reachable/i);
   assert.equal(fs.existsSync(hostFile), false, 'protocol_incompatible liveness failures must shut down & unpublish orphan host');
+});
+
+test('Wave 2B: hung agy send and opaque CLI failure correlate caller (host_request) and ag_host (host_precheck + cli_exec) via X-Bridge-Trace-Id with zero leaks', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = `super-secret-csrf-trace-${crypto.randomUUID()}`;
+  const secretMessage = 'SUPER_SECRET_MESSAGE_BODY_987654321';
+  const secretTitle = 'TOP_SECRET_TITLE_11223344';
+  const secretStderr = 'RAW_STDERR_SECRET_DO_NOT_LOG_778899';
+  const logFile = path.join(fixture.root, 'trace-cli.jsonl');
+  const scenarioFile = path.join(fixture.root, 'trace-scenario.json');
+  const lsHeadersSeen = [];
+
+  const server = http.createServer((req, res) => {
+    lsHeadersSeen.push({ url: req.url, headers: { ...req.headers } });
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      if (req.headers['x-antigravity-csrf-token'] !== csrfToken) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'unauthenticated' }));
+        return;
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          conversation: {
+            conversationId: body.conversationId,
+            annotations: { title: secretTitle, archived: false },
+            state: { runState: 'RUN_STATE_IDLE' },
+          },
+        }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversations: [] }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const lsAddress = `127.0.0.1:${server.address().port}`;
+
+  fs.writeFileSync(scenarioFile, JSON.stringify({ mode: 'sleep', delayMs: 30_000, logFile }));
+  const binary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress,
+    csrfToken,
+    binary,
+    env: { ...process.env, FAKE_ANTIGRAVITY_SCENARIO_FILE: scenarioFile },
+  });
+  t.after(() => host.close());
+
+  const targetId = 'conv-hung-trace-1';
+  const expectedTargetRef = hashRef('target', targetId);
+
+  // 1. Hung agy send timed out via CallDeadlineError -> both caller and ag_host flush correlated spans under default warn level!
+  let hungTrace;
+  const ac = new AbortController();
+  await assert.rejects(
+    runWithDiagContext({
+      stateDir: fixture.stateDir,
+      env: {},
+      comp: 'service',
+      op: 'send',
+      app: 'antigravity',
+    }, async () => {
+      hungTrace = currentTraceId();
+      const pending = sendToAntigravity({
+        stateDir: fixture.stateDir,
+        env: {},
+        conversationId: targetId,
+        title: secretTitle,
+        text: secretMessage,
+        signal: ac.signal,
+      });
+      const waitDeadline = Date.now() + 5_000;
+      while (readJsonl(logFile).length < 1 && Date.now() < waitDeadline) await delay(15);
+      assert.equal(readJsonl(logFile).length, 1, 'fake CLI must have started before deadline abort');
+      ac.abort(new CallDeadlineError());
+      return await pending;
+    }),
+    err => err.deliveryUnknown === true && err.reason === 'deadline',
+  );
+
+  // Give ag_host socket-close abort handler a moment to kill the hung child and flush diagnostics.
+  let hungEvents = [];
+  const flushWait = Date.now() + 5_000;
+  while (Date.now() < flushWait) {
+    hungEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: hungTrace, limit: 100 });
+    const hasCaller = hungEvents.some(e => e.comp === 'antigravity' && e.phase === 'host_request');
+    const hasHostPrecheck = hungEvents.some(e => e.comp === 'ag_host' && e.phase === 'host_precheck');
+    const hasHostCli = hungEvents.some(e => e.comp === 'ag_host' && e.phase === 'cli_exec');
+    if (hasCaller && hasHostPrecheck && hasHostCli) break;
+    await delay(25);
+  }
+
+  assert.match(hungTrace, /^[0-9a-f]{16}$/);
+  const callerHostReq = hungEvents.find(e => e.comp === 'antigravity' && e.phase === 'host_request');
+  const hostPrecheck = hungEvents.find(e => e.comp === 'ag_host' && e.phase === 'host_precheck');
+  const hostCliExec = hungEvents.find(e => e.comp === 'ag_host' && e.phase === 'cli_exec');
+  assert.ok(callerHostReq, `expected caller host_request span; got ${JSON.stringify(hungEvents)}`);
+  assert.ok(hostPrecheck, `expected ag_host host_precheck span; got ${JSON.stringify(hungEvents)}`);
+  assert.ok(hostCliExec, `expected ag_host cli_exec span; got ${JSON.stringify(hungEvents)}`);
+
+  assert.equal(callerHostReq.trace, hungTrace);
+  assert.equal(callerHostReq.transport, 'host');
+  assert.equal(callerHostReq.host_pid, process.pid);
+  assert.equal(callerHostReq.ok, false);
+  assert.equal(callerHostReq.wrote, true);
+  assert.equal(callerHostReq.delivered, 'unknown');
+  assert.equal(callerHostReq.detail, 'host_http_timeout');
+
+  assert.equal(hostPrecheck.trace, hungTrace);
+  assert.equal(hostPrecheck.op, 'host_request');
+  assert.equal(hostPrecheck.ok, true);
+  assert.equal(hostPrecheck.target_ref, expectedTargetRef);
+
+  assert.equal(hostCliExec.trace, hungTrace);
+  assert.equal(hostCliExec.op, 'host_request');
+  assert.equal(hostCliExec.ok, false);
+  assert.equal(hostCliExec.cli_kind, 'agy');
+  assert.equal(hostCliExec.wrote, true);
+  assert.equal(hostCliExec.killed, true);
+  assert.equal(hostCliExec.target_ref, expectedTargetRef);
+  assert.equal(hostCliExec.delivered, 'unknown');
+
+  // 2. Opaque non-zero CLI failure (delivery_unconfirmed) also correlates caller & ag_host with stderr_class and zero raw stderr!
+  fs.writeFileSync(scenarioFile, JSON.stringify({
+    mode: 'opaque_error',
+    exitCode: 7,
+    stderr: secretStderr,
+    logFile,
+  }));
+  let opaqueTrace;
+  await assert.rejects(
+    runWithDiagContext({
+      stateDir: fixture.stateDir,
+      env: {},
+      comp: 'service',
+      op: 'send',
+      app: 'antigravity',
+    }, () => {
+      opaqueTrace = currentTraceId();
+      return sendToAntigravity({
+        stateDir: fixture.stateDir,
+        env: {},
+        conversationId: targetId,
+        title: secretTitle,
+        text: secretMessage,
+      });
+    }),
+    err => err.reason === 'delivery_unconfirmed' && err.deliveryUnknown === true,
+  );
+
+  const opaqueEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: opaqueTrace, limit: 100 });
+  const opaqueCaller = opaqueEvents.find(e => e.comp === 'antigravity' && e.phase === 'host_request');
+  const opaquePrecheck = opaqueEvents.find(e => e.comp === 'ag_host' && e.phase === 'host_precheck');
+  const opaqueCli = opaqueEvents.find(e => e.comp === 'ag_host' && e.phase === 'cli_exec');
+  assert.ok(opaqueCaller && opaquePrecheck && opaqueCli, `expected correlated opaque failure spans; got ${JSON.stringify(opaqueEvents)}`);
+  assert.equal(opaqueCaller.http_status, 500);
+  assert.equal(opaqueCaller.reason, 'delivery_unconfirmed');
+  assert.equal(opaqueCaller.wrote, true);
+  assert.equal(opaqueCli.exit_code, 7);
+  assert.equal(opaqueCli.stderr_class, 'other');
+  assert.equal(opaqueCli.detail, 'cli_nonzero_exit');
+  assert.ok(opaqueCli.stderr_bytes >= Buffer.byteLength(secretStderr, 'utf8'));
+
+  // 3. Verify X-Bridge-Trace-Id was NEVER sent to the external Antigravity LS!
+  assert.ok(lsHeadersSeen.length >= 2);
+  for (const seen of lsHeadersSeen) {
+    assert.equal(Object.hasOwn(seen.headers, 'x-bridge-trace-id'), false, `X-Bridge-Trace-Id must NEVER be sent to external LS (${seen.url})`);
+  }
+
+  // 4. Verify ZERO secrets, message text, titles, raw stderr, or local paths appear in diagnostic JSONL files on disk!
+  const diagDir = path.join(fixture.stateDir, 'diagnostics');
+  const rawDiagText = fs.readdirSync(diagDir)
+    .map(name => fs.readFileSync(path.join(diagDir, name), 'utf8'))
+    .join('\n');
+  for (const forbidden of [csrfToken, secretMessage, secretTitle, secretStderr, lsAddress, targetId]) {
+    assert.equal(rawDiagText.includes(forbidden), false, `diagnostic logs must NEVER leak ${forbidden}`);
+  }
+});
+
+test('Wave 2B: slow/timed-out ListConversations correlates caller and ag_host spans, and sidecar pins MULTI_AGENT_BRIDGE_LOG with silent healthy liveness ticks', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = `csrf-list-timeout-${crypto.randomUUID()}`;
+  const lsHeadersSeen = [];
+  const timers = new Set();
+
+  let failHealth = false;
+  const server = http.createServer((req, res) => {
+    lsHeadersSeen.push({ url: req.url, headers: { ...req.headers } });
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      if (failHealth) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'unauthenticated' }));
+        return;
+      }
+      if (req.url === '/product.v1.ConversationService/ListConversations') {
+        // Hold ListConversations open longer than the caller/host budget so connectRpc times out.
+        const timer = setTimeout(() => {
+          if (!res.destroyed && !res.writableEnded) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ conversations: [] }));
+          }
+        }, 30_000);
+        timer.unref?.();
+        timers.add(timer);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversations: [] }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    for (const timer of timers) clearTimeout(timer);
+    return new Promise(resolve => server.close(resolve));
+  });
+  const lsAddress = `127.0.0.1:${server.address().port}`;
+
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress,
+    csrfToken,
+    binary: { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] },
+    env: {},
+  });
+  t.after(() => host.close());
+
+  // 1. Timed-out ListConversations correlates caller host_request + ag_host ls_rpc + ag_host finish!
+  let listTrace;
+  const call = startCall({ deadlineMs: 2_200 });
+  t.after(() => call.dispose());
+  await assert.rejects(
+    runWithDiagContext({
+      stateDir: fixture.stateDir,
+      env: {},
+      comp: 'service',
+      op: 'list_conversations',
+      app: 'antigravity',
+    }, () => {
+      listTrace = currentTraceId();
+      return listAntigravityConversations({
+        stateDir: fixture.stateDir,
+        env: {},
+        limit: 10,
+        signal: call.signal,
+      });
+    }),
+    err => err.reason === 'route_unverified',
+  );
+
+  const listEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: listTrace, limit: 100 });
+  const callerReq = listEvents.find(e => e.comp === 'antigravity' && e.phase === 'host_request');
+  const hostLsRpc = listEvents.find(e => e.comp === 'antigravity' && e.op === 'host_request' && e.phase === 'ls_rpc');
+  const hostFinish = listEvents.find(e => e.comp === 'ag_host' && e.op === 'host_request' && e.phase === 'finish');
+  assert.ok(callerReq, `expected caller host_request span; got ${JSON.stringify(listEvents)}`);
+  assert.ok(hostLsRpc, `expected ag_host ls_rpc span; got ${JSON.stringify(listEvents)}`);
+  assert.ok(hostFinish, `expected ag_host finish event; got ${JSON.stringify(listEvents)}`);
+
+  assert.equal(callerReq.trace, listTrace);
+  assert.equal(callerReq.http_status, 503);
+  assert.equal(callerReq.reason, 'route_unverified');
+  assert.equal(hostLsRpc.trace, listTrace);
+  assert.equal(hostLsRpc.detail, 'ls_rpc_timeout');
+  assert.equal(hostLsRpc.ok, false);
+  assert.equal(hostFinish.trace, listTrace);
+  assert.equal(hostFinish.reason, 'route_unverified');
+  assert.equal(hostFinish.counts?.coalesced, false);
+  assert.equal(hostFinish.counts?.waiters, 1);
+
+  for (const seen of lsHeadersSeen) {
+    assert.equal(Object.hasOwn(seen.headers, 'x-bridge-trace-id'), false, 'X-Bridge-Trace-Id must NEVER be sent to external LS');
+  }
+  await host.close();
+
+  // 2. Sidecar pins valid MULTI_AGENT_BRIDGE_LOG from staged config, writes 0 events on healthy liveness ticks,
+  //    and emits host_start / host_liveness (on failure only) / host_stop cleanly.
+  const sidecarFixture = await nativeFixture(t);
+  const configDir = path.join(sidecarFixture.root, 'staged');
+  fs.mkdirSync(configDir, { recursive: true });
+  const configPath = path.join(configDir, 'mcp-source.json');
+  fs.writeFileSync(configPath, JSON.stringify({
+    mcpServers: {
+      'multi-agent-bridge': {
+        env: {
+          MULTI_AGENT_BRIDGE_STATE_DIR: sidecarFixture.stateDir,
+          MULTI_AGENT_BRIDGE_LOG: 'info',
+        },
+      },
+    },
+  }));
+
+  let healthChecks = 0;
+  const healthyLs = http.createServer((req, res) => {
+    healthChecks++;
+    if (failHealth) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 'unauthenticated' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ conversations: [] }));
+  });
+  await new Promise(resolve => healthyLs.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => healthyLs.close(resolve)));
+  const healthyAddr = `127.0.0.1:${healthyLs.address().port}`;
+
+  const sidecarDone = runAntigravityHostSidecar({
+    env: {
+      ANTIGRAVITY_LS_ADDRESS: healthyAddr,
+      ANTIGRAVITY_CSRF_TOKEN: 'csrf-sidecar-diag',
+    },
+    argv: [],
+    stdin: new PassThrough(),
+    stderr: new PassThrough(),
+    configUrl: new URL(`file:///${configPath.replace(/\\/g, '/')}`),
+    livenessIntervalMs: 35,
+    livenessTimeoutMs: 500,
+    livenessFailureLimit: 2,
+  });
+
+  const hostFile = path.join(sidecarFixture.stateDir, 'antigravity-host.json');
+  const startWait = Date.now() + 5_000;
+  while ((!fs.existsSync(hostFile) || healthChecks < 3) && Date.now() < startWait) await delay(20);
+  assert.ok(healthChecks >= 3, 'healthy liveness ticks should have run');
+
+  // Verify pinned MULTI_AGENT_BRIDGE_LOG='info' recorded host_start (started) and ZERO host_liveness events while healthy!
+  const whileHealthy = readDiagnosticEvents({ stateDir: sidecarFixture.stateDir, limit: 100 });
+  assert.ok(whileHealthy.some(e => e.comp === 'ag_host' && e.op === 'host_start' && e.ok === true && e.detail === 'started'));
+  assert.equal(whileHealthy.some(e => e.op === 'host_liveness'), false, 'healthy liveness ticks must emit 0 events');
+
+  // Now fail LS health -> 2 consecutive failures emit host_liveness + host_stop (ls_unreachable).
+  failHealth = true;
+  assert.equal(await sidecarDone, 0);
+
+  const afterStop = readDiagnosticEvents({ stateDir: sidecarFixture.stateDir, limit: 100 });
+  const livenessEvents = afterStop.filter(e => e.comp === 'ag_host' && e.op === 'host_liveness');
+  assert.equal(livenessEvents.length, 2);
+  assert.equal(livenessEvents[0].ok, false);
+  assert.equal(livenessEvents[0].reason, 'access_denied');
+  assert.equal(livenessEvents[0].counts?.consecutive_failures, 1);
+  assert.equal(livenessEvents[1].counts?.consecutive_failures, 2);
+  assert.ok(afterStop.some(e => e.comp === 'ag_host' && e.op === 'host_stop' && e.ok === true && e.detail === 'ls_unreachable'));
 });

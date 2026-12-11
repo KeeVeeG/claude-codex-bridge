@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import test from 'node:test';
+import { currentTraceId, hashRef, readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
 import {
   deterministicPromptId,
   getOpenCodeSession,
@@ -8,6 +11,7 @@ import {
   sendOpenCodePrompt,
 } from '../lib/providers/opencode/client.mjs';
 import { basicAuthHeader } from '../lib/providers/opencode/service.mjs';
+import { nativeFixture } from './native-helpers.mjs';
 
 async function startOpenCodeStub(t, handler) {
   const sockets = new Set();
@@ -464,5 +468,133 @@ test('Wave 1C: sendOpenCodePrompt classifies pre-connect ECONNREFUSED as route_u
       err => err.reason === expectedReason && err.deliveryUnknown === false,
       `${label} must map to ${expectedReason} with deliveryUnknown=false`,
     );
+  }
+});
+
+test('Wave 2B: OpenCode diagnostic spans record http_req, service_discover, target_ref, conflict details, and leak zero secrets', async t => {
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+  const secretPassword = 'OPENCODE_DIAG_SECRET_PASSWORD_99';
+  const secretPrompt = 'OPENCODE_DIAG_SECRET_PROMPT_BODY_42';
+  let mode = '409_busy';
+  const stub = await startOpenCodeStub(t, (req, res) => {
+    if (req.url === '/api/info') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ version: mode === 'mismatch' ? '9.9.9' : '2.5.0', pid: process.pid }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/api/session/ses_diag_1/prompt') {
+      if (mode === '409_busy') {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 'session_busy', message: 'Busy' } }));
+        return;
+      }
+      if (mode === '409_archived') {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 'session_archived', message: 'Archived' } }));
+        return;
+      }
+      if (mode === '409_id') {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 'message_conflict', message: 'Conflict' } }));
+        return;
+      }
+      if (mode === 'missing_queue_id') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (mode === 'redirect') {
+        res.writeHead(302, { Location: 'http://127.0.0.1:1/other' });
+        res.end();
+        return;
+      }
+    }
+    res.writeHead(404).end();
+  });
+
+  const opencode = { url: stub.url, password: secretPassword, version: '2.5.0', pid: process.pid };
+  const expectedRef = hashRef('target', 'ses_diag_1');
+
+  const cases = [
+    ['409_busy', 'opencode_conflict_busy', 'target_busy'],
+    ['409_archived', 'opencode_conflict_archived', 'target_unavailable'],
+    ['409_id', 'opencode_conflict_id', 'id_conflict'],
+    ['missing_queue_id', 'opencode_missing_queue_id', 'delivery_unconfirmed'],
+  ];
+
+  for (const [nextMode, expectedDetail, expectedReason] of cases) {
+    mode = nextMode;
+    let trace;
+    await assert.rejects(
+      runWithDiagContext({
+        stateDir: fixture.stateDir,
+        env: {},
+        comp: 'service',
+        op: 'send',
+        app: 'opencode',
+      }, () => {
+        trace = currentTraceId();
+        return sendOpenCodePrompt({
+          sessionId: 'ses_diag_1',
+          messageId: `msg-diag-${nextMode}`,
+          text: secretPrompt,
+          opencode,
+        });
+      }),
+      err => err.reason === expectedReason,
+    );
+    const events = readDiagnosticEvents({ stateDir: fixture.stateDir, trace, limit: 50 });
+    const finish = events.find(e => e.phase === 'finish');
+    const httpReq = events.find(e => e.comp === 'opencode' && e.phase === 'http_req' && e.wrote === true);
+    assert.ok(finish && httpReq, `expected finish + http_req spans for ${nextMode}; got ${JSON.stringify(events)}`);
+    assert.equal(finish.target_ref, expectedRef);
+    assert.equal(finish.detail, expectedDetail);
+    assert.equal(httpReq.transport, 'http');
+  }
+
+  // Redirect refusal -> opencode_redirect
+  mode = 'redirect';
+  let redirectTrace;
+  await assert.rejects(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: {}, comp: 'service', op: 'send', app: 'opencode' }, () => {
+      redirectTrace = currentTraceId();
+      return sendOpenCodePrompt({ sessionId: 'ses_diag_1', messageId: 'msg-redir', text: secretPrompt, opencode });
+    }),
+    err => err.reason === 'route_unverified' && err.deliveryUnknown === false,
+  );
+  const redirEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: redirectTrace, limit: 50 });
+  assert.ok(redirEvents.some(e => e.comp === 'opencode' && e.phase === 'http_req' && e.detail === 'opencode_redirect'));
+
+  // Info version mismatch -> service_discover detail: opencode_info_mismatch
+  mode = 'mismatch';
+  let mismatchTrace;
+  await assert.rejects(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: {}, comp: 'service', op: 'list_conversations', app: 'opencode' }, () => {
+      mismatchTrace = currentTraceId();
+      return listOpenCodeSessions({ opencode });
+    }),
+    err => err.reason === 'route_unverified',
+  );
+  const mismatchEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: mismatchTrace, limit: 50 });
+  assert.ok(mismatchEvents.some(e => e.comp === 'opencode' && e.phase === 'service_discover' && e.detail === 'opencode_info_mismatch'));
+
+  // Missing service -> service_discover detail: opencode_service_missing
+  let missingTrace;
+  await assert.rejects(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: {}, comp: 'service', op: 'list_conversations', app: 'opencode' }, () => {
+      missingTrace = currentTraceId();
+      return listOpenCodeSessions({ opencode: { stateDir: path.join(fixture.root, 'no-opencode') } });
+    }),
+    err => err.reason === 'route_unavailable',
+  );
+  const missingEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: missingTrace, limit: 50 });
+  assert.ok(missingEvents.some(e => e.comp === 'opencode' && e.phase === 'service_discover' && e.detail === 'opencode_service_missing'));
+
+  // Zero secret leaks on disk!
+  const diagDir = path.join(fixture.stateDir, 'diagnostics');
+  const rawDiag = fs.readdirSync(diagDir).map(n => fs.readFileSync(path.join(diagDir, n), 'utf8')).join('\n');
+  for (const forbidden of [secretPassword, secretPrompt, stub.url, 'ses_diag_1']) {
+    assert.equal(rawDiag.includes(forbidden), false, `OpenCode diagnostics must never leak ${forbidden}`);
   }
 });
