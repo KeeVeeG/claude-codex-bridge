@@ -14,7 +14,7 @@ export const COMMON_RUNTIME_FILES = [
   '.codex-plugin/plugin.json', '.claude-plugin/plugin.json',
   'hooks/antigravity-caller.mjs', 'hooks/hooks.json', 'hooks/receive.js',
   'lib/bridge-history.mjs', 'lib/bridge-service.mjs', 'lib/call-store.mjs', 'lib/call-time.mjs',
-  'lib/child-env.mjs', 'lib/delivery.mjs', 'lib/entry-point.mjs', 'lib/history-ledger-reader.mjs',
+  'lib/child-env.mjs', 'lib/delivery.mjs', 'lib/diagnostics.mjs', 'lib/entry-point.mjs', 'lib/history-ledger-reader.mjs',
   'lib/ledger-worker.mjs', 'lib/legacy-environment.mjs', 'lib/local-socket.mjs', 'lib/manual-ledger.mjs',
   'lib/manual-service.mjs', 'lib/node-debug.mjs', 'lib/outcome.mjs', 'lib/peer-framing.mjs',
   'lib/provider-ids.mjs',
@@ -29,7 +29,7 @@ export const COMMON_RUNTIME_FILES = [
   'lib/providers/codex/ssh.mjs', 'lib/providers/codex/ws-jsonrpc.mjs',
   'lib/providers/opencode/binary.mjs', 'lib/providers/opencode/caller.mjs',
   'lib/providers/opencode/client.mjs', 'lib/providers/opencode/index.mjs', 'lib/providers/opencode/service.mjs',
-  'scripts/antigravity-host.mjs', 'scripts/install.mjs', 'scripts/manifests.mjs', 'scripts/mcp.mjs',
+  'scripts/antigravity-host.mjs', 'scripts/diagnostics.mjs', 'scripts/install.mjs', 'scripts/manifests.mjs', 'scripts/mcp.mjs',
   'skills/bridge/SKILL.md', 'ui/bridge.html',
   'package.json', 'README.md', 'LICENSE', 'SECURITY.md', 'docs/PRIVACY.md', 'docs/PUBLISHING.md', 'docs/REFERENCE.md', 'docs/TERMS.md',
   'assets/bridge.svg', 'assets/bridge-dark.svg',
@@ -54,6 +54,7 @@ export const LOCAL_CONFIG_ENV_VARS = [
   'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE',
   'MULTI_AGENT_BRIDGE_OPENCODE_USERNAME',
   'MULTI_AGENT_BRIDGE_OPENCODE_BIN',
+  'MULTI_AGENT_BRIDGE_LOG',
 ];
 const PINNED_CONFIG_ENV_VARS = ['MULTI_AGENT_BRIDGE_INSTALL_ROOT', 'MULTI_AGENT_BRIDGE_CLIENT'];
 export const LEGACY_CODEX_ENV_VARS = [
@@ -70,6 +71,7 @@ export const CODEX_CONTEXT_ENV_VARS = [
   'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST',
   'MULTI_AGENT_BRIDGE_OPENCODE_URL', 'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE',
   'MULTI_AGENT_BRIDGE_OPENCODE_USERNAME', 'MULTI_AGENT_BRIDGE_OPENCODE_BIN',
+  'MULTI_AGENT_BRIDGE_LOG',
   ...LEGACY_CODEX_ENV_VARS,
 ];
 export const CLAUDE_CONTEXT_ENV_VARS = ['CLAUDE_CODE_MESSAGING_SOCKET', ...LOCAL_CONFIG_ENV_VARS];
@@ -300,7 +302,7 @@ export function antigravitySidecarConfig({ installRoot } = {}) {
   return {
     command: 'node',
     args: [`${posixInstallRoot}/scripts/antigravity-host.mjs`],
-    restart_policy: 'always',
+    restart_policy: 'on-failure',
     display_name: 'Multi-Agent Bridge Host',
     description: 'Keeps a local authenticated loopback host proxy running so Claude Code, Codex, and OpenCode can list and message live Antigravity conversations.',
   };

@@ -9,6 +9,9 @@ import { fileURLToPath } from 'node:url';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { runMcpServer, TOOLS } from '../scripts/mcp.mjs';
+import { executeBridgeTool } from '../lib/bridge-service.mjs';
+import { diagEvent, readDiagnosticEvents, resetDiagnosticsCache } from '../lib/diagnostics.mjs';
+import { hashAntigravityArgs, recordAntigravityCaller } from '../lib/providers/antigravity/caller.mjs';
 import { createSession, getSession, readSession, updateSession, recordMessage, finishMessage } from '../lib/store.mjs';
 import { nativeFixture, mockPipe, encodeFrame, messageTool } from './native-helpers.mjs';
 import { WRITE_RESERVE_MS } from '../lib/call-time.mjs';
@@ -36,7 +39,7 @@ function startMcp(t, env = {}, { parentProxy = false, server = serverPath } = {}
     XDG_STATE_HOME: path.join(temp, 'xdg-state'), OPENCODE_CONFIG_DIR: path.join(temp, 'opencode') };
   for (const name of ['CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_APP_TOOLS_PIPE_PATH', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN',
     'MULTI_AGENT_BRIDGE_SSH_HOST', 'MULTI_AGENT_BRIDGE_CODEX_BIN',
-    'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST', 'MULTI_AGENT_BRIDGE_CLIENT', 'MULTI_AGENT_BRIDGE_INSTALL_ROOT',
+    'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST', 'MULTI_AGENT_BRIDGE_CLIENT', 'MULTI_AGENT_BRIDGE_INSTALL_ROOT', 'MULTI_AGENT_BRIDGE_LOG',
     'MULTI_AGENT_BRIDGE_OPENCODE_URL', 'MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD', 'MULTI_AGENT_BRIDGE_OPENCODE_USERNAME',
     'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE', 'MULTI_AGENT_BRIDGE_OPENCODE_BIN',
     'OPENCODE_SERVER_PASSWORD',
@@ -1282,4 +1285,206 @@ test('unified panel MCP schemas derive peer apps from provider registry, accept 
     assert.equal((await callTool(client, name, { ...base, app: 'codex', session_id: id })).result.isError, true, `${name} must reject non-peer app`);
   }
   assert.equal(calls.length, 19);
+});
+
+test('queued Antigravity send preserves receivedAt across MCP send queue delay past 30s TOOL_ARGS_TTL_MS', async t => {
+  const fixture = await nativeFixture(t);
+  const baseNow = Date.now();
+  let fakeNow = baseNow;
+  t.mock.method(Date, 'now', () => fakeNow);
+
+  const ocDelivered = [];
+  const mockOpencode = {
+    async get({ sessionId }) {
+      return { session: { id: sessionId, title: 'OC Target', directory: fixture.cwd, status: 'idle' }, isChild: false, isArchived: false };
+    },
+    async send({ sessionId, id, text }) {
+      ocDelivered.push({ sessionId, id, text });
+      return { status: 'queued', queue_id: id, acknowledged: true };
+    },
+  };
+
+  let releaseFirst;
+  let firstStarted;
+  const firstEntered = new Promise(resolve => { firstStarted = resolve; });
+  const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+  const observedReceivedAt = [];
+
+  const env = {
+    MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+    MULTI_AGENT_BRIDGE_CLIENT: 'antigravity',
+    MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude'),
+  };
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const waiting = new Map();
+  let buffer = '';
+  output.setEncoding('utf8');
+  output.on('data', chunk => {
+    buffer += chunk;
+    for (;;) {
+      const nl = buffer.indexOf('\n');
+      if (nl < 0) break;
+      const msg = JSON.parse(buffer.slice(0, nl));
+      buffer = buffer.slice(nl + 1);
+      waiting.get(msg.id)?.(msg);
+    }
+  });
+  let nextId = 1;
+  const write = msg => input.write(`${JSON.stringify({ jsonrpc: '2.0', ...msg })}\n`);
+  const rpc = (method, params = {}) => {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { waiting.delete(id); reject(new Error(`No response for ${id}`)); }, 5000);
+      waiting.set(id, value => { clearTimeout(timer); waiting.delete(id); resolve(value); });
+      write({ id, method, params });
+    });
+  };
+
+  const done = runMcpServer({
+    input,
+    output,
+    env,
+    async executor(name, args, context) {
+      observedReceivedAt.push({ name, messageId: args.message_id, receivedAt: context.receivedAt });
+      if (args.message_id === 'ag-first-send') {
+        firstStarted();
+        await firstGate;
+        return {
+          delivery: {
+            message_id: args.message_id,
+            from: { app: 'antigravity', id: 'ag-queued-caller' },
+            to: { app: 'opencode', id: args.target_id },
+            message: args.message,
+            created_at: fakeNow,
+            status: 'submitted',
+          },
+          summary: 'Done',
+        };
+      }
+      return executeBridgeTool(name, args, { ...context, stateDir: fixture.stateDir, opencode: mockOpencode });
+    },
+  });
+  t.after(async () => {
+    input.end();
+    const timer = setTimeout(() => input.emit('error', new Error('Test teardown')), 2000);
+    await done;
+    clearTimeout(timer);
+  });
+
+  const init = await rpc('initialize', {
+    protocolVersion: '2025-11-25',
+    capabilities: {},
+    clientInfo: { name: 'antigravity-client', version: '1.0.0' },
+  });
+  assert.equal(init.error, undefined);
+  write({ method: 'notifications/initialized', params: {} });
+
+  // 1. Start first send that occupies the MCP send queue.
+  const send1Promise = rpc('tools/call', {
+    name: 'send',
+    arguments: { app: 'opencode', target_id: 'ses_oc_target', message: 'First blocking send', message_id: 'ag-first-send' },
+  });
+  await firstEntered;
+
+  // 2. Record a PreToolUse hook entry for send #2, then enqueue send #2 at MCP receipt (age 500ms <= 30s).
+  const send2Args = { app: 'opencode', target_id: 'ses_oc_target', message: 'Queued second send', message_id: 'ag-second-send' };
+  fakeNow = baseNow + 500;
+  recordAntigravityCaller({
+    stateDir: fixture.stateDir,
+    conversationId: 'ag-queued-caller',
+    toolName: 'send',
+    argsHash: hashAntigravityArgs(send2Args),
+    event: 'PreToolUse',
+    now: fakeNow,
+  });
+  fakeNow = baseNow + 1000;
+  const send2Promise = rpc('tools/call', { name: 'send', arguments: send2Args });
+  // Give stdin readable tick to receive & queue send #2 while fakeNow === baseNow + 1000.
+  await new Promise(resolve => setImmediate(resolve));
+
+  // 3. Advance wall clock by 36s (> 30s TOOL_ARGS_TTL_MS, < 60s CALLER_TTL_MS), then release send #1.
+  fakeNow = baseNow + 36_000;
+  releaseFirst();
+
+  const [res1, res2] = await Promise.all([send1Promise, send2Promise]);
+  assert.notEqual(res1.result?.isError, true, JSON.stringify(res1));
+  assert.notEqual(res2.result?.isError, true, `queued send should succeed via receivedAt: ${JSON.stringify(res2)}`);
+  assert.equal(observedReceivedAt.find(e => e.messageId === 'ag-second-send')?.receivedAt, baseNow + 1000);
+  assert.equal(ocDelivered.length, 1);
+  assert.equal(ocDelivered[0].sessionId, 'ses_oc_target');
+
+  // 4. Control check: without receivedAt, an equally aged (>30s) PreToolUse entry fails with caller_unverified.
+  const controlArgs = { app: 'opencode', target_id: 'ses_oc_target', message: 'Stale without receivedAt', message_id: 'ag-stale-control' };
+  recordAntigravityCaller({
+    stateDir: fixture.stateDir,
+    conversationId: 'ag-queued-caller',
+    toolName: 'send',
+    argsHash: hashAntigravityArgs(controlArgs),
+    event: 'PreToolUse',
+    now: baseNow + 500,
+  });
+  await assert.rejects(
+    executeBridgeTool('send', controlArgs, { stateDir: fixture.stateDir, env, antigravityClient: true, opencode: mockOpencode }),
+    { reason: 'caller_unverified' },
+  );
+});
+
+test('bridge_doctor outputSchema exposes optional strict recent_diagnostics and MCP logs initialize at info level', async t => {
+  const fixture = await nativeFixture(t);
+  t.after(() => resetDiagnosticsCache());
+  fs.mkdirSync(fixture.stateDir, { recursive: true });
+
+  const doctorTool = TOOLS.find(item => item.name === 'bridge_doctor');
+  assert.equal(doctorTool.outputSchema.required.includes('recent_diagnostics'), false, 'recent_diagnostics must remain optional');
+  const recentSchema = doctorTool.outputSchema.properties.recent_diagnostics;
+  assert.equal(recentSchema.type, 'array');
+  assert.equal(recentSchema.items.additionalProperties, false);
+  assert.equal(recentSchema.items.properties.counts.additionalProperties, false);
+  for (const stripped of ['pid', 'host_pid', 'target_ref', 'msg_ref', 'v']) {
+    assert.equal(Object.hasOwn(recentSchema.items.properties, stripped), false, `schema must not expose stripped field ${stripped}`);
+  }
+
+  const client = startMcp(t, { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir, MULTI_AGENT_BRIDGE_LOG: 'info' });
+  await initialize(client);
+
+  // initialize event recorded at info level
+  const initEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, op: 'initialize' });
+  assert.equal(initEvents.length >= 1, true, 'expected initialize event at info level');
+  assert.equal(initEvents[0].comp, 'mcp');
+  assert.equal(initEvents[0].lvl, 'info');
+
+  // Clean state: bridge_doctor omits recent_diagnostics and still validates against outputSchema
+  const cleanDoctor = toolValue(await callTool(client, 'bridge_doctor'));
+  assert.equal(Object.hasOwn(cleanDoctor, 'recent_diagnostics'), false);
+
+  // Write a failed non-doctor event: bridge_doctor includes redacted recent_diagnostics matching strict outputSchema
+  diagEvent({
+    comp: 'service',
+    lvl: 'error',
+    op: 'send',
+    phase: 'dispatch',
+    app: 'antigravity',
+    from: 'codex',
+    ok: false,
+    ms: 1200,
+    reason: 'route_unavailable',
+    delivered: false,
+    retry: 'after_fix',
+    target_ref: 'abcdef012345',
+    msg_ref: 'fedcba987654',
+    host_pid: 4321,
+    counts: { returned: 0, issues: 1, partial: false },
+  }, { stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' } });
+
+  const afterFailure = toolValue(await callTool(client, 'bridge_doctor'));
+  assert.equal(Array.isArray(afterFailure.recent_diagnostics), true);
+  assert.equal(afterFailure.recent_diagnostics.length, 1);
+  assert.equal(afterFailure.recent_diagnostics[0].op, 'send');
+  assert.equal(afterFailure.recent_diagnostics[0].reason, 'route_unavailable');
+  for (const stripped of ['pid', 'host_pid', 'target_ref', 'msg_ref', 'v']) {
+    assert.equal(Object.hasOwn(afterFailure.recent_diagnostics[0], stripped), false);
+  }
 });

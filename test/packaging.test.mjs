@@ -172,17 +172,17 @@ test('release ZIPs contain exactly the native or portable allowlist and reproduc
     assert.deepEqual(fs.readFileSync(first.archives[index]), fs.readFileSync(second.archives[index]));
   }
   const native = unzipStored(fs.readFileSync(first.archives[0]));
-  assert.equal(first.entries, 69);
-  assert.equal(NATIVE_RUNTIME_FILES.length, 69);
+  assert.equal(first.entries, 71);
+  assert.equal(NATIVE_RUNTIME_FILES.length, 71);
   assert.deepEqual([...native.keys()].sort(), [...NATIVE_RUNTIME_FILES].sort());
-  for (const agFile of ['docs/REFERENCE.md', 'hooks/antigravity-caller.mjs', 'lib/child-env.mjs', 'lib/node-debug.mjs',
+  for (const agFile of ['docs/REFERENCE.md', 'hooks/antigravity-caller.mjs', 'lib/child-env.mjs', 'lib/diagnostics.mjs', 'lib/node-debug.mjs',
     'lib/peer-framing.mjs', 'lib/provider-ids.mjs', 'lib/providers/index.mjs',
     'lib/providers/antigravity/binary.mjs', 'lib/providers/antigravity/caller.mjs',
     'lib/providers/antigravity/client.mjs', 'lib/providers/antigravity/host.mjs',
     'lib/providers/antigravity/index.mjs', 'lib/providers/claude/index.mjs', 'lib/providers/codex/index.mjs',
     'lib/providers/opencode/binary.mjs', 'lib/providers/opencode/caller.mjs',
     'lib/providers/opencode/client.mjs', 'lib/providers/opencode/index.mjs', 'lib/providers/opencode/service.mjs',
-    'scripts/antigravity-host.mjs']) {
+    'scripts/antigravity-host.mjs', 'scripts/diagnostics.mjs']) {
     assert.ok(native.has(agFile), `native archive must include ${agFile}`);
   }
   assert.equal(native.has('plugin.json'), false);
@@ -228,13 +228,14 @@ test('Claude MCP is plugin-only and forwards nonsecret context with supported en
     'MULTI_AGENT_BRIDGE_STATE_DIR', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST',
     'MULTI_AGENT_BRIDGE_OPENCODE_URL', 'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE',
     'MULTI_AGENT_BRIDGE_OPENCODE_USERNAME', 'MULTI_AGENT_BRIDGE_OPENCODE_BIN',
+    'MULTI_AGENT_BRIDGE_LOG',
     'CLAUDE_CODE_MESSAGING_SOCKET']) {
     assert.equal(claude.env[name], '${' + name + ':-}');
   }
   assert.doesNotMatch(JSON.stringify(claude), /TOKEN|PASSWORD|API_KEY/);
   const codexVars = files['.codex-plugin/plugin.json'].mcpServers[PLUGIN_NAME].env_vars;
   for (const name of ['MULTI_AGENT_BRIDGE_OPENCODE_URL', 'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE',
-    'MULTI_AGENT_BRIDGE_OPENCODE_USERNAME', 'MULTI_AGENT_BRIDGE_OPENCODE_BIN']) {
+    'MULTI_AGENT_BRIDGE_OPENCODE_USERNAME', 'MULTI_AGENT_BRIDGE_OPENCODE_BIN', 'MULTI_AGENT_BRIDGE_LOG']) {
     assert.ok(codexVars.includes(name), `Codex env_vars must include ${name}`);
   }
   assert.doesNotMatch(JSON.stringify(codexVars), /TOKEN|PASSWORD|API_KEY/);

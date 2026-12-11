@@ -168,7 +168,7 @@ test('antigravityPluginFiles and antigravitySidecarConfig produce exact Antigrav
   });
   assert.equal(winSidecar.command, 'node');
   assert.deepEqual(winSidecar.args, ['C:/Users/Alice/.gemini/config/plugins/multi-agent-bridge/scripts/antigravity-host.mjs']);
-  assert.equal(winSidecar.restart_policy, 'always');
+  assert.equal(winSidecar.restart_policy, 'on-failure');
   assert.equal(winSidecar.display_name, 'Multi-Agent Bridge Host');
   assert.equal(winSidecar.args[0].includes('\\'), false);
 
@@ -213,7 +213,9 @@ test('install.mjs --antigravity installs plugin & sidecar without touching confi
     'mcp_config.json',
     'hooks.json',
     'hooks/antigravity-caller.mjs',
+    'lib/diagnostics.mjs',
     'scripts/antigravity-host.mjs',
+    'scripts/diagnostics.mjs',
     'scripts/mcp.mjs',
     'config/mcp-source.json',
     'assets/bridge.svg',

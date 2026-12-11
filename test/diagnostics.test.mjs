@@ -3,8 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
+import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
+import { diagEvent, readDiagnosticEvents, resetDiagnosticsCache, runWithDiagContext } from '../lib/diagnostics.mjs';
+import { withStateLockAsync } from '../lib/state-lock.mjs';
+import { runAntigravityCallerHook } from '../hooks/antigravity-caller.mjs';
 import { canonicalClaudeSocket, resolveClaudeCaller, resolveClaudeSession, sendToClaude, probeClaudeInbox } from '../lib/providers/claude/sessions.mjs';
 import { listCodexTools, sendToCodex } from '../lib/providers/codex/desktop.mjs';
 import { getMessages, getSession } from '../lib/store.mjs';
@@ -580,4 +584,295 @@ test('CA04: a Desktop without host-pinned sends can still return local discovery
   assert.deepEqual(result.conversations.map(row => row.id), ['local-id']);
   assert.ok(result.issues.some(issue => issue.source === 'desktop' && issue.reason === 'protocol_incompatible'));
   await assert.rejects(executeBridgeTool('send', { app: 'codex', target_id: 'local-id', transport: 'desktop', message: 'fixture' }, context), { reason: 'protocol_incompatible' });
+});
+
+test('bridge_panel({}) coalesces concurrent live catalog scans per owner and aborts upstream only when all waiters abort', async t => {
+  const fixture = await nativeFixture(t);
+  const owner = `codex-coalesce-${randomUUID()}`;
+  const otherOwner = `codex-other-${randomUUID()}`;
+  const claudeConfigDir = path.join(fixture.root, 'claude-config');
+  const registryDir = path.join(fixture.root, 'registry');
+  fs.mkdirSync(path.join(claudeConfigDir, 'projects'), { recursive: true });
+  fs.mkdirSync(registryDir, { recursive: true });
+
+  let agListCalls = 0;
+  let lastUpstreamSignal = null;
+  let releaseScan = null;
+  let scanStarted = null;
+  const waitScanStarted = () => new Promise(resolve => { scanStarted = resolve; });
+
+  const antigravity = {
+    async list({ signal }) {
+      agListCalls++;
+      lastUpstreamSignal = signal;
+      const gate = new Promise((resolve, reject) => {
+        releaseScan = resolve;
+        signal?.addEventListener('abort', () => reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+      });
+      scanStarted?.();
+      scanStarted = null;
+      await gate;
+      return {
+        conversations: [{ conversation_id: 'ag-coalesced-1', title: 'Shared Scan', status: 'idle', updated_at: '2026-12-11T10:00:00Z' }],
+        warnings: [],
+      };
+    },
+  };
+
+  const baseContext = threadId => ({
+    stateDir: fixture.stateDir,
+    registryDir,
+    metadata: { 'x-codex-turn-metadata': { thread_id: threadId } },
+    env: {
+      CODEX_APP_TOOLS_PIPE_PATH: process.platform === 'win32' ? `\\\\.\\pipe\\unused-${randomUUID()}` : path.join(fixture.root, 'unused.sock'),
+      CLAUDE_CONFIG_DIR: claudeConfigDir,
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    },
+    antigravity,
+  });
+
+  const nextTick = () => new Promise(resolve => setImmediate(resolve));
+
+  // 1. Two concurrent bridge_panel({}) calls for the same owner execute only one live scan.
+  const started1 = waitScanStarted();
+  const p1 = executeBridgeTool('bridge_panel', {}, baseContext(owner));
+  await started1;
+  const p2 = executeBridgeTool('bridge_panel', {}, baseContext(owner));
+  await nextTick();
+  assert.equal(agListCalls, 1, 'concurrent bridge_panel({}) calls must coalesce into one upstream scan');
+  releaseScan();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(agListCalls, 1);
+  assert.equal(r1.sessions.length, 1);
+  assert.equal(r2.sessions.length, 1);
+  assert.equal(r1.sessions[0].session_id, 'ag-coalesced-1');
+  assert.equal(r2.sessions[0].session_id, 'ag-coalesced-1');
+  r1.sessions.push({ session_id: 'mutated' });
+  assert.equal(r2.sessions.length, 1, 'coalesced waiters receive isolated copies');
+
+  // 2. First waiter aborting leaves upstream scan alive for the second waiter.
+  const c1 = new AbortController();
+  const c2 = new AbortController();
+  const started2 = waitScanStarted();
+  const a1 = executeBridgeTool('bridge_panel', {}, { ...baseContext(owner), signal: c1.signal });
+  await started2;
+  const a2 = executeBridgeTool('bridge_panel', {}, { ...baseContext(owner), signal: c2.signal });
+  await nextTick();
+  assert.equal(agListCalls, 2);
+  c1.abort();
+  await assert.rejects(a1, { name: 'AbortError' });
+  assert.equal(lastUpstreamSignal.aborted, false, 'upstream scan must stay alive while another waiter remains');
+  releaseScan();
+  const rAlive = await a2;
+  assert.equal(rAlive.sessions[0].session_id, 'ag-coalesced-1');
+
+  // 3. Aborting ALL waiters aborts the shared upstream signal.
+  const c3 = new AbortController();
+  const c4 = new AbortController();
+  const started3 = waitScanStarted();
+  const b1 = executeBridgeTool('bridge_panel', {}, { ...baseContext(owner), signal: c3.signal });
+  await started3;
+  const b2 = executeBridgeTool('bridge_panel', {}, { ...baseContext(owner), signal: c4.signal });
+  await nextTick();
+  assert.equal(agListCalls, 3);
+  c3.abort();
+  assert.equal(lastUpstreamSignal.aborted, false);
+  c4.abort();
+  assert.equal(lastUpstreamSignal.aborted, true, 'upstream scan must abort once all waiters abort');
+  await assert.rejects(b1, { name: 'AbortError' });
+  await assert.rejects(b2, { name: 'AbortError' });
+
+  // 4. Different owners run separate scans without coalescing.
+  const started4 = waitScanStarted();
+  const o1 = executeBridgeTool('bridge_panel', {}, baseContext(owner));
+  await started4;
+  const releaseO1 = releaseScan;
+  const started5 = waitScanStarted();
+  const o2 = executeBridgeTool('bridge_panel', {}, baseContext(otherOwner));
+  await started5;
+  const releaseO2 = releaseScan;
+  assert.equal(agListCalls, 5);
+  releaseO1();
+  releaseO2();
+  await Promise.all([o1, o2]);
+});
+
+test('bridge_doctor recent_diagnostics is omitted when clean/missing and redacted when errors exist', async t => {
+  const fixture = await nativeFixture(t);
+  t.after(() => resetDiagnosticsCache());
+  const baseContext = {
+    stateDir: fixture.stateDir,
+    registryDir: path.join(fixture.root, 'absent-registry'),
+    metadata: { 'openai/threadId': 'doctor-diag-thread' },
+    env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  };
+
+  // 1. Missing stateDir: recent_diagnostics omitted and stateDir is NOT created.
+  const missingDoctor = await executeBridgeTool('bridge_doctor', {}, baseContext);
+  assert.equal(Object.hasOwn(missingDoctor, 'recent_diagnostics'), false);
+  assert.equal(fs.existsSync(fixture.stateDir), false, 'bridge_doctor must never create a missing stateDir');
+
+  // 2. Existing clean stateDir: recent_diagnostics omitted and diagnostics/ is NOT created.
+  fs.mkdirSync(fixture.stateDir, { recursive: true });
+  const cleanDoctor = await executeBridgeTool('bridge_doctor', {}, baseContext);
+  assert.equal(Object.hasOwn(cleanDoctor, 'recent_diagnostics'), false);
+  assert.equal(fs.existsSync(path.join(fixture.stateDir, 'diagnostics')), false, 'clean bridge_doctor writes 0 diagnostic bytes');
+
+  // 3. Write a bridge_doctor event (must be excluded) plus a failed send event with stripped fields.
+  diagEvent({
+    comp: 'service', lvl: 'error', op: 'bridge_doctor', phase: 'doctor_check', ok: false, reason: 'internal_error',
+  }, { stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' } });
+  diagEvent({
+    comp: 'service',
+    lvl: 'error',
+    op: 'send',
+    phase: 'dispatch',
+    app: 'antigravity',
+    from: 'codex',
+    ok: false,
+    ms: 4100,
+    reason: 'target_unavailable',
+    delivered: false,
+    retry: 'after_fix',
+    host_pid: 9999,
+    target_ref: '0123456789ab',
+    msg_ref: 'fedcba987654',
+    // Forbidden fields must be dropped by allowlist sanitizer
+    message: 'TOP_SECRET_BODY',
+    cwd: fixture.root,
+  }, { stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' } });
+
+  const afterFailure = await executeBridgeTool('bridge_doctor', {}, baseContext);
+  assert.equal(afterFailure.ready, cleanDoctor.ready);
+  assert.deepEqual(afterFailure.checks, cleanDoctor.checks);
+  assert.deepEqual(afterFailure.issues, cleanDoctor.issues);
+  assert.deepEqual(afterFailure.diagnosis, cleanDoctor.diagnosis);
+  assert.equal(Array.isArray(afterFailure.recent_diagnostics), true);
+  assert.equal(afterFailure.recent_diagnostics.length, 1, 'bridge_doctor events must be excluded');
+  const item = afterFailure.recent_diagnostics[0];
+  assert.equal(item.op, 'send');
+  assert.equal(item.reason, 'target_unavailable');
+  for (const stripped of ['pid', 'host_pid', 'target_ref', 'msg_ref', 'v', 'log_path']) {
+    assert.equal(Object.hasOwn(item, stripped), false, `recent_diagnostics must omit ${stripped}`);
+  }
+  const serialized = JSON.stringify(afterFailure.recent_diagnostics);
+  assert.equal(serialized.includes(fixture.root), false, 'recent_diagnostics must contain no filesystem paths');
+  assert.equal(serialized.includes('TOP_SECRET_BODY'), false);
+});
+
+test('state-lock emits diagnostics only on >=500ms contention, state_busy, LOCK_RECOVERY_INTERRUPTED, or stale takeover', async t => {
+  const fixture = await nativeFixture(t);
+  t.after(() => resetDiagnosticsCache());
+  fs.mkdirSync(fixture.stateDir, { recursive: true });
+  const diagEnv = { MULTI_AGENT_BRIDGE_LOG: 'warn' };
+
+  // 1. Fast uncontended lock: 0 bytes written.
+  await runWithDiagContext({ stateDir: fixture.stateDir, env: diagEnv, comp: 'service', op: 'send' }, () =>
+    withStateLockAsync(fixture.stateDir, async () => 'ok'));
+  assert.equal(fs.existsSync(path.join(fixture.stateDir, 'diagnostics')), false, 'uncontended lock writes 0 bytes');
+
+  // 2. Stale-lock takeover emits warn event.
+  fs.writeFileSync(path.join(fixture.stateDir, 'state.lock'), JSON.stringify({ pid: 2_147_483_647, token: 'dead-owner', createdAt: 1 }));
+  await runWithDiagContext({ stateDir: fixture.stateDir, env: diagEnv, comp: 'service', op: 'send' }, () =>
+    withStateLockAsync(fixture.stateDir, async () => 'reclaimed'));
+
+  // 3. state_busy emits error event.
+  fs.writeFileSync(path.join(fixture.stateDir, 'state.lock'), JSON.stringify({ pid: process.pid, token: 'held-owner', createdAt: Date.now() }));
+  await assert.rejects(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: diagEnv, comp: 'service', op: 'send' }, () =>
+      withStateLockAsync(fixture.stateDir, async () => {}, { waitMs: 30 })),
+    { reason: 'state_busy' },
+  );
+  fs.unlinkSync(path.join(fixture.stateDir, 'state.lock'));
+
+  // 4. LOCK_RECOVERY_INTERRUPTED emits error event.
+  fs.writeFileSync(path.join(fixture.stateDir, 'state.lock'), JSON.stringify({ pid: 2_147_483_647, token: 'dead-owner', createdAt: 1 }));
+  fs.writeFileSync(path.join(fixture.stateDir, 'state.lock.recovery'), JSON.stringify({ pid: 2_147_483_647, token: 'dead-guard', createdAt: 1 }));
+  await assert.rejects(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: diagEnv, comp: 'service', op: 'send' }, () =>
+      withStateLockAsync(fixture.stateDir, async () => {})),
+    { code: 'LOCK_RECOVERY_INTERRUPTED' },
+  );
+  fs.unlinkSync(path.join(fixture.stateDir, 'state.lock'));
+  fs.unlinkSync(path.join(fixture.stateDir, 'state.lock.recovery'));
+
+  // 5. Contention >= 500ms (simulated via monotonic clock) emits warn event.
+  const lockPath = path.join(fixture.stateDir, 'state.lock');
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'brief-holder', createdAt: Date.now() }));
+  let clock = 1000;
+  let checks = 0;
+  await runWithDiagContext({ stateDir: fixture.stateDir, env: diagEnv, comp: 'service', op: 'send' }, () =>
+    withStateLockAsync(fixture.stateDir, async () => 'acquired', {
+      waitMs: 5000,
+      now() {
+        checks++;
+        if (checks === 5 && fs.existsSync(lockPath)) {
+          clock += 600;
+          fs.unlinkSync(lockPath);
+        }
+        return clock;
+      },
+    }));
+
+  const events = readDiagnosticEvents({ stateDir: fixture.stateDir }).filter(ev => ev.comp === 'store' && ev.phase === 'lock');
+  const details = events.map(ev => ev.detail);
+  assert.ok(details.includes('stale_lock_takeover'), `expected stale_lock_takeover in ${JSON.stringify(details)}`);
+  assert.ok(details.includes('lock_busy'), `expected lock_busy in ${JSON.stringify(details)}`);
+  assert.ok(details.includes('lock_recovery_interrupted'), `expected lock_recovery_interrupted in ${JSON.stringify(details)}`);
+  assert.ok(details.includes('lock_contended'), `expected lock_contended in ${JSON.stringify(details)}`);
+  assert.equal(events.find(ev => ev.detail === 'lock_recovery_interrupted')?.err_code, 'LOCK_RECOVERY_INTERRUPTED');
+  assert.equal(events.find(ev => ev.detail === 'lock_busy')?.reason, 'state_busy');
+});
+
+test('antigravity-caller hook emits fail-open diagnostic only when stateDir exists and NODE_DEBUG is safe while preserving stdout contract', async t => {
+  const fixture = await nativeFixture(t);
+  t.after(() => resetDiagnosticsCache());
+  const runHook = async ({ payload, argv = [], env }) => {
+    const stdin = new PassThrough();
+    let out = '';
+    const stdout = new Writable({ write(chunk, _enc, cb) { out += chunk.toString('utf8'); cb(); } });
+    stdin.end(payload);
+    await runAntigravityCallerHook({ stdin, stdout, env, argv });
+    return out;
+  };
+
+  // 1. Missing stateDir + malformed JSON: fails open with empty stdout (PreToolUse) and NEVER creates stateDir.
+  const outMissing = await runHook({
+    payload: '{bad json',
+    argv: ['--event=PreToolUse'],
+    env: { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir },
+  });
+  assert.equal(outMissing, '');
+  assert.equal(fs.existsSync(fixture.stateDir), false);
+
+  // 2. Existing stateDir + unsafe NODE_DEBUG: preserves stdout and writes 0 diagnostic bytes.
+  fs.mkdirSync(fixture.stateDir, { recursive: true });
+  const outUnsafe = await runHook({
+    payload: '{bad json',
+    argv: [],
+    env: { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir, NODE_DEBUG: 'http' },
+  });
+  assert.equal(outUnsafe, '{}\n');
+  assert.equal(fs.existsSync(path.join(fixture.stateDir, 'diagnostics')), false);
+
+  // 3. Existing stateDir + safe env + hook failure: emits single ag_hook error event while preserving exact stdout.
+  const outPtu = await runHook({
+    payload: '{bad json',
+    argv: ['--event=PreToolUse'],
+    env: { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir },
+  });
+  assert.equal(outPtu, '');
+  const outSession = await runHook({
+    payload: '{still bad',
+    argv: [],
+    env: { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir },
+  });
+  assert.equal(outSession, '{}\n');
+
+  const hookEvents = readDiagnosticEvents({ stateDir: fixture.stateDir }).filter(ev => ev.comp === 'ag_hook');
+  assert.equal(hookEvents.length, 2);
+  assert.equal(hookEvents[0].op, 'hook');
+  assert.equal(hookEvents[0].phase, 'record');
+  assert.equal(hookEvents[0].ok, false);
+  assert.equal(hookEvents[0].detail, 'json_parse');
 });
