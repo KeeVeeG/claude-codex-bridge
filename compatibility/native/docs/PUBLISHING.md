@@ -47,7 +47,7 @@ Then run the two Windows checks against the released 1.0.6. Export the pinned Gi
 
 The packager writes these artifacts under `dist/`:
 
-- `multi-agent-bridge-<version>.zip`: the native compatibility plugin and local installer (Claude Code, Codex, and Google Antigravity) for Windows or the macOS workflow.
+- `multi-agent-bridge-<version>.zip`: the native compatibility plugin and local installer (Claude Code, Codex, Google Antigravity, and OpenCode) for Windows or the macOS workflow.
 - `multi-agent-bridge-marketplace-<version>.zip`: a self-contained marketplace for Claude Code and Codex.
 - `multi-agent-bridge-portable-<version>.zip`: the Agent Plugins 1.0 package for hosts that provide the required native application context.
 - `marketplace/`: the same marketplace unpacked for inspection.
